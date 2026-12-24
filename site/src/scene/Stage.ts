@@ -311,7 +311,7 @@ export class Stage {
     const focusX = track(p, [[1.6, 0], [2, 0.5], [2.6, 0], [3.5, 0], [4, 7], [4.5, 7], [4.8, 0]])
     const focusZ = track(p, [[3.5, 0], [4, -11], [4.5, -11], [4.8, 0]])
     const aspect = this.width / this.height
-    const far = dist * (portrait ? 0.84 / aspect : Math.max(1.06, 1.76 / aspect))
+    const far = dist * (portrait ? (0.84 / aspect) * track(p, [[0, 1.25], [1, 1]]) : Math.max(1.06, 1.76 / aspect))
     const { camera } = this
     camera.position.set(
       focusX + Math.sin(orbit) * Math.cos(lift) * far,
@@ -321,7 +321,7 @@ export class Stage {
     camera.lookAt(focusX, focusY, focusZ)
     camera.aspect = this.width / this.height
     const dx = portrait ? 0 : -0.24 * this.width
-    const dy = portrait ? track(p, [[0, -0.235], [1, -0.2]]) * this.height : 0
+    const dy = portrait ? track(p, [[0, -0.31], [1, -0.2]]) * this.height : 0
     camera.setViewOffset(this.width, this.height, dx, dy, this.width, this.height)
 
     this.key.target.position.set(focusX, 0, focusZ)

@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// 让 git worktree 透明地走写时复制：瞬间创建、几乎不占空间、自带热缓存。
+/// 解决 git worktree 越开越占磁盘的问题：用写时复制让工作区共享相同的数据。
 #[derive(Parser)]
 #[command(name = "cowwt", version, about, disable_help_subcommand = true)]
 struct Cli {

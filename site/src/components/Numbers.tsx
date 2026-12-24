@@ -38,8 +38,8 @@ export function Numbers({ t }: { t: Content }) {
           <Clauses parts={t.numbers.title} />
         </h2>
         <div className="grid gap-x-18 gap-y-14 lg:grid-cols-2">
-          <Bars title={t.numbers.time} rows={t.numbers.rows} data={TIME} />
           <Bars title={t.numbers.disk} rows={t.numbers.rows} data={DISK} />
+          <Bars title={t.numbers.time} rows={t.numbers.rows} data={TIME} />
         </div>
         <p className="max-w-[44em] leading-7 text-slate">{t.numbers.note}</p>
       </div>

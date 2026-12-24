@@ -3,7 +3,7 @@ import { Command } from './components/Command'
 import { CowStage } from './components/CowStage'
 import { Numbers, Platforms } from './components/Numbers'
 import { Clauses, Rich } from './components/Rich'
-import { CONTENT, INSTALL, REPO, type Lang } from './content'
+import { CONTENT, HEADLINE, INSTALL, REPO, type Lang } from './content'
 
 const LANG_KEY = 'cowwt-lang'
 
@@ -67,9 +67,10 @@ export default function App() {
         <section data-act={0} className="h-[170svh] text-white">
           <div className="sticky top-0 h-svh">
             <div data-copy className="wrap-shell flex h-full flex-col gap-6 pt-24 wide:justify-center wide:gap-8 wide:pt-16 short:gap-3">
-              <h1 className="display text-[clamp(3.5rem,9vw,8.25rem)] leading-none lang-en:text-[clamp(3.25rem,7vw,6.5rem)] short:text-4xl [&>span]:block">
-                <Clauses parts={t.hero.title} />
+              <h1 lang="en" className="display text-[clamp(2.5rem,12.4vw,3.5rem)] leading-none md:text-[clamp(3.5rem,6.2vw,6.25rem)] short:text-4xl [&>span]:block">
+                <Clauses parts={HEADLINE} />
               </h1>
+              <p className="max-w-[20em] text-2xl leading-snug font-bold md:text-[clamp(1.375rem,2vw,1.75rem)] short:text-lg">{t.hero.lead}</p>
               <p className={bodyText}>
                 <Rich text={t.hero.body} />
               </p>

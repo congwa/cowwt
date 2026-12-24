@@ -1,17 +1,20 @@
 # cowwt
 
+**Stop `git worktree` from eating your disk.**
+
 [简体中文](README.md) | **English**
 
-Makes `git worktree` use copy-on-write transparently: worktrees are created faster, take almost no extra space, and come with warm dependencies and build caches.
+Every time you create a worktree, plain git writes a full new copy of your files. cowwt uses copy-on-write so that worktrees share the same data and only your changes take up space. In our test, that cut the extra disk use from about 157 MB to about 8 MB. Worktrees are also created faster, with dependencies and build caches already in place.
 
 Install it once and run `cowwt setup` once. After that, keep using `git worktree` and your AI coding tools exactly as before.
 
 ## What it solves
 
-Plain `git worktree add` writes the whole repository again, and the new directory has no `node_modules`, `target`, `.venv` or `.env`, so every worktree is a cold start. With several tasks running in parallel, both the time and the disk space multiply.
+With several worktrees open, your disk holds several nearly identical copies of the source. Installing `node_modules`, `target` and `.venv` again in each one multiplies that further, and you wait for the reinstall and a cold build every time.
 
-cowwt clones data blocks from an existing worktree, then lets git itself verify and finish the job:
+cowwt points the new worktree at data blocks that already exist, then lets git itself verify and finish the job:
 
+- **Almost no extra disk space**: identical content is stored once, and new space is allocated only for the parts you change. Dependency and build directories are shared the same way.
 - **Source files are fully equivalent to plain git**: output, exit codes, branches and file contents all match. Uncommitted changes in the source worktree are not carried over.
 - **Caches work right away**: ignored dependency and build directories are brought along, and absolute paths inside them are corrected.
 - **Fully isolated**: copy-on-write guarantees that writes in one worktree never affect another.
@@ -19,11 +22,13 @@ cowwt clones data blocks from an existing worktree, then lets git itself verify 
 
 Measured on an Apple silicon Mac with a synthetic repository of 20,000 source files (plus 60,000 `node_modules` files):
 
-| Operation | Time | Extra disk space |
+| Operation | Extra disk space | Time |
 | --- | --- | --- |
-| Plain `git worktree add` (no dependencies) | 1.60 s | about 157 MB |
-| cowwt, source only | 0.49 s | about 8 MB |
-| cowwt, including `node_modules` | 1.38 s | about 30 MB |
+| Plain `git worktree add` (no dependencies) | about 157 MB | 1.60 s |
+| cowwt, source only | about 8 MB | 0.49 s |
+| cowwt, including `node_modules` | about 30 MB | 1.38 s |
+
+Whether data can be shared depends on the file system; see [Platform support](#platform-support).
 
 Once cowwt has taken over, every other git command takes about 1.3 ms longer.
 
