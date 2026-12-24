@@ -248,20 +248,24 @@ fn powershell_profiles() -> Vec<PathBuf> {
     if !cfg!(windows) {
         return Vec::new();
     }
-    ["powershell", "pwsh"]
+    [("powershell", "WindowsPowerShell"), ("pwsh", "PowerShell")]
         .iter()
-        .filter_map(|shell| {
+        .filter_map(|(shell, folder)| {
             let mut cmd = std::process::Command::new(shell);
             cmd.args([
                 "-NoProfile",
                 "-Command",
                 "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserAllHosts",
             ]);
-            capture_text(&mut cmd).ok()
+            let path = capture_text(&mut cmd).ok()?;
+            // “文档”目录还不存在时，Windows PowerShell 给出空值，此时使用默认位置。
+            Some(if path.is_empty() {
+                let documents = user_home().join("Documents");
+                documents.join(folder).join("profile.ps1")
+            } else {
+                path.into()
+            })
         })
-        .filter(|p| !p.is_empty())
-        // “文档”目录还不存在时，Windows PowerShell 只给出相对路径。
-        .map(|p| user_home().join("Documents").join(p))
         .collect()
 }
 
