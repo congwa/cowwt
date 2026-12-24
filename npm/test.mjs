@@ -128,9 +128,10 @@ try {
   step('启用');
   cowwt(['setup', '--dry-run']);
   assert.ok(!existsSync(data), '预览不应产生改动');
-  cowwt(['setup']);
+  const first = cowwt(['setup']);
+  assert.ok(!existsSync(join(root, 'WindowsPowerShell')), `不应写到当前目录\n${first}`);
   const again = cowwt(['setup']);
-  assert.ok(!again.includes('已更新'), `重复执行应当不变\n${again}`);
+  assert.ok(!again.includes('已更新'), `重复执行应当不变\n${first}\n${again}`);
   assert.ok(!readFileSync(join(home, '.gitconfig'), 'utf8').includes('node_modules'));
   git(['worktree', 'add', '../wt1']);
   assert.ok(existsSync(join(root, 'wt1', '.env')), '应当由 cowwt 创建');

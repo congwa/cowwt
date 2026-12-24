@@ -260,7 +260,8 @@ fn powershell_profiles() -> Vec<PathBuf> {
             capture_text(&mut cmd).ok()
         })
         .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
+        // “文档”目录还不存在时，Windows PowerShell 只给出相对路径。
+        .map(|p| user_home().join("Documents").join(p))
         .collect()
 }
 
