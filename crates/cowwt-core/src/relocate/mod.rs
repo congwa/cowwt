@@ -240,6 +240,16 @@ impl Relocator for Links {
     }
 }
 
+/// 测试用：把 `/a/b` 写成本平台的绝对路径。
+#[cfg(test)]
+fn native(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{}", path.replace('/', "\\"))
+    } else {
+        path.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -75,15 +75,16 @@ pub fn run(
     })
 }
 
-/// 按对象 ID 配对，文件改过名也能识别。
+/// 按对象 ID 配对，文件改过名也能识别。刚检出的文件常因时间戳与索引相同而可疑，
+/// 这里不必排除：替换之前会逐字节比较内容。
 fn tracked_pairs(
     src: &Path,
     theirs: &DonorScan,
     dst: &Path,
     ours: &DonorScan,
 ) -> Vec<(PathBuf, PathBuf)> {
-    let by_oid: HashMap<&[u8], PathBuf> = theirs.trusted_files().map(|(p, o)| (o, p)).collect();
-    ours.trusted_files()
+    let by_oid: HashMap<&[u8], PathBuf> = theirs.candidates().map(|(p, o)| (o, p)).collect();
+    ours.candidates()
         .filter_map(|(path, oid)| Some((src.join(by_oid.get(oid)?), dst.join(path))))
         .collect()
 }

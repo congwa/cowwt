@@ -128,16 +128,21 @@ fn rfind(data: &[u8], needle: &[u8], accept: impl Fn(&[u8]) -> bool) -> Option<u
 
 #[cfg(test)]
 mod tests {
+    use super::super::native;
     use super::*;
 
     #[test]
     fn launcher_shebang_is_replaced_in_place() {
-        let mv = Move::new(Path::new("/old/wt"), Path::new("/new/place"));
+        let mv = Move::new(
+            Path::new(&native("/old/wt")),
+            Path::new(&native("/new/place")),
+        );
         let mut exe = b"MZ\0\0#!noise".to_vec();
-        exe.extend_from_slice(b"#!/old/wt/.venv/Scripts/python.exe\r\nPK\x03\x04zipdata");
+        let python = |root| native(&format!("{root}/.venv/Scripts/python.exe"));
+        exe.extend_from_slice(format!("#!{}\r\nPK\x03\x04zipdata", python("/old/wt")).as_bytes());
         let out = rewrite_launcher(&exe, &mv).unwrap();
         let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("#!/new/place/.venv/Scripts/python.exe\r\nPK"));
+        assert!(text.contains(&format!("#!{}\r\nPK", python("/new/place"))));
         assert!(text.starts_with("MZ\0\0#!noise") && text.ends_with("zipdata"));
         assert!(rewrite_launcher(b"MZ plain", &mv).is_none());
     }

@@ -103,6 +103,14 @@ fn compact_shares_existing_worktrees() {
     write(&wt.join("src/m2/f2.txt"), &"edited\n".repeat(2000));
     let f = "src/m1/f1.txt";
     assert!(!sb.cloned(&repo.join(f), &wt.join(f)) || cfg!(windows));
+    // 时间戳对不上索引、内容却没变的文件也应当共享。
+    for dir in [&repo, &wt] {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.join("src/m3/f3.txt"))
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now()).unwrap();
+    }
     let before = snapshot(&wt);
     let mtime = wt.join(f).metadata().unwrap().modified().unwrap();
     settle();

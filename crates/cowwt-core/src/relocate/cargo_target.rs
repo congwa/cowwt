@@ -202,10 +202,11 @@ fn relocate_script_output(
 
 #[cfg(test)]
 mod tests {
+    use super::super::native;
     use super::*;
 
     fn moves() -> (Move, Move) {
-        let all = Move::new(Path::new("/old"), Path::new("/new"));
+        let all = Move::new(Path::new(&native("/old")), Path::new(&native("/new")));
         let target = all.eraser(Path::new("target"));
         (all, target)
     }
@@ -213,12 +214,22 @@ mod tests {
     #[test]
     fn detects_units_that_bake_in_the_source_path() {
         let (all, target) = moves();
-        let member = "x: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:CARGO_MANIFEST_DIR=/old/lib\n";
-        assert!(bakes_in_source_path(member, &all, &target));
-        let external = "x: /h/.cargo/registry/src/a/lib.rs\n\n/h/.cargo/registry/src/a/lib.rs:\n\n# env-dep:OUT_DIR=/old/target/debug/build/a/out\n";
-        assert!(!bakes_in_source_path(external, &all, &target));
-        let clean = "/old/target/x: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:CARGO_PKG_NAME=lib\n";
-        assert!(!bakes_in_source_path(clean, &all, &target));
+        let member = format!(
+            "x: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:CARGO_MANIFEST_DIR={}\n",
+            native("/old/lib")
+        );
+        assert!(bakes_in_source_path(&member, &all, &target));
+        let external = format!(
+            "x: {lib}\n\n{lib}:\n\n# env-dep:OUT_DIR={}\n",
+            native("/old/target/debug/build/a/out"),
+            lib = native("/h/.cargo/registry/src/a/lib.rs"),
+        );
+        assert!(!bakes_in_source_path(&external, &all, &target));
+        let clean = format!(
+            "{}: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:CARGO_PKG_NAME=lib\n",
+            native("/old/target/x")
+        );
+        assert!(!bakes_in_source_path(&clean, &all, &target));
     }
 
     #[test]

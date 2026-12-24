@@ -84,8 +84,8 @@ struct Survey {
     whole: bool,
     ops: Vec<Op>,
     trusted: Vec<usize>,
-    /// 存在于磁盘但不可信的条目数。
-    doubtful: usize,
+    /// 存在于磁盘但不可信的条目：可能被改动过，也可能只是时间戳不足以证明没改。
+    doubtful: Vec<usize>,
     unknown: Vec<Unknown>,
 }
 
@@ -110,11 +110,13 @@ impl DonorScan {
         &self.survey.unknown
     }
 
-    /// 内容可信的普通文件：相对路径与对象 ID。
-    pub fn trusted_files(&self) -> impl Iterator<Item = (PathBuf, &[u8])> {
+    /// 磁盘上的普通文件：相对路径与索引记录的对象 ID，可信的排在最后。
+    /// 其中可疑的条目内容未必与对象 ID 一致，调用方必须自行比较内容。
+    pub fn candidates(&self) -> impl Iterator<Item = (PathBuf, &[u8])> {
         self.survey
-            .trusted
+            .doubtful
             .iter()
+            .chain(&self.survey.trusted)
             .filter(|&&i| self.index.entries[i].is_regular())
             .map(|&i| (local_path(&self.index.entries[i].path), self.index.oid(i)))
     }
@@ -149,7 +151,7 @@ pub fn scan(
         .and_then(|bytes| Index::parse(bytes, hash))
         .and_then(|index| survey(donor, index, Stat::read(&donor.index)?.mtime, &tainted));
     if let Ok(done) = &direct {
-        let doubtful = done.survey.doubtful;
+        let doubtful = done.survey.doubtful.len();
         if doubtful < REFRESH_MIN || doubtful * REFRESH_RATIO < done.index.entries.len() {
             return direct;
         }
@@ -258,7 +260,9 @@ fn visit(ctx: &SurveyContext, dir: &Dir, rel: &Path, mut taint: bool) -> std::io
         } else if let Some(&i) = dir.files.get(&name) {
             if taint || !trusted(&name, i) {
                 out.whole = false;
-                out.doubtful += usize::from(!taint && !ft.is_dir());
+                if !taint && !ft.is_dir() {
+                    out.doubtful.push(i);
+                }
             } else {
                 out.trusted.push(i);
                 out.ops.push(Op::CloneFile(rel.join(&name)));
@@ -281,7 +285,7 @@ fn visit(ctx: &SurveyContext, dir: &Dir, rel: &Path, mut taint: bool) -> std::io
         out.whole &= sub.whole;
         out.ops.extend(sub.ops);
         out.trusted.extend(sub.trusted);
-        out.doubtful += sub.doubtful;
+        out.doubtful.extend(sub.doubtful);
         out.unknown.extend(sub.unknown);
     }
     if out.ops.is_empty() {
