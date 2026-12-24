@@ -3,8 +3,13 @@
 use super::cmd::{capture, capture_text, Git};
 use super::index::HashKind;
 use crate::fs::canonical;
+use crate::lock::FileLock;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// 登记一个工作区只需几十毫秒；等得更久说明对方不正常，此时按原生 git 的行为继续。
+const REGISTRY_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct Worktree {
@@ -80,6 +85,16 @@ impl Repo {
         self.common_dir.join("cowwt")
     }
 
+    /// 保护 `.git/worktrees` 登记信息的锁。git 自己不加锁：登记到一半的条目会让
+    /// 其他正在遍历工作区的 git 进程直接报错退出。增删登记时独占，读取时共享。
+    pub fn registry_lock(&self, exclusive: bool) -> Option<FileLock> {
+        FileLock::within(
+            &self.state_dir().join("worktrees.lock"),
+            exclusive,
+            REGISTRY_WAIT,
+        )
+    }
+
     /// 以公共 git 目录为上下文执行命令，不依赖任何具体 worktree。
     pub fn git_cmd(&self) -> std::process::Command {
         let mut cmd = self.git.at(&self.common_dir);
@@ -89,7 +104,9 @@ impl Repo {
 
     /// 全部仍然存在的 worktree，主工作区在最前。
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let guard = self.registry_lock(false);
         let out = capture(self.git_cmd().args(["worktree", "list", "--porcelain"]))?;
+        drop(guard);
         Ok(parse_worktrees(&String::from_utf8_lossy(&out))
             .into_iter()
             .filter(|w| w.bare || w.root.join(".git").exists())

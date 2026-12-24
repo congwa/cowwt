@@ -44,11 +44,16 @@ pub fn run(git: &Git, args: &[OsString], mode: Option<Mode>) -> Result<Outcome> 
     let dst = git.effective_cwd()?.join(&parsed.path);
     let rollback = Rollback::prepare(&repo, &parsed, &dst);
 
+    let registering = repo.registry_lock(true);
+    if interrupt::requested() {
+        return Ok(Outcome::Done(interrupt::EXIT_CODE));
+    }
     let status = git
         .as_user()
         .args(["worktree", "add", "--no-checkout"])
         .args(&parsed.forward)
         .status()?;
+    drop(registering);
     if !status.success() {
         return Ok(Outcome::Done(exit_code(status)));
     }
@@ -273,6 +278,8 @@ impl<'a> Rollback<'a> {
 
     fn run(&self, dst: &Path) {
         ui::detail("回滚未完成的工作区");
+        // 注销工作区与删除分支都会遍历登记信息。
+        let _registry = self.repo.registry_lock(true);
         let head = capture_text(self.repo.git.at(dst).args(["symbolic-ref", "-q", "HEAD"])).ok();
         let removed = succeeds(
             self.repo

@@ -34,7 +34,7 @@ If cloning the source files fails, the directory is emptied and `git reset --har
 3. **Same-volume operations**. All temporary files are created next to the target directory, never in the system temporary directory.
 4. **Index takeover**. Supports v2, v3 and v4, with SHA-1 and SHA-256. Split indexes and sparse directory indexes are first converted by git on a temporary copy; the source's index is not modified.
 5. **Path relocation**. Absolute paths in caches are changed to the new worktree. A cache that cannot be relocated is discarded entirely, because it could end up modifying the source directory.
-6. **Concurrency safety**. Baselines are built in generations and switched atomically. Readers hold a shared lock and writers hold an exclusive lock.
+6. **Concurrency safety**. Baselines are built in generations and switched atomically. Readers hold a shared lock and writers hold an exclusive lock. Registering a worktree is locked too: git itself takes no lock there, so when several worktrees are created at once, one process can fail on a registration another has only half written. The wait is capped at 10 seconds, after which cowwt proceeds the way plain git would.
 7. **Clean output**. stdout matches plain git; messages go only to stderr.
 
 ## Three layers of integration

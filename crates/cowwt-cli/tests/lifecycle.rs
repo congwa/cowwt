@@ -162,6 +162,31 @@ fn concurrent_creation() {
     assert_eq!(listing(&sb, &repo), 7);
 }
 
+/// git 读到登记了一半的工作区会直接退出，因此必须等对方登记完。
+#[test]
+fn creation_waits_for_registration_in_progress() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let lock = repo.join(".git/cowwt/worktrees.lock");
+    let registering = cowwt_core::lock::FileLock::exclusive(&lock).unwrap();
+    let half = repo.join(".git/worktrees/half");
+    write(&half.join("commondir"), "");
+    write(&half.join("HEAD"), "ref: refs/heads/half\n");
+    write(&half.join("gitdir"), "/nowhere/.git\n");
+    assert!(!sb
+        .native(&repo, &["worktree", "add", "../native"])
+        .status
+        .success());
+    std::thread::scope(|s| {
+        let add = s.spawn(|| sb.git(&repo, &["worktree", "add", "../wt"]));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::fs::remove_dir_all(&half).unwrap();
+        drop(registering);
+        ok(&add.join().unwrap());
+    });
+    assert_eq!(sb.status(&sb.root.join("wt")), "");
+}
+
 /// 用一个会挂起的 smudge 过滤器把检出停在半途，再发送信号。
 #[cfg(unix)]
 #[test]

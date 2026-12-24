@@ -170,11 +170,15 @@ fn newest_cache_change(root: &Path, cfg: &Config) -> Option<SystemTime> {
 
 /// `git worktree prune`：git 清理之后，释放所属工作区已不存在的挂载。
 pub fn prune(git: &Git, args: &[OsString]) -> Result<Outcome> {
+    let registry = Repo::from_user_context(git)
+        .ok()
+        .and_then(|repo| repo.registry_lock(true));
     let status = git
         .as_user()
         .args(["worktree", "prune"])
         .args(args)
         .status()?;
+    drop(registry);
     let dry_run = args.iter().any(|a| a == "-n" || a == "--dry-run");
     if status.success() && !dry_run {
         if let Ok(repo) = Repo::from_user_context(git) {
