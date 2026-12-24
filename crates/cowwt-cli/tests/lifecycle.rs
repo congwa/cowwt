@@ -1,0 +1,264 @@
+//! 删除、基线、去重、并发与中断。
+
+mod common;
+use common::*;
+#[cfg(unix)]
+use std::process::Command;
+
+fn listing(sb: &Sandbox, repo: &std::path::Path) -> usize {
+    text(&sb.native(repo, &["worktree", "list"]).stdout)
+        .lines()
+        .count()
+}
+
+#[test]
+fn removal_harvests_caches_into_the_baseline() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    settle();
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    let out = sb.git(&repo, &["worktree", "remove", "../wt"]);
+    assert_eq!(text(&ok(&out).stdout), "");
+    assert!(!wt.exists());
+    assert!(
+        repo.join(".git/cowwt/baseline.json").exists(),
+        "应自动反哺基线"
+    );
+    // 基线对 git 不可见，且不影响仓库状态。
+    assert_eq!(listing(&sb, &repo), 1);
+    assert_eq!(sb.status(&repo), "");
+
+    ok(&sb.git(&repo, &["worktree", "add", "../next"]));
+    let next = sb.root.join("next");
+    assert_eq!(read(&next.join("node_modules/fresh/i.js")), "fresh");
+    assert_eq!(sb.status(&next), "");
+    let status = text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(status.contains("node_modules"), "{status}");
+    ok(&sb.cowwt(&repo, &["baseline", "clear"]));
+    assert!(!repo.join(".git/cowwt/baseline.json").exists());
+}
+
+#[test]
+fn removal_without_new_caches_or_unmerged_does_not_harvest() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/p/i.js"), "x");
+    ok(&sb.git(&repo, &["worktree", "add", "../same"]));
+    ok(&sb.git(&repo, &["worktree", "remove", "same"]));
+    ok(&sb.git(&repo, &["worktree", "add", "../ahead"]));
+    let ahead = sb.root.join("ahead");
+    write(&ahead.join("b.txt"), "b");
+    sb.commit(&ahead, "ahead");
+    write(&ahead.join("node_modules/new/i.js"), "x");
+    ok(&sb.git(&repo, &["worktree", "remove", "../ahead"]));
+    assert!(!repo.join(".git/cowwt/baseline.json").exists());
+}
+
+#[test]
+fn removal_refusals_match_native() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    write(&wt.join("new.txt"), "x");
+    for args in [
+        &["worktree", "remove", "../wt"][..],
+        &["worktree", "remove", "../missing"],
+        &["worktree", "remove", "."],
+        &["worktree", "remove"],
+    ] {
+        let (a, b) = (sb.git(&repo, args), sb.native(&repo, args));
+        assert_eq!(
+            (a.status.code(), a.stdout, a.stderr),
+            (b.status.code(), b.stdout, b.stderr),
+            "{args:?}"
+        );
+    }
+    assert!(wt.join("new.txt").exists());
+    ok(&sb.git(&repo, &["worktree", "remove", "--force", "../wt"]));
+    ok(&sb.git(&repo, &["worktree", "prune"]));
+    assert_eq!(listing(&sb, &repo), 1);
+}
+
+#[test]
+fn compact_shares_existing_worktrees() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    let big = "dep\n".repeat(5000);
+    write(&repo.join("node_modules/p/i.js"), &big);
+    ok(&sb.native(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    write(&wt.join("node_modules/p/i.js"), &big);
+    write(&wt.join("node_modules/p/own.js"), &"own\n".repeat(5000));
+    write(&wt.join("src/m2/f2.txt"), &"edited\n".repeat(2000));
+    let f = "src/m1/f1.txt";
+    assert!(!sb.cloned(&repo.join(f), &wt.join(f)) || cfg!(windows));
+    let before = snapshot(&wt);
+    let mtime = wt.join(f).metadata().unwrap().modified().unwrap();
+    settle();
+
+    let out = text(&ok(&sb.cowwt(&repo, &["compact", "--all"])).stdout);
+    assert!(out.contains("新共享 40 个文件"), "{out}");
+    assert_eq!(snapshot(&wt), before);
+    assert_eq!(wt.join(f).metadata().unwrap().modified().unwrap(), mtime);
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert!(sb.cloned(&repo.join(f), &wt.join(f)));
+        assert!(sb.cloned(
+            &repo.join("node_modules/p/i.js"),
+            &wt.join("node_modules/p/i.js")
+        ));
+        let again = text(&ok(&sb.cowwt(&wt, &["compact"])).stdout);
+        assert!(again.contains("新共享 0 个文件"), "{again}");
+    }
+    assert_eq!(sb.status(&wt), " M src/m2/f2.txt\n");
+    let stats = text(&ok(&sb.cowwt(&repo, &["stats"])).stdout);
+    assert!(stats.contains("合计"), "{stats}");
+}
+
+#[test]
+fn concurrent_creation() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/p/i.js"), "x");
+    if sb.supports_cow() {
+        ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    }
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let (sb, repo) = (&sb, &repo);
+            s.spawn(move || ok(&sb.git(repo, &["worktree", "add", &format!("../p{i}")])).status);
+        }
+        if sb.supports_cow() {
+            let (sb, repo) = (&sb, &repo);
+            s.spawn(move || ok(&sb.cowwt(repo, &["baseline", "refresh"])).status);
+        }
+    });
+    let reference = snapshot(&repo);
+    for i in 0..6 {
+        let wt = sb.root.join(format!("p{i}"));
+        assert_eq!(sb.status(&wt), "");
+        if sb.supports_cow() {
+            assert_eq!(snapshot(&wt), reference);
+        }
+    }
+    assert_eq!(listing(&sb, &repo), 7);
+}
+
+/// 用一个会挂起的 smudge 过滤器把检出停在半途，再发送信号。
+#[cfg(unix)]
+#[test]
+fn interruption_rolls_back_completely() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join(".gitattributes"), "slow.bin filter=slow\n");
+    write(&repo.join("slow.bin"), "s\n");
+    sb.commit(&repo, "slow file");
+    let flag = sb.root.join("started");
+    let smudge = format!("touch '{}'; sleep 20; cat", flag.display());
+    ok(&sb.native(&repo, &["config", "filter.slow.smudge", &smudge]));
+    // 让源里的文件失效，迫使 git 重新检出并进入过滤器。
+    write(&repo.join("slow.bin"), "dirty\n");
+    let mut cmd = Command::new(sb.shims().join("git"));
+    sb.env(&mut cmd, &repo);
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .args(["worktree", "add", "-b", "doomed", "../wt"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..500 {
+        if flag.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(flag.exists(), "没有进入检出阶段");
+    // 终端里的 Ctrl+C 会发给整个前台进程组。
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) };
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(130));
+    assert!(!sb.root.join("wt").exists());
+    assert_eq!(listing(&sb, &repo), 1);
+    assert_eq!(
+        text(&sb.native(&repo, &["branch", "--list", "doomed"]).stdout),
+        ""
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_checkout_rolls_back() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join(".gitattributes"), "bad.bin filter=bad\n");
+    write(&repo.join("bad.bin"), "s\n");
+    sb.commit(&repo, "bad file");
+    ok(&sb.native(&repo, &["config", "filter.bad.smudge", "false"]));
+    ok(&sb.native(&repo, &["config", "filter.bad.required", "true"]));
+    write(&repo.join("bad.bin"), "dirty\n");
+    let out = sb.git(&repo, &["worktree", "add", "-b", "doomed", "../wt"]);
+    assert_eq!(out.status.code(), Some(128), "{}", text(&out.stderr));
+    assert!(!sb.root.join("wt").exists());
+    assert_eq!(listing(&sb, &repo), 1);
+    assert_eq!(
+        text(&sb.native(&repo, &["branch", "--list", "doomed"]).stdout),
+        ""
+    );
+}
+
+#[test]
+fn explicit_commands_and_default_location() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    ok(&sb.cowwt(&repo, &["add", "-b", "feat/pay"]));
+    let wt = sb.root.join("repo.worktrees/feat-pay");
+    assert_eq!(sb.status(&wt), "");
+    let out = sb.cowwt(&repo, &["remove", "--warm", wt.to_str().unwrap()]);
+    if sb.supports_cow() {
+        ok(&out);
+        assert!(repo.join(".git/cowwt/baseline.json").exists());
+    } else {
+        assert!(!out.status.success() && wt.exists(), "无法反哺时不能删除");
+    }
+    ok(&sb.cowwt(&repo, &["doctor"]));
+}
+
+/// 需要没有 reflink 的卷和 fuse-overlayfs，由 CI 的 ext4 任务覆盖。
+#[cfg(target_os = "linux")]
+#[test]
+fn overlay_shares_baseline_caches() {
+    let sb = Sandbox::new();
+    if sb.supports_cow() || !cowwt_core::fs::overlay::available() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join(".cowwt.local.toml"), "fallback = \"overlay\"\n");
+    write(&repo.join("node_modules/p/i.js"), "shared");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    let file = wt.join("node_modules/p/i.js");
+    assert_eq!(read(&file), "shared");
+    let list = || text(&ok(&sb.cowwt(&repo, &["overlay", "list"])).stdout);
+    assert!(list().contains("已挂载"), "{}", list());
+    write(&file, "private");
+    assert_eq!(read(&repo.join("node_modules/p/i.js")), "shared");
+    ok(&sb.git(&repo, &["worktree", "add", "../second"]));
+    assert_eq!(read(&sb.root.join("second/node_modules/p/i.js")), "shared");
+    for name in ["../wt", "../second"] {
+        ok(&sb.git(&repo, &["worktree", "remove", name]));
+    }
+    assert!(!wt.exists());
+    assert!(list().contains("没有登记"), "{}", list());
+}

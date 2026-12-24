@@ -1,0 +1,558 @@
+//! 安装与卸载全局接管。每一步都可重复执行，卸载只撤销自己写入的内容。
+
+use super::profile;
+use crate::cli::SetupArgs;
+use anyhow::{Context, Result};
+use cowwt_core::config::{home, user_home};
+use cowwt_core::fs::{canonical, remove_any, write_atomic};
+use cowwt_core::git::cmd::{capture_text, succeeds};
+use cowwt_core::git::hooks::{supports_config_hooks, HOOK_NAME};
+use cowwt_core::git::Git;
+use cowwt_core::ops::populate::{purge_state, registered_repos};
+use cowwt_git_shim::SHIM_MARKER;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+const GIT_COW: &str = if cfg!(windows) {
+    "git-cow.exe"
+} else {
+    "git-cow"
+};
+const GIT: &str = if cfg!(windows) { "git.exe" } else { "git" };
+const CLAUDE_EVENTS: [&str; 2] = ["WorktreeCreate", "WorktreeRemove"];
+const CLAUDE_COMMAND_TAIL: &str = " hook claude";
+const CURSOR_COMMAND: &str = "cowwt hook cursor";
+
+pub fn shims_dir() -> PathBuf {
+    home().join("shims")
+}
+
+fn bin_dir() -> PathBuf {
+    home().join("bin")
+}
+
+/// 当前程序的稳定路径。包管理器会把带版本号的真实文件链接到固定位置，
+/// 优先使用 PATH 中指向同一文件的那个入口，这样升级后仍然有效。
+fn stable_exe() -> Result<PathBuf> {
+    let me = std::env::current_exe().context("无法确定程序自身位置")?;
+    let real = canonical(&me);
+    let name = if cfg!(windows) { "cowwt.exe" } else { "cowwt" };
+    let ours = [shims_dir(), bin_dir()];
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let linked = std::env::split_paths(&path)
+        .filter(|d| d.is_absolute() && !ours.contains(d))
+        .map(|d| d.join(name))
+        .find(|p| p.is_file() && canonical(p) == real);
+    Ok(linked.unwrap_or(real))
+}
+
+/// 逐项汇报改动。
+struct Reporter {
+    dry_run: bool,
+}
+
+impl Reporter {
+    fn item(&self, changed: bool, what: &str) {
+        let state = match (changed, self.dry_run) {
+            (true, true) => "将更新",
+            (true, false) => "已更新",
+            (false, _) => "已就绪",
+        };
+        println!("  {state}  {what}");
+    }
+}
+
+pub fn install(args: &SetupArgs) -> Result<i32> {
+    let git = Git::discover(&[])?;
+    let exe = stable_exe()?;
+    let report = Reporter {
+        dry_run: args.dry_run,
+    };
+    println!("真实 git: {}", git.exe().display());
+    println!("cowwt:    {}", exe.display());
+
+    install_links(&exe, !args.no_shim, &report)?;
+    install_profiles(&report)?;
+    if cfg!(windows) && !args.dry_run {
+        windows_path(true, args.system_path)?;
+    }
+    if !args.no_git_hook {
+        install_git_hook(&git, &exe, &report)?;
+    }
+    if args.claude_hook {
+        install_claude_hook(&exe, &report)?;
+    }
+    if let Some(repo) = &args.cursor {
+        install_cursor(repo, &report)?;
+    }
+
+    if args.dry_run {
+        println!("以上为预览，没有做任何改动。");
+    } else if args.no_shim {
+        println!("完成。重新打开终端后可使用 git cow。");
+    } else {
+        println!("完成。重新打开终端后，所有工具的 git worktree 都会自动走写时复制。");
+        println!("可用 cowwt doctor 检查状态，用 cowwt uninstall 完整撤销。");
+    }
+    Ok(0)
+}
+
+fn install_links(exe: &Path, shim: bool, report: &Reporter) -> Result<()> {
+    let mut wanted = vec![(bin_dir().join(GIT_COW), true)];
+    wanted.push((shims_dir().join(GIT), shim));
+    for (link, enabled) in wanted {
+        let current = link.symlink_metadata().is_ok();
+        let up_to_date = current && same_program(&link, exe);
+        let changed = if enabled { !up_to_date } else { current };
+        if changed && !report.dry_run {
+            remove_any(&link)?;
+            if enabled {
+                let dir = link.parent().context("无效的安装目录")?;
+                std::fs::create_dir_all(dir)?;
+                link_program(exe, &link)?;
+            }
+        }
+        if enabled || changed {
+            report.item(changed, &link.display().to_string());
+        }
+    }
+    if shim && !report.dry_run {
+        // 真实 git 的查找逻辑据此跳过本目录。
+        std::fs::write(shims_dir().join(SHIM_MARKER), b"")?;
+    }
+    Ok(())
+}
+
+/// 使用符号链接：程序升级后自动生效，程序被删除后 shell 会自动跳过它、找到真实 git。
+#[cfg(unix)]
+fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(exe, link)
+}
+
+/// Windows 创建符号链接需要额外权限，改用硬链接，跨卷时复制。
+#[cfg(windows)]
+fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(exe, link).or_else(|_| std::fs::copy(exe, link).map(drop))
+}
+
+#[cfg(unix)]
+fn same_program(link: &Path, exe: &Path) -> bool {
+    std::fs::read_link(link).is_ok_and(|t| t == exe)
+}
+
+#[cfg(windows)]
+fn same_program(link: &Path, exe: &Path) -> bool {
+    let read = |p: &Path| std::fs::read(p).ok();
+    read(link).is_some_and(|a| Some(a) == read(exe))
+}
+
+/// 单引号包裹的 POSIX shell 字面量；Windows 路径转成 MSYS 写法。
+fn sh_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let text = if cfg!(windows) {
+        let slashed = text.replace('\\', "/");
+        match slashed.split_once(":/") {
+            Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+            None => slashed,
+        }
+    } else {
+        text.into_owned()
+    };
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+fn env_sh() -> String {
+    let mut out = String::from("# 由 cowwt setup 生成。把 cowwt 的目录放到 PATH 最前。\n");
+    // 后处理的排在更前面：shims 必须先于其他任何目录。
+    for dir in [bin_dir(), shims_dir()] {
+        let q = sh_quote(&dir);
+        out.push_str(&format!(
+            "case \"$PATH\" in\n  {q}|{q}:*) ;;\n  *) PATH={q}:\"$PATH\" ;;\nesac\n"
+        ));
+    }
+    out + "export PATH\n"
+}
+
+fn env_fish() -> String {
+    let quote = |p: PathBuf| format!("'{}'", p.to_string_lossy().replace('\'', r"\'"));
+    format!(
+        "# 由 cowwt setup 生成。\nset -gx PATH {} {} $PATH\n",
+        quote(shims_dir()),
+        quote(bin_dir())
+    )
+}
+
+fn env_ps1() -> String {
+    let quote = |p: PathBuf| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    format!(
+        "# 由 cowwt setup 生成。\n$env:PATH = (@({}, {}) + ($env:PATH -split [IO.Path]::PathSeparator)) -join [IO.Path]::PathSeparator\n",
+        quote(shims_dir()),
+        quote(bin_dir())
+    )
+}
+
+fn install_profiles(report: &Reporter) -> Result<()> {
+    let env = home().join("env.sh");
+    if !report.dry_run {
+        write_atomic(&env, env_sh().as_bytes())?;
+    }
+    let q = sh_quote(&env);
+    let body = format!("[ -f {q} ] && . {q}");
+    for target in profile::posix_targets() {
+        if target.create || target.path.exists() {
+            let changed = profile::inject(&target.path, &body, report.dry_run)?;
+            report.item(changed, &target.path.display().to_string());
+        }
+    }
+    if let Some(file) = profile::fish_file() {
+        let text = env_fish();
+        let changed = std::fs::read_to_string(&file).ok().as_deref() != Some(&text);
+        if changed && !report.dry_run {
+            write_atomic(&file, text.as_bytes())?;
+        }
+        report.item(changed, &file.display().to_string());
+    }
+    let ps1 = home().join("env.ps1");
+    for path in powershell_profiles() {
+        if !report.dry_run {
+            write_atomic(&ps1, env_ps1().as_bytes())?;
+        }
+        let quoted = ps1.to_string_lossy().replace('\'', "''");
+        let body = format!("if (Test-Path '{quoted}') {{ . '{quoted}' }}");
+        let changed = profile::inject(&path, &body, report.dry_run)?;
+        report.item(changed, &path.display().to_string());
+    }
+    Ok(())
+}
+
+/// Windows PowerShell 与 PowerShell 7 各有自己的启动文件，位置可能被重定向到 OneDrive。
+fn powershell_profiles() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    ["powershell", "pwsh"]
+        .iter()
+        .filter_map(|shell| {
+            let mut cmd = std::process::Command::new(shell);
+            cmd.args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserAllHosts",
+            ]);
+            capture_text(&mut cmd).ok()
+        })
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// 调整注册表中的 PATH。系统级 PATH 优先于用户级，需要通过 UAC 提权修改。
+fn windows_path(add: bool, machine: bool) -> Result<()> {
+    let ours = [shims_dir(), bin_dir()]
+        .map(|p| format!("'{}'", p.to_string_lossy().replace('\'', "''")))
+        .join(",");
+    let script = |scope: &str| {
+        let prefix = if add { "$ours + " } else { "" };
+        format!(
+            "$ours = @({ours}); $old = [Environment]::GetEnvironmentVariable('PATH', '{scope}'); \
+             $rest = @($old -split ';' | Where-Object {{ $_ -and ($ours -notcontains $_) }}); \
+             $new = ({prefix}$rest) -join ';'; \
+             if ($new -ne $old) {{ [Environment]::SetEnvironmentVariable('PATH', $new, '{scope}') }}"
+        )
+    };
+    let run = |args: &[&str]| -> Result<()> {
+        let ok = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command"])
+            .args(args)
+            .status()
+            .context("无法执行 powershell")?
+            .success();
+        anyhow::ensure!(ok, "调整 PATH 失败");
+        Ok(())
+    };
+    run(&[&script("User")])?;
+    if machine {
+        let inner = script("Machine").replace('\'', "''");
+        run(&[&format!(
+            "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command','{inner}'"
+        )])?;
+    }
+    Ok(())
+}
+
+fn machine_path_has_shims() -> bool {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-Command",
+        "[Environment]::GetEnvironmentVariable('PATH', 'Machine')",
+    ]);
+    capture_text(&mut cmd).is_ok_and(|p| p.contains(&*shims_dir().to_string_lossy()))
+}
+
+/// git 对每次切换分支都会触发 post-checkout，因此先由 shell 判断是否为新工作区，
+/// 其余情况不启动任何进程；cowwt 已被删除时同样静默跳过。
+fn git_hook_command(exe: &Path) -> String {
+    let q = sh_quote(exe);
+    format!(
+        "f() {{ case \"$1\" in *[!0]*) ;; *) test -x {q} && {q} hook post-checkout \"$@\" ;; esac; :; }}; f"
+    )
+}
+
+fn install_git_hook(git: &Git, exe: &Path, report: &Reporter) -> Result<()> {
+    if !supports_config_hooks(git, &user_home()) {
+        println!(
+            "  已跳过  post-checkout 兜底（当前 git 版本不支持配置式 hook，需要 2.54 或更高）"
+        );
+        return Ok(());
+    }
+    let mut changed = false;
+    for (key, value) in [
+        ("command", git_hook_command(exe)),
+        ("event", "post-checkout".to_owned()),
+    ] {
+        let key = format!("hook.{HOOK_NAME}.{key}");
+        let current = capture_text(
+            git.at(&user_home())
+                .args(["config", "--global", "--get", &key]),
+        );
+        if current.ok().as_deref() == Some(&value) {
+            continue;
+        }
+        changed = true;
+        if !report.dry_run {
+            anyhow::ensure!(
+                succeeds(git.at(&user_home()).args([
+                    "config",
+                    "--global",
+                    "--replace-all",
+                    &key,
+                    &value
+                ])),
+                "无法写入 git 全局配置 {key}"
+            );
+        }
+    }
+    report.item(
+        changed,
+        "git 全局配置 hook.cowwt（兜底直接调用真实 git 的工具）",
+    );
+    Ok(())
+}
+
+pub fn claude_settings() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| user_home().join(".claude"), PathBuf::from)
+        .join("settings.json")
+}
+
+fn is_ours(entry: &Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("cowwt") && c.ends_with(CLAUDE_COMMAND_TAIL))
+            })
+        })
+}
+
+fn install_claude_hook(exe: &Path, report: &Reporter) -> Result<()> {
+    let file = claude_settings();
+    let old = read_json(&file)?;
+    let mut new = old.clone();
+    let command = format!("{}{CLAUDE_COMMAND_TAIL}", sh_quote(exe));
+    let hooks = new
+        .as_object_mut()
+        .and_then(|o| {
+            o.entry("hooks")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        })
+        .with_context(|| format!("{} 的结构不符合预期", file.display()))?;
+    for event in CLAUDE_EVENTS {
+        let list = hooks
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .with_context(|| format!("{} 中的 {event} 不是数组", file.display()))?;
+        list.retain(|e| !is_ours(e));
+        if !list.is_empty() {
+            println!("  已跳过  {}：已有其他 {event} hook", file.display());
+            return Ok(());
+        }
+        list.push(json!({ "hooks": [{ "type": "command", "command": command }] }));
+    }
+    save_json(&file, &old, &new, report)
+}
+
+fn install_cursor(repo: &Path, report: &Reporter) -> Result<()> {
+    let file = repo.join(".cursor").join("worktrees.json");
+    let old = read_json(&file)?;
+    let mut new = old.clone();
+    let object = new
+        .as_object_mut()
+        .with_context(|| format!("{} 的结构不符合预期", file.display()))?;
+    let keys = [
+        "setup-worktree",
+        "setup-worktree-unix",
+        "setup-worktree-windows",
+    ];
+    if !keys.iter().any(|k| object.contains_key(*k)) {
+        object.insert(keys[0].into(), json!([]));
+    }
+    for key in keys {
+        match object.get_mut(key) {
+            Some(Value::Array(list)) => {
+                if !list.iter().any(|c| c == CURSOR_COMMAND) {
+                    // 放在最前：后续的安装命令可以直接利用已有依赖。
+                    list.insert(0, json!(CURSOR_COMMAND));
+                }
+            }
+            Some(_) => println!(
+                "  请手动处理  {} 的 {key} 是脚本文件，请在脚本开头加入 {CURSOR_COMMAND}",
+                file.display()
+            ),
+            None => {}
+        }
+    }
+    save_json(&file, &old, &new, report)
+}
+
+fn read_json(file: &Path) -> Result<Value> {
+    match std::fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} 不是有效的 JSON，未作改动", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_json(file: &Path, old: &Value, new: &Value, report: &Reporter) -> Result<()> {
+    let changed = old != new;
+    if changed && !report.dry_run {
+        profile::backup(file)?;
+        write_atomic(file, (serde_json::to_string_pretty(new)? + "\n").as_bytes())?;
+    }
+    report.item(changed, &file.display().to_string());
+    Ok(())
+}
+
+pub fn uninstall() -> Result<i32> {
+    let git = Git::discover(&[])?;
+    let mut failed = false;
+    let done = |what: String| println!("  已移除  {what}");
+
+    for target in profile::posix_targets() {
+        if profile::remove(&target.path)? {
+            done(target.path.display().to_string());
+        }
+    }
+    for path in powershell_profiles() {
+        if profile::remove(&path)? {
+            done(path.display().to_string());
+        }
+    }
+    if let Some(file) = profile::fish_file().filter(|f| f.exists()) {
+        remove_any(&file)?;
+        done(file.display().to_string());
+    }
+    if cfg!(windows) {
+        windows_path(false, machine_path_has_shims())?;
+    }
+    let section = format!("hook.{HOOK_NAME}");
+    if succeeds(
+        git.at(&user_home())
+            .args(["config", "--global", "--remove-section", &section]),
+    ) {
+        done(format!("git 全局配置 {section}"));
+    }
+    if remove_claude_hook()? {
+        done(claude_settings().display().to_string());
+    }
+    for repo in registered_repos() {
+        if !repo.is_dir() {
+            continue;
+        }
+        match purge_state(&git, &repo) {
+            Ok(()) => done(repo.join("cowwt").display().to_string()),
+            Err(e) => {
+                failed = true;
+                eprintln!("  未能清理  {}: {e:#}", repo.display());
+            }
+        }
+    }
+    if failed {
+        // 保留仓库登记，解决占用后可以再次执行。
+        remove_any(&shims_dir())?;
+        eprintln!("部分缓存挂载仍在使用，关闭相关进程后请再次运行 cowwt uninstall。");
+        return Ok(1);
+    }
+    remove_home()?;
+    println!("完成。所有工作区都没有改动。");
+    let exe = std::env::current_exe()?;
+    if exe.exists() {
+        println!("如需删除程序本身，请用安装时的方式移除 {}", exe.display());
+    }
+    Ok(0)
+}
+
+fn remove_claude_hook() -> Result<bool> {
+    let file = claude_settings();
+    let Ok(old) = read_json(&file) else {
+        return Ok(false);
+    };
+    let mut new = old.clone();
+    if let Some(hooks) = new.get_mut("hooks").and_then(Value::as_object_mut) {
+        for event in CLAUDE_EVENTS {
+            if let Some(list) = hooks.get_mut(event).and_then(Value::as_array_mut) {
+                let before = list.len();
+                list.retain(|e| !is_ours(e));
+                if list.is_empty() && before > 0 {
+                    hooks.shift_remove(event);
+                }
+            }
+        }
+        if hooks.is_empty() && old != new {
+            if let Some(root) = new.as_object_mut() {
+                root.shift_remove("hooks");
+            }
+        }
+    }
+    if old == new {
+        return Ok(false);
+    }
+    write_atomic(
+        &file,
+        (serde_json::to_string_pretty(&new)? + "\n").as_bytes(),
+    )?;
+    Ok(true)
+}
+
+/// 删除数据目录，但保留用户自己写的全局配置。
+fn remove_home() -> Result<()> {
+    let dir = home();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    let mut kept = false;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == "config.toml" {
+            kept = true;
+        } else if let Err(e) = remove_any(&entry.path()) {
+            // Windows 无法删除正在运行的程序。
+            kept = true;
+            eprintln!("  未能删除  {}: {e}", entry.path().display());
+        }
+    }
+    if kept {
+        println!("  已保留  {}", dir.display());
+    } else {
+        std::fs::remove_dir(&dir)?;
+    }
+    Ok(())
+}

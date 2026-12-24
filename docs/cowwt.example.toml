@@ -1,0 +1,53 @@
+# cowwt 配置示例。下面全部是默认值，只需写出想改的部分。
+# 位置：仓库根目录的 .cowwt.toml，或 .cowwt.local.toml，或 ~/.cowwt/config.toml。
+#
+# Example cowwt configuration. Everything below is a default; write only what you want to change.
+# Location: .cowwt.toml or .cowwt.local.toml in the repository root, or ~/.cowwt/config.toml.
+
+# 设为 false 时在该仓库中停用 cowwt。
+# Set to false to disable cowwt in this repository.
+enabled = true
+
+# "warm"   检出源码并带入下方的忽略缓存
+#          Check out source files and bring along the ignored caches listed below
+# "strict" 只检出被跟踪的文件，与原生 git 相同
+#          Check out tracked files only, same as plain git
+mode = "warm"
+
+# 文件系统不支持写时复制时：
+# When the file system does not support copy-on-write:
+# "auto"         正常检出，只拷贝不超过 1 MB 的单个配置文件
+#                Normal checkout; copy only individual config files of up to 1 MB
+# "reflink-only" 正常检出，不拷贝任何忽略文件
+#                Normal checkout; copy no ignored files
+# "overlay"      Linux：用 fuse-overlayfs 共享热基线中的缓存目录
+#                Linux: share the warm baseline's cache directories through fuse-overlayfs
+fallback = "auto"
+
+# 使用热基线，并在删除已合并的工作区时自动更新它。
+# Use the warm baseline, and update it automatically when a merged worktree is removed.
+warm_baseline = true
+
+# `cowwt add -b <分支>` 省略路径时的位置，相对主工作区。
+# Where `cowwt add -b <branch>` puts the worktree when no path is given, relative to the main worktree.
+worktree_dir = "../{repo}.worktrees/{branch}"
+
+[copy_ignored]
+# 不含斜杠的名字匹配任意层级；含斜杠的从仓库根开始匹配；支持 * ? **。
+# Names without a slash match at any depth; names with a slash match from the repository root; * ? ** are supported.
+include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
+exclude = ["**/.git", ".claude/worktrees", "**/*.sock", "**/*.pid"]
+
+[relocate]
+# 启动脚本、激活脚本、可编辑安装
+# Launcher scripts, activation scripts, editable installs
+python_venv = true
+# dep-info，并让固化了源路径的单元重新编译
+# dep-info, and rebuild units that baked in the source path
+cargo_target = true
+# 包管理器写入的绝对路径
+# Absolute paths written by package managers
+node_modules = true
+# 指向源工作区的绝对符号链接与目录联接
+# Absolute symbolic links and junctions pointing to the source worktree
+links = true

@@ -1,0 +1,251 @@
+//! setup / uninstall 与各工具的 hook 协议。
+
+mod common;
+use common::*;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn hook(sb: &Sandbox, dir: &Path, json: &str) -> Output {
+    let mut cmd = Command::new(EXE);
+    sb.env(&mut cmd, dir);
+    let mut child = cmd
+        .args(["hook", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(json.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn event(name: &str, cwd: &Path, key: &str, value: &str) -> String {
+    format!(
+        "{{\"hook_event_name\":{name:?},\"cwd\":{:?},{key:?}:{value:?}}}",
+        cwd.to_str().unwrap()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_and_uninstall_round_trip() {
+    let sb = Sandbox::new();
+    std::fs::remove_dir_all(sb.home.join(".cowwt")).unwrap();
+    let rc = "export A=1\n";
+    for f in [".zshrc", ".bashrc", ".profile"] {
+        write(&sb.home.join(f), rc);
+    }
+    let settings =
+        "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"Z\": \"1\",\n    \"A\": \"2\"\n  }\n}\n";
+    write(&sb.home.join(".claude/settings.json"), settings);
+    let gitconfig = read(&sb.home.join(".gitconfig"));
+    let before = snapshot(&sb.home);
+
+    ok(&sb.cowwt(&sb.root, &["setup", "--dry-run"]));
+    assert_eq!(snapshot(&sb.home), before, "预览不能产生改动");
+    ok(&sb.cowwt(&sb.root, &["setup"]));
+    assert_eq!(
+        read(&sb.home.join(".claude/settings.json")),
+        settings,
+        "默认不改动 Claude Code 设置"
+    );
+    ok(&sb.cowwt(&sb.root, &["setup", "--claude-hook"]));
+    let after = read(&sb.home.join(".zshrc"));
+    ok(&sb.cowwt(&sb.root, &["setup", "--claude-hook"]));
+    assert_eq!(read(&sb.home.join(".zshrc")), after, "重复执行应当不变");
+    assert_eq!(after.matches(">>> cowwt >>>").count(), 1);
+    assert!(read(&sb.home.join(".claude/settings.json")).contains("hook claude"));
+
+    // 新开的 shell 应当优先使用 shim，并能识别 git cow。
+    for shell in ["bash", "zsh"] {
+        let mut cmd = Command::new(shell);
+        sb.env(&mut cmd, &sb.root);
+        let path = std::env::var_os("PATH").unwrap();
+        cmd.env("PATH", path)
+            .args(["-ic", "command -v git; git cow --version; git cow doctor"]);
+        let Ok(out) = cmd.output() else { continue };
+        let out = text(&out.stdout);
+        assert!(
+            out.contains(sb.shims().join("git").to_str().unwrap()),
+            "{shell}: {out}"
+        );
+        assert!(out.contains("cowwt 0."), "{shell}: {out}");
+        assert!(out.contains("[正常] 透明接管"), "{shell}: {out}");
+    }
+
+    // 有业务工作区和基线时卸载，工作区必须原封不动。
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/p/i.js"), "x");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    if sb.supports_cow() {
+        ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    }
+    let wt = snapshot(&sb.root.join("wt"));
+    write(
+        &sb.home.join(".bashrc"),
+        &(read(&sb.home.join(".bashrc")) + "export LATER=1\n"),
+    );
+    ok(&sb.cowwt(&sb.root, &["uninstall"]));
+    assert!(!sb.home.join(".cowwt").exists());
+    assert!(!repo.join(".git/cowwt/baseline").exists());
+    assert_eq!(snapshot(&sb.root.join("wt")), wt);
+    assert_eq!(read(&sb.home.join(".zshrc")), rc);
+    assert_eq!(
+        read(&sb.home.join(".bashrc")),
+        "export A=1\nexport LATER=1\n"
+    );
+    assert_eq!(read(&sb.home.join(".claude/settings.json")), settings);
+    assert_eq!(read(&sb.home.join(".gitconfig")).trim(), gitconfig.trim());
+    assert!(
+        !sb.home.join(".zshenv").exists(),
+        "setup 新建的文件应当删除"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_hook_covers_tools_that_call_git_directly() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join(".env"), "S=1");
+    let out = text(&ok(&sb.cowwt(&sb.root, &["setup", "--no-shim"])).stdout);
+    if out.contains("不支持配置式 hook") {
+        return;
+    }
+    let real = cowwt_git_shim::find_real_git().unwrap();
+    let direct = |args: &[&str]| {
+        let mut cmd = Command::new(&real);
+        sb.env(&mut cmd, &repo);
+        ok(&cmd.args(args).output().unwrap()).clone()
+    };
+    direct(&["worktree", "add", "../wt"]);
+    assert_eq!(read(&sb.root.join("wt/.env")), "S=1");
+    // 普通的切换分支不触发，明确绕过时也不触发。
+    direct(&["checkout", "-q", "-b", "other"]);
+    ok(&sb.native(&repo, &["worktree", "add", "../raw"]));
+    assert!(!sb.root.join("raw/.env").exists());
+}
+
+#[test]
+fn claude_worktree_protocol() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join(".env"), "S=1");
+    let create = event("WorktreeCreate", &repo, "name", "feat/one");
+    let out = hook(&sb, &repo, &create);
+    let path = repo.join(".claude/worktrees/feat+one");
+    assert_eq!(text(&ok(&out).stdout), format!("{}\n", path.display()));
+    assert_eq!(read(&path.join(".env")), "S=1");
+    assert_eq!(
+        text(&sb.native(&path, &["branch", "--show-current"]).stdout),
+        "worktree-feat+one\n"
+    );
+    // 同名再次创建时复用。
+    assert_eq!(
+        text(&ok(&hook(&sb, &repo, &create)).stdout),
+        format!("{}\n", path.display())
+    );
+
+    // 未合并的提交不能随工作区一起丢失。
+    write(&path.join("work.txt"), "w");
+    sb.commit(&path, "work");
+    ok(&hook(
+        &sb,
+        &repo,
+        &event(
+            "WorktreeRemove",
+            &repo,
+            "worktree_path",
+            path.to_str().unwrap(),
+        ),
+    ));
+    assert!(!path.exists());
+    let branches = || text(&sb.native(&repo, &["branch", "--list", "worktree-*"]).stdout);
+    assert!(branches().contains("worktree-feat+one"));
+    ok(&hook(&sb, &repo, &create));
+    assert_eq!(read(&path.join("work.txt")), "w");
+
+    ok(&hook(
+        &sb,
+        &repo,
+        &event("WorktreeCreate", &repo, "name", "clean"),
+    ));
+    let clean = repo.join(".claude/worktrees/clean");
+    ok(&hook(
+        &sb,
+        &repo,
+        &event(
+            "WorktreeRemove",
+            &repo,
+            "worktree_path",
+            clean.to_str().unwrap(),
+        ),
+    ));
+    assert!(!branches().contains("worktree-clean"));
+
+    for bad in ["../evil", "", ".."] {
+        assert!(
+            !hook(&sb, &repo, &event("WorktreeCreate", &repo, "name", bad))
+                .status
+                .success(),
+            "{bad:?}"
+        );
+    }
+    let main = event(
+        "WorktreeRemove",
+        &repo,
+        "worktree_path",
+        repo.to_str().unwrap(),
+    );
+    assert!(!hook(&sb, &repo, &main).status.success());
+    assert!(repo.join("a.txt").exists());
+}
+
+#[test]
+fn cursor_project_file() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let file = repo.join(".cursor/worktrees.json");
+    write(&file, "{\"setup-worktree\": [\"npm ci\"]}");
+    ok(&sb.cowwt(
+        &sb.root,
+        &["setup", "--no-shim", "--no-git-hook", "--cursor", "repo"],
+    ));
+    let once = read(&file);
+    assert!(once.find("cowwt hook cursor").unwrap() < once.find("npm ci").unwrap());
+    ok(&sb.cowwt(
+        &sb.root,
+        &["setup", "--no-shim", "--no-git-hook", "--cursor", "repo"],
+    ));
+    assert_eq!(read(&file), once);
+
+    write(&repo.join(".env"), "S=1");
+    ok(&sb.native(&repo, &["worktree", "add", "../wt"]));
+    ok(&sb.cowwt(&sb.root.join("wt"), &["hook", "cursor"]));
+    assert_eq!(read(&sb.root.join("wt/.env")), "S=1");
+}
+
+#[test]
+fn missing_program_falls_back_to_real_git() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let shim = sb
+        .shims()
+        .join(if cfg!(windows) { "git.exe" } else { "git" });
+    std::fs::remove_file(&shim).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/nonexistent/cowwt", &shim).unwrap();
+    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+    sb.env(&mut cmd, &repo);
+    cmd.args([
+        if cfg!(windows) { "/C" } else { "-c" },
+        "git rev-parse --is-inside-work-tree",
+    ]);
+    assert_eq!(text(&ok(&cmd.output().unwrap()).stdout).trim(), "true");
+}

@@ -1,0 +1,9 @@
+[package]
+name = "cowwt-git-shim"
+description = "cowwt 的透明 git 拦截层：零依赖的参数扫描与真实 git 定位"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

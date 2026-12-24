@@ -1,0 +1,181 @@
+//! 仓库与 worktree 的发现。
+
+use super::cmd::{capture, capture_text, Git};
+use super::index::HashKind;
+use crate::fs::canonical;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct Worktree {
+    pub root: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub bare: bool,
+}
+
+impl Worktree {
+    /// 该 worktree 私有的 git 目录（索引所在处）。
+    pub fn git_dir(&self) -> Option<PathBuf> {
+        resolve_git_dir(&self.root)
+    }
+}
+
+/// 解析 `<root>/.git`：可能是目录，也可能是 `gitdir:` 指针文件。
+pub fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let target = text.strip_prefix("gitdir:")?.trim();
+    Some(root.join(target))
+}
+
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub git: Git,
+    pub common_dir: PathBuf,
+    pub hash: HashKind,
+}
+
+impl Repo {
+    /// 在用户命令的上下文里定位仓库。没有任何提交时返回错误，由调用方转交原生 git。
+    pub fn from_user_context(git: &Git) -> Result<Self> {
+        let out = capture_text(git.as_user().args([
+            "rev-parse",
+            "--show-object-format",
+            "--git-common-dir",
+            "HEAD",
+        ]))?;
+        Self::build(git, &out, &git.effective_cwd()?)
+    }
+
+    /// 定位 `dir` 所在的仓库，允许还没有提交。
+    pub fn at(git: &Git, dir: &Path) -> Result<Self> {
+        let out = capture_text(git.at(dir).args([
+            "rev-parse",
+            "--show-object-format",
+            "--git-common-dir",
+        ]))?;
+        Self::build(git, &out, dir)
+    }
+
+    fn build(git: &Git, out: &str, base: &Path) -> Result<Self> {
+        let mut lines = out.lines();
+        let hash = match lines.next() {
+            Some("sha256") => HashKind::Sha256,
+            _ => HashKind::Sha1,
+        };
+        let common = lines.next().context("无法定位 git 目录")?;
+        Ok(Self {
+            git: git.clone(),
+            common_dir: canonical(&base.join(common)),
+            hash,
+        })
+    }
+
+    /// cowwt 在该仓库内的私有状态目录，对 git 的各种列表都不可见。
+    pub fn state_dir(&self) -> PathBuf {
+        self.common_dir.join("cowwt")
+    }
+
+    /// 以公共 git 目录为上下文执行命令，不依赖任何具体 worktree。
+    pub fn git_cmd(&self) -> std::process::Command {
+        let mut cmd = self.git.at(&self.common_dir);
+        cmd.env("GIT_DIR", &self.common_dir);
+        cmd
+    }
+
+    /// 全部仍然存在的 worktree，主工作区在最前。
+    pub fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let out = capture(self.git_cmd().args(["worktree", "list", "--porcelain"]))?;
+        Ok(parse_worktrees(&String::from_utf8_lossy(&out))
+            .into_iter()
+            .filter(|w| w.bare || w.root.join(".git").exists())
+            .collect())
+    }
+
+    /// 主工作区根目录；裸仓库没有。
+    pub fn main_root(&self) -> Option<PathBuf> {
+        self.worktrees()
+            .ok()?
+            .into_iter()
+            .next()
+            .filter(|w| !w.bare)
+            .map(|w| w.root)
+    }
+
+    /// 默认分支：优先远端 HEAD，其次常见的本地分支名。
+    pub fn default_branches(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(name) =
+            capture_text(
+                self.git_cmd()
+                    .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
+            )
+        {
+            if let Some(short) = name.strip_prefix("refs/remotes/origin/") {
+                out.push(format!("refs/heads/{short}"));
+            }
+            out.push(name);
+        } else {
+            out.extend(["refs/heads/main", "refs/heads/master"].map(String::from));
+        }
+        out.retain(|r| self.commit(r).is_some());
+        out
+    }
+
+    pub fn commit(&self, rev: &str) -> Option<String> {
+        capture_text(
+            self.git_cmd()
+                .args(["rev-parse", "-q", "--verify"])
+                .arg(format!("{rev}^{{commit}}")),
+        )
+        .ok()
+        .filter(|s| !s.is_empty())
+    }
+}
+
+fn parse_worktrees(text: &str) -> Vec<Worktree> {
+    let mut out: Vec<Worktree> = Vec::new();
+    for line in text.lines() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        if key == "worktree" {
+            out.push(Worktree {
+                root: PathBuf::from(value),
+                head: None,
+                branch: None,
+                bare: false,
+            });
+            continue;
+        }
+        let Some(current) = out.last_mut() else {
+            continue;
+        };
+        match key {
+            "HEAD" => current.head = Some(value.to_owned()),
+            "branch" => current.branch = Some(value.to_owned()),
+            "bare" => current.bare = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain_listing() {
+        let list = parse_worktrees(
+            "worktree /a b\nHEAD 1\nbranch refs/heads/x\n\nworktree /c\nbare\n\nworktree /d\nHEAD 2\ndetached\n",
+        );
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].root, Path::new("/a b"));
+        assert_eq!(list[0].branch.as_deref(), Some("refs/heads/x"));
+        assert!(list[1].bare);
+        assert_eq!(list[2].branch, None);
+    }
+}

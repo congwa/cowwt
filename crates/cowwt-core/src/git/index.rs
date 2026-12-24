@@ -1,0 +1,293 @@
+//! git 索引的最小读写。
+//!
+//! 只做一件事：把已知内容正确的条目改成新文件的 stat，让 git 不必重新计算哈希。
+//! 支持 v2 / v3 / v4 以及 SHA-1 / SHA-256。拆分索引与稀疏目录索引不在此处理，
+//! 由调用方先让 git 转换成完整索引。
+
+use crate::fs::{Kind, Stat};
+use anyhow::{bail, ensure, Context, Result};
+use sha1::Digest;
+use std::ops::Range;
+
+const SIGNATURE: &[u8; 4] = b"DIRC";
+const HEADER_LEN: usize = 12;
+/// 对象 ID 之前的定长 stat 区域。
+const STAT_LEN: usize = 40;
+const FLAG_ASSUME_VALID: u16 = 0x8000;
+const FLAG_EXTENDED: u16 = 0x4000;
+const STAGE_MASK: u16 = 0x3000;
+const EXT_SKIP_WORKTREE: u16 = 0x4000;
+const EXT_INTENT_TO_ADD: u16 = 0x2000;
+const MODE_TYPE_MASK: u32 = 0o170_000;
+const MODE_REGULAR: u32 = 0o100_000;
+const MODE_SYMLINK: u32 = 0o120_000;
+const MODE_EXEC_BIT: u32 = 0o100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKind {
+    Sha1,
+    Sha256,
+}
+
+impl HashKind {
+    fn len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha1 => sha1::Sha1::digest(data).to_vec(),
+            Self::Sha256 => sha2::Sha256::digest(data).to_vec(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Entry {
+    offset: usize,
+    /// 以 `/` 分隔的仓库相对路径。
+    pub path: Vec<u8>,
+    ctime: (u32, u32),
+    mtime: (u32, u32),
+    ino: u32,
+    mode: u32,
+    size: u32,
+    /// 普通的已合并条目：没有冲突，也没有 assume-unchanged、skip-worktree 等标记。
+    plain: bool,
+}
+
+impl Entry {
+    pub fn is_regular(&self) -> bool {
+        self.mode & MODE_TYPE_MASK == MODE_REGULAR
+    }
+
+    /// 能否相信磁盘文件内容就是该条目记录的对象。
+    ///
+    /// 与 git 的判断一致，并额外要求 mtime 早于索引写入时间，排除“同一时刻被改动”的可能。
+    pub fn matches(&self, st: &Stat, index_mtime: (u32, u32)) -> bool {
+        let same_time = |a: (u32, u32), b: (u32, u32)| {
+            // 部分 git 构建不记录纳秒。
+            a.0 == b.0 && (a.1 == b.1 || a.1 == 0)
+        };
+        self.plain
+            && self.kind_matches(st.kind)
+            && self.size == st.size
+            && self.mtime < index_mtime
+            && same_time(self.mtime, st.mtime)
+            && same_time(self.ctime, st.ctime)
+            && (self.ino == 0 || self.ino == st.ino)
+    }
+
+    /// 克隆结果是否仍对应该条目：克隆保留 mtime 与大小，不同则说明源文件中途被改过。
+    pub fn matches_clone(&self, st: &Stat) -> bool {
+        self.kind_matches(st.kind)
+            && self.size == st.size
+            && self.mtime.0 == st.mtime.0
+            && (self.mtime.1 == st.mtime.1 || self.mtime.1 == 0)
+    }
+
+    fn kind_matches(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::File { executable } => {
+                self.is_regular()
+                    && (cfg!(windows) || executable == (self.mode & MODE_EXEC_BIT != 0))
+            }
+            Kind::Symlink => self.mode & MODE_TYPE_MASK == MODE_SYMLINK,
+            Kind::Dir | Kind::Other => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Index {
+    data: Vec<u8>,
+    hash: HashKind,
+    entries_end: usize,
+    /// 缓存树扩展：保留它可以加快后续 git 命令；其余扩展与具体工作区绑定，一律丢弃。
+    tree_ext: Option<Range<usize>>,
+    pub entries: Vec<Entry>,
+}
+
+fn be32(data: &[u8], at: usize) -> Result<u32> {
+    let bytes = data.get(at..at + 4).context("索引文件不完整")?;
+    Ok(u32::from_be_bytes(bytes.try_into()?))
+}
+
+fn be16(data: &[u8], at: usize) -> Result<u16> {
+    let bytes = data.get(at..at + 2).context("索引文件不完整")?;
+    Ok(u16::from_be_bytes(bytes.try_into()?))
+}
+
+/// v4 使用的变长整数，返回值与占用字节数。
+fn varint(data: &[u8]) -> Result<(usize, usize)> {
+    let mut value = 0usize;
+    for (i, byte) in data.iter().enumerate() {
+        value = value
+            .checked_shl(7)
+            .and_then(|v| v.checked_add((byte & 0x7F) as usize))
+            .context("索引变长整数溢出")?;
+        if byte & 0x80 == 0 {
+            return Ok((value, i + 1));
+        }
+        value += 1;
+    }
+    bail!("索引变长整数不完整")
+}
+
+impl Index {
+    /// 解析索引。需要 git 先行转换的格式会返回错误。
+    pub fn parse(data: Vec<u8>, hash: HashKind) -> Result<Self> {
+        ensure!(data.get(..4) == Some(SIGNATURE), "不是 git 索引文件");
+        let version = be32(&data, 4)?;
+        ensure!((2..=4).contains(&version), "不支持的索引版本 {version}");
+        let count = be32(&data, 8)? as usize;
+        let body_end = data
+            .len()
+            .checked_sub(hash.len())
+            .context("索引文件不完整")?;
+
+        let mut entries = Vec::with_capacity(count.min(data.len() / STAT_LEN));
+        let mut at = HEADER_LEN;
+        let mut prev: Vec<u8> = Vec::new();
+        for _ in 0..count {
+            let start = at;
+            let flags_at = start + STAT_LEN + hash.len();
+            let flags = be16(&data, flags_at)?;
+            let mut plain = flags & (FLAG_ASSUME_VALID | STAGE_MASK) == 0;
+            let mut name_at = flags_at + 2;
+            if flags & FLAG_EXTENDED != 0 {
+                let ext = be16(&data, name_at)?;
+                plain &= ext & (EXT_SKIP_WORKTREE | EXT_INTENT_TO_ADD) == 0;
+                name_at += 2;
+            }
+            let mut path = Vec::new();
+            if version == 4 {
+                let (strip, used) = varint(data.get(name_at..body_end).context("索引文件不完整")?)?;
+                let keep = prev.len().checked_sub(strip).context("索引路径压缩有误")?;
+                path.extend_from_slice(&prev[..keep]);
+                name_at += used;
+            }
+            let rest = data.get(name_at..body_end).context("索引文件不完整")?;
+            let len = rest
+                .iter()
+                .position(|&b| b == 0)
+                .context("索引路径没有结尾")?;
+            path.extend_from_slice(&rest[..len]);
+            let name_end = name_at + len;
+            // v2/v3 用 1 到 8 个 NUL 把条目补齐到 8 的倍数；v4 只有一个结尾 NUL。
+            at = if version == 4 {
+                name_end + 1
+            } else {
+                start + ((name_end - start + 8) & !7)
+            };
+            ensure!(at <= body_end, "索引文件不完整");
+            prev.clone_from(&path);
+            entries.push(Entry {
+                offset: start,
+                path,
+                ctime: (be32(&data, start)?, be32(&data, start + 4)?),
+                mtime: (be32(&data, start + 8)?, be32(&data, start + 12)?),
+                ino: be32(&data, start + 20)?,
+                mode: be32(&data, start + 24)?,
+                size: be32(&data, start + 36)?,
+                plain,
+            });
+        }
+
+        let entries_end = at;
+        let mut tree_ext = None;
+        while at + 8 <= body_end {
+            let sig = &data[at..at + 4];
+            let end = at + 8 + be32(&data, at + 4)? as usize;
+            ensure!(end <= body_end, "索引扩展不完整");
+            match sig {
+                b"TREE" => tree_ext = Some(at..end),
+                // 可选扩展以大写字母开头，其余必须理解才能使用该索引。
+                _ if sig[0].is_ascii_uppercase() => {}
+                _ => bail!("索引使用了扩展 {}", String::from_utf8_lossy(sig)),
+            }
+            at = end;
+        }
+        Ok(Self {
+            data,
+            hash,
+            entries_end,
+            tree_ext,
+            entries,
+        })
+    }
+
+    /// 条目记录的对象 ID。
+    pub fn oid(&self, i: usize) -> &[u8] {
+        let at = self.entries[i].offset + STAT_LEN;
+        &self.data[at..at + self.hash.len()]
+    }
+
+    /// 条目已就位：写入新文件的 stat。
+    pub fn adopt(&mut self, i: usize, st: &Stat) {
+        let at = self.entries[i].offset;
+        for (slot, value) in [
+            st.ctime.0, st.ctime.1, st.mtime.0, st.mtime.1, st.dev, st.ino,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.put(at + slot * 4, value);
+        }
+        self.put(at + 28, st.uid);
+        self.put(at + 32, st.gid);
+        self.put(at + 36, st.size);
+    }
+
+    /// 条目未就位：清空 stat 并去掉“不必检查”的标记，迫使 git 重新检出。
+    pub fn invalidate(&mut self, i: usize) {
+        let at = self.entries[i].offset;
+        for slot in [0, 4, 8, 12, 16, 20, 28, 32, 36] {
+            self.put(at + slot, 0);
+        }
+        let flags_at = at + STAT_LEN + self.hash.len();
+        self.data[flags_at] &= !((FLAG_ASSUME_VALID >> 8) as u8);
+        if self.data[flags_at] & (FLAG_EXTENDED >> 8) as u8 != 0 {
+            self.data[flags_at + 2] &= !((EXT_SKIP_WORKTREE >> 8) as u8);
+        }
+    }
+
+    fn put(&mut self, at: usize, value: u32) {
+        self.data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// 序列化为可直接写盘的索引文件。
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.data.len());
+        out.extend_from_slice(&self.data[..self.entries_end]);
+        if let Some(range) = &self.tree_ext {
+            out.extend_from_slice(&self.data[range.clone()]);
+        }
+        let digest = self.hash.digest(&out);
+        out.extend_from_slice(&digest);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_matches_git_encoding() {
+        assert_eq!(varint(&[0x05]).unwrap(), (5, 1));
+        assert_eq!(varint(&[0x80, 0x00]).unwrap(), (128, 2));
+        assert!(varint(&[0x80]).is_err());
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(Index::parse(b"nope".to_vec(), HashKind::Sha1).is_err());
+        let mut truncated = b"DIRC\0\0\0\x02\0\0\0\x05".to_vec();
+        truncated.extend([0; 20]);
+        assert!(Index::parse(truncated, HashKind::Sha1).is_err());
+    }
+}

@@ -1,0 +1,176 @@
+# cowwt
+
+[简体中文](README.md) | **English**
+
+Makes `git worktree` use copy-on-write transparently: worktrees are created faster, take almost no extra space, and come with warm dependencies and build caches.
+
+Install it once and run `cowwt setup` once. After that, keep using `git worktree` and your AI coding tools exactly as before.
+
+## What it solves
+
+Plain `git worktree add` writes the whole repository again, and the new directory has no `node_modules`, `target`, `.venv` or `.env`, so every worktree is a cold start. With several tasks running in parallel, both the time and the disk space multiply.
+
+cowwt clones data blocks from an existing worktree, then lets git itself verify and finish the job:
+
+- **Source files are fully equivalent to plain git**: output, exit codes, branches and file contents all match. Uncommitted changes in the source worktree are not carried over.
+- **Caches work right away**: ignored dependency and build directories are brought along, and absolute paths inside them are corrected.
+- **Fully isolated**: copy-on-write guarantees that writes in one worktree never affect another.
+- **Falls back automatically**: if any acceleration step fails, cowwt cleans up and uses a normal git checkout instead.
+
+Measured on an Apple silicon Mac with a synthetic repository of 20,000 source files (plus 60,000 `node_modules` files):
+
+| Operation | Time | Extra disk space |
+| --- | --- | --- |
+| Plain `git worktree add` (no dependencies) | 1.60 s | about 157 MB |
+| cowwt, source only | 0.49 s | about 8 MB |
+| cowwt, including `node_modules` | 1.38 s | about 30 MB |
+
+Once cowwt has taken over, every other git command takes about 1.3 ms longer.
+
+## Installation
+
+From source (requires Rust 1.89 or later):
+
+```bash
+cargo install --path crates/cowwt-cli
+```
+
+From a published release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.ps1 | iex
+```
+
+Then enable it:
+
+```bash
+cowwt setup
+```
+
+Open a new terminal and you are done. `cowwt setup --dry-run` previews the changes first, and `cowwt doctor` checks the status at any time.
+
+The program's own messages are currently in Chinese only.
+
+## What setup does
+
+1. Places an entry named `git` in `~/.cowwt/shims` (`%LOCALAPPDATA%\cowwt\shims` on Windows) and puts it first in `PATH` through your shell startup files. Only `git worktree add / remove / prune` is handled by cowwt; every other command goes straight to the real git.
+2. Registers a `post-checkout` hook in the global git configuration. It covers tools that call the real git directly instead of going through `PATH`: git checks out the source files normally, then the caches are filled in automatically. It is a config-based hook (git 2.54 or later), so it does not occupy `core.hooksPath` and does not interfere with hooks the repository already has.
+
+Options:
+
+| Option | Effect |
+| --- | --- |
+| `--no-shim` | Do not take over `git`; only enable the `git cow` subcommand |
+| `--no-git-hook` | Do not register the fallback hook |
+| `--claude-hook` | Let cowwt's hook handle worktree creation in Claude Code |
+| `--cursor <repo>` | Write `.cursor/worktrees.json` in that repository |
+| `--system-path` | Windows: also adjust the system-level `PATH` so that GUI programs are covered |
+
+Claude Code already creates worktrees with the git found in `PATH`, so it is covered by default and usually does not need `--claude-hook`. Registering that hook replaces Claude Code's built-in logic, and worktrees are no longer cleaned up automatically when a subtask ends. Enable it only if Claude Code bypasses `PATH`.
+
+## Everyday use
+
+Use git as usual:
+
+```bash
+git worktree add ../feat-login -b feat/login
+git worktree remove ../feat-login
+```
+
+To get completely native behavior for one command:
+
+```bash
+COWWT_BYPASS=1 git worktree add ../raw
+```
+
+Explicit commands are available too. `cowwt` and `git cow` are equivalent:
+
+| Command | Effect |
+| --- | --- |
+| `git cow add -b feat/pay` | Create a worktree; the path is optional |
+| `git cow add --strict …` / `--warm …` | Choose whether to bring caches along, for this run only |
+| `git cow remove --warm <path>` | Hand the caches over to the warm baseline before removing |
+| `git cow compact --all` | Make existing worktrees share identical content with the main worktree |
+| `git cow baseline refresh` / `status` / `clear` | Manage the warm baseline |
+| `git cow stats` | Show the size of each worktree and how much of it is shared |
+| `git cow doctor` | Check the environment and explain why copy-on-write is not being used |
+
+`compact` replaces files, so run it when no program is reading or writing the target worktree.
+
+### Warm baseline
+
+The warm baseline is a hidden directory inside `.git/cowwt` that holds only clean source files and prepared caches. It does not appear in `git worktree list`. When you remove a worktree that has been merged and has newer caches, cowwt hands its caches over to the baseline automatically, and the next worktree benefits right away.
+
+## Configuration
+
+No configuration is required. To adjust something, put `.cowwt.toml` in the repository root (it can be committed and shared), personal overrides in `.cowwt.local.toml`, and global defaults in `~/.cowwt/config.toml`. See [docs/cowwt.example.toml](docs/cowwt.example.toml) for a complete example.
+
+```toml
+mode = "warm"            # "strict": check out tracked files only
+
+[copy_ignored]
+include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
+```
+
+Content is brought along only if it matches `include` and is actually ignored by git. A `.worktreeinclude` file in the repository (`.gitignore` syntax) works too and is added to `include`.
+
+`.env` and `.env.local` are brought along by default. If you do not want secrets in every worktree, remove them from `include`.
+
+| Environment variable | Effect |
+| --- | --- |
+| `COWWT_BYPASS=1` | Bypass cowwt completely |
+| `COWWT_VERBOSE=1` | Print detailed progress |
+| `COWWT_QUIET=1` | Print no messages |
+| `COWWT_REAL_GIT` | Path to the real git |
+| `COWWT_HOME` | Path to the data directory |
+
+All messages go to stderr and, by default, appear only in interactive terminals, so they do not disturb scripts that parse git output.
+
+## Platform support
+
+Availability is decided by an actual test, not by the file system's name.
+
+| Platform | Copy-on-write | When unavailable |
+| --- | --- | --- |
+| macOS, APFS | `clonefile`, a whole directory in one call | Normal checkout; only small files such as `.env` are copied |
+| Linux, Btrfs / XFS (reflink) / bcachefs | `FICLONE`, mtime preserved | Same as above, or share the baseline caches with `fuse-overlayfs` |
+| Windows, ReFS / Dev Drive | Block cloning | On NTFS, also a normal checkout with only small files copied |
+
+- The worktree and the repository must be on the same volume to share data.
+- On Linux with ext4, you can set `fallback = "overlay"` and run `cowwt baseline refresh` once first. The overlay is used only for cache directories; after a reboot, restore it with `cowwt overlay remount`.
+- On Windows, run `cowwt doctor --setup-devdrive` for the steps to create a Dev Drive.
+- With sparse checkout, or when line-ending settings are overridden on the command line, git checks out the source files normally and the caches are still brought along.
+
+## Uninstalling
+
+```bash
+cowwt uninstall
+```
+
+This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. Then remove the program itself the same way you installed it.
+
+Run `cowwt uninstall` before deleting the program. Doing it in the other order does not break git, because a dead shim is skipped. If you had enabled `--claude-hook`, however, you need to remove it from the Claude Code settings by hand.
+
+## Development
+
+The toolchain is pinned in `mise.toml`:
+
+```bash
+mise install
+```
+
+```bash
+cargo test --workspace
+```
+
+Set `COWWT_TEST_DIR` to run the integration tests on a particular volume, such as Btrfs or a Dev Drive. For the design, see [docs/architecture.en.md](docs/architecture.en.md).
+
+## License
+
+[PolyForm Noncommercial License 1.0.0](LICENSE). The source is publicly available and may be used, modified and distributed for noncommercial purposes. Commercial use is not permitted.

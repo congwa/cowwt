@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
+      - run: cargo +1.100.1 build --release --locked -p cowwt-cli --target ${{ matrix.target }}
+      - name: 打包
+        if: runner.os != 'Windows'
+        run: |
+          cp LICENSE README.md README.en.md target/${{ matrix.target }}/release/
+          tar -czf cowwt-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release cowwt LICENSE README.md README.en.md
+      - name: 打包（Windows）
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/cowwt.exe, LICENSE, README.md, README.en.md -DestinationPath cowwt-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: cowwt-*.*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum cowwt-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" cowwt-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

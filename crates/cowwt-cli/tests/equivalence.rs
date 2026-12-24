@@ -1,0 +1,386 @@
+//! 与原生 `git worktree add` 的等价性：输出、退出码、内容、索引与分支。
+
+mod common;
+use common::*;
+use std::path::Path;
+
+/// 用同样的参数分别走 cowwt 与原生 git，比较一切可观察结果。
+fn compare(sb: &Sandbox, repo: &Path, extra: &[&str], rev: Option<&str>) {
+    let run = |fast: bool, name: &str| {
+        let path = sb.root.join(name);
+        let branch = format!("b-{name}");
+        let mut args: Vec<&str> = vec!["worktree", "add"];
+        for a in extra {
+            args.push(if *a == "BRANCH" { &branch } else { a });
+        }
+        let p = path.to_str().unwrap();
+        args.push(p);
+        args.extend(rev);
+        let out = if fast {
+            sb.git(repo, &args)
+        } else {
+            sb.native(repo, &args)
+        };
+        (out, path)
+    };
+    // 名字等长，便于直接比较文本输出。
+    let (fast, a) = run(true, "wt-fast");
+    let (slow, b) = run(false, "wt-slow");
+    let norm = |t: &[u8]| text(t).replace("wt-fast", "WT").replace("wt-slow", "WT");
+    assert_eq!(fast.status.code(), slow.status.code());
+    assert_eq!(norm(&fast.stdout), norm(&slow.stdout), "stdout");
+    assert_eq!(norm(&fast.stderr), norm(&slow.stderr), "stderr");
+    assert_eq!(a.exists(), b.exists());
+    if a.exists() {
+        assert_eq!(snapshot(&a), snapshot(&b), "工作区内容");
+        let q = |d: &Path, args: &[&str]| norm(&sb.native(d, args).stdout);
+        for args in [
+            &["status", "--porcelain=v2", "--branch"][..],
+            &["ls-files", "-s", "-v"],
+            &["config", "--get-regexp", "^branch\\."],
+            &["fsck", "--no-dangling"],
+        ] {
+            assert_eq!(q(&a, args), q(&b, args), "{args:?}");
+        }
+        for d in [&a, &b] {
+            ok(&sb.native(
+                repo,
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--force",
+                    d.to_str().unwrap(),
+                ],
+            ));
+        }
+    }
+    sb.native(
+        repo,
+        &[
+            "branch",
+            "-D",
+            "b-wt-fast",
+            "b-wt-slow",
+            "wt-fast",
+            "wt-slow",
+        ],
+    );
+}
+
+#[test]
+fn common_argument_forms() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("a.txt"), "beta\n");
+    sb.commit(&repo, "second");
+    for (extra, rev) in [
+        (&["-b", "BRANCH"][..], None),
+        (&[], None),
+        (&["--detach"], None),
+        (&["-d", "-q"], Some("HEAD~1")),
+        (&["-B", "BRANCH", "--no-track"], Some("HEAD~1")),
+        (&["--lock", "--reason", "x", "--detach"], None),
+        (&["--checkout", "--detach"], None),
+        (&["--no-checkout", "--detach"], None),
+        (&["--orphan", "-b", "BRANCH"], None),
+        (&["--detach"], Some("no-such-rev")),
+        (&["--bogus"], None),
+        (&[], Some("main")),
+    ] {
+        compare(&sb, &repo, extra, rev);
+    }
+}
+
+#[test]
+fn source_is_actually_cloned() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    let f = "src/m1/f1.txt";
+    assert!(sb.cloned(&repo.join(f), &wt.join(f)));
+    // 写入互不影响。
+    write(&wt.join(f), "changed");
+    assert!(read(&repo.join(f)).starts_with("file 1\n"));
+    assert_eq!(sb.status(&repo), "");
+    assert_eq!(sb.status(&wt), format!(" M {f}\n"));
+}
+
+#[test]
+fn dirty_source_never_leaks() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("a.txt"), "dirty\n");
+    write(&repo.join("src/m1/f1.txt"), "dirty\n");
+    write(&repo.join("src/m1/untracked.txt"), "junk\n");
+    write(&repo.join("junkdir/x"), "junk\n");
+    write(&repo.join("staged.txt"), "staged\n");
+    std::fs::remove_file(repo.join("src/m2/f2.txt")).unwrap();
+    ok(&sb.native(&repo, &["add", "staged.txt"]));
+    write(&repo.join("src/m3/f3.txt"), "assumed\n");
+    ok(&sb.native(
+        &repo,
+        &["update-index", "--assume-unchanged", "src/m3/f3.txt"],
+    ));
+    write(&repo.join("src/m4/f4.txt"), "skipped\n");
+    ok(&sb.native(&repo, &["update-index", "--skip-worktree", "src/m4/f4.txt"]));
+    let before = sb.status(&repo);
+    compare(&sb, &repo, &["--detach"], None);
+    assert_eq!(sb.status(&repo), before);
+}
+
+#[test]
+fn same_size_edit_with_restored_mtime_is_detected() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let f = repo.join("a.txt");
+    let mtime = f.metadata().unwrap().modified().unwrap();
+    std::fs::write(&f, "ALPHA\n").unwrap();
+    let h = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+    h.set_modified(mtime).unwrap();
+    drop(h);
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    if cfg!(unix) {
+        assert_eq!(read(&sb.root.join("wt/a.txt")), "alpha\n");
+    }
+}
+
+#[test]
+fn different_commits_and_type_changes() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    ok(&sb.native(&repo, &["branch", "old"]));
+    std::fs::remove_dir_all(repo.join("src/m1")).unwrap();
+    write(&repo.join("src/m1"), "now a file\n");
+    write(&repo.join("new/deep/file"), "n\n");
+    std::fs::remove_file(repo.join("a.txt")).unwrap();
+    write(&repo.join("a.txt/inner"), "now a dir\n");
+    sb.commit(&repo, "reshape");
+    compare(&sb, &repo, &["--detach"], Some("old"));
+    ok(&sb.native(&repo, &["checkout", "-q", "old"]));
+    settle();
+    compare(&sb, &repo, &["--detach"], Some("main"));
+}
+
+#[test]
+fn gitattributes_differences_are_respected() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("sub/.gitattributes"), "*.txt text eol=crlf\n");
+    write(&repo.join("sub/x.txt"), "one\ntwo\n");
+    write(&repo.join("other/y.txt"), "one\n");
+    sb.commit(&repo, "crlf");
+    ok(&sb.native(&repo, &["checkout", "-q", "--", "."]));
+    ok(&sb.native(&repo, &["branch", "crlf"]));
+    write(&repo.join("sub/.gitattributes"), "*.txt text eol=lf\n");
+    sb.commit(&repo, "lf");
+    compare(&sb, &repo, &["--detach"], Some("crlf"));
+    // 未提交、未跟踪的属性文件同样不能影响新工作区。
+    write(&repo.join("sub/.gitattributes"), "*.txt text eol=crlf\n");
+    write(&repo.join("other/.gitattributes"), "*.txt text eol=crlf\n");
+    compare(&sb, &repo, &["--detach"], None);
+}
+
+#[test]
+fn index_formats() {
+    let sb = Sandbox::new();
+    for (name, settings) in [
+        ("v4", &[("index.version", "4")][..]),
+        ("split", &[("core.splitIndex", "true")]),
+        ("skiphash", &[("index.skipHash", "true")]),
+        ("manyfiles", &[("feature.manyFiles", "true")]),
+    ] {
+        let repo = sb.repo(name);
+        for (k, v) in settings {
+            ok(&sb.native(&repo, &["config", k, v]));
+        }
+        write(&repo.join("extra.txt"), "e\n");
+        sb.commit(&repo, "more");
+        ok(&sb.native(&repo, &["update-index", "--force-write-index"]));
+        settle();
+        compare(&sb, &repo, &["--detach"], None);
+        ok(&sb.git(&repo, &["worktree", "add", &format!("../{name}-wt")]));
+        let f = "src/m1/f1.txt";
+        if sb.supports_cow() {
+            assert!(
+                sb.cloned(&repo.join(f), &sb.root.join(format!("{name}-wt")).join(f)),
+                "{name} 没有走克隆"
+            );
+        }
+    }
+}
+
+#[test]
+fn sha256_repository() {
+    let sb = Sandbox::new();
+    let dir = sb.root.join("sha256");
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(&sb.native(&dir, &["init", "-q", "--object-format=sha256"]));
+    write(&dir.join("f"), &"data\n".repeat(5000));
+    sb.commit(&dir, "init");
+    compare(&sb, &dir, &["--detach"], None);
+    if sb.supports_cow() {
+        ok(&sb.git(&dir, &["worktree", "add", "../s-wt"]));
+        assert!(sb.cloned(&dir.join("f"), &sb.root.join("s-wt/f")));
+    }
+}
+
+#[test]
+fn submodules_stay_unpopulated() {
+    let sb = Sandbox::new();
+    let lib = sb.repo("lib");
+    let repo = sb.repo("repo");
+    ok(&sb.native(
+        &repo,
+        &[
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "vendor/lib",
+        ],
+    ));
+    sb.commit(&repo, "submodule");
+    compare(&sb, &repo, &["--detach"], None);
+}
+
+#[test]
+fn sparse_checkout() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    ok(&sb.native(&repo, &["sparse-checkout", "set", "src/m1"]));
+    settle();
+    compare(&sb, &repo, &["--detach"], None);
+    ok(&sb.native(
+        &repo,
+        &["sparse-checkout", "set", "--sparse-index", "src/m2"],
+    ));
+    settle();
+    compare(&sb, &repo, &["--detach"], None);
+}
+
+#[test]
+fn repositories_without_commits_or_outside_git() {
+    let sb = Sandbox::new();
+    let empty = sb.root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    ok(&sb.native(&empty, &["init", "-q"]));
+    compare(&sb, &empty, &[], None);
+    let nowhere = sb.root.join("nowhere");
+    std::fs::create_dir_all(&nowhere).unwrap();
+    compare(&sb, &nowhere, &[], None);
+}
+
+#[test]
+fn bare_repository_with_worktrees() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let bare = sb.root.join("b.git");
+    ok(&sb.native(&sb.root, &["clone", "-q", "--bare", "repo", "b.git"]));
+    compare(&sb, &bare, &["--detach"], None);
+    ok(&sb.git(&bare, &["worktree", "add", "../one", "main"]));
+    settle();
+    ok(&sb.git(&bare, &["worktree", "add", "-b", "two", "../two"]));
+    assert_eq!(
+        snapshot(&sb.root.join("one")),
+        snapshot(&sb.root.join("two"))
+    );
+    drop(repo);
+}
+
+#[test]
+fn global_options_and_subdirectories() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    ok(&sb.git(
+        &sb.root,
+        &[
+            "-C", "repo", "-C", "src", "worktree", "add", "-b", "x", "../../w1",
+        ],
+    ));
+    assert_eq!(snapshot(&sb.root.join("w1")), snapshot(&repo));
+    ok(&sb.git(&sb.root, &["--git-dir=repo/.git", "worktree", "add", "w2"]));
+    assert_eq!(sb.status(&sb.root.join("w2")), "");
+    // 临时覆盖换行配置时必须按新配置检出。
+    ok(&sb.git(
+        &repo,
+        &["-c", "core.autocrlf=true", "worktree", "add", "../w3"],
+    ));
+    assert_eq!(read(&sb.root.join("w3/a.txt")), "alpha\r\n");
+}
+
+#[test]
+fn nested_inside_the_source() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/p/i.js"), "x");
+    for name in ["one", "two"] {
+        let path = format!(".claude/worktrees/{name}");
+        ok(&sb.git(&repo, &["worktree", "add", &path]));
+        let wt = repo.join(&path);
+        assert_eq!(sb.status(&wt), "");
+        assert_eq!(wt.join("node_modules/p/i.js").exists(), sb.supports_cow());
+        assert!(!wt.join(".claude").exists(), "不应嵌套带入其他工作区");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn post_checkout_hook_matches_native() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let hook = repo.join(".git/hooks/post-checkout");
+    write(
+        &hook,
+        "#!/bin/sh\necho \"args=$* pwd=$(basename \"$PWD\") dir=$GIT_DIR tree=$GIT_WORK_TREE\"\ntest -f a.txt || exit 9\nexit 3\n",
+    );
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    compare(&sb, &repo, &["--detach"], None);
+    ok(&sb.native(&repo, &["config", "hook.extra.event", "post-checkout"]));
+    ok(&sb.native(&repo, &["config", "hook.extra.command", "echo extra"]));
+    compare(&sb, &repo, &["--detach"], None);
+}
+
+#[test]
+fn other_commands_pass_straight_through() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    for args in [
+        &["status"][..],
+        &["rev-parse", "HEAD"],
+        &["worktree", "list"],
+        &["worktree"],
+        &["nonsense"],
+        &["log", "--oneline"],
+    ] {
+        let (a, b) = (sb.git(&repo, args), sb.native(&repo, args));
+        assert_eq!(
+            (a.status.code(), a.stdout, a.stderr),
+            (b.status.code(), b.stdout, b.stderr),
+            "{args:?}"
+        );
+    }
+}
+
+/// 工作区与仓库不在同一卷：正常检出，只带入小文件。用 `COWWT_TEST_OTHER_DIR` 指定另一卷。
+#[test]
+fn target_on_another_volume() {
+    let Some(other) = std::env::var_os("COWWT_TEST_OTHER_DIR") else {
+        return;
+    };
+    let other = tempfile::tempdir_in(other).unwrap();
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join(".env"), "S=1");
+    write(&repo.join("node_modules/p/i.js"), "x");
+    let wt = other.path().join("wt");
+    ok(&sb.git(&repo, &["worktree", "add", wt.to_str().unwrap()]));
+    assert_eq!(sb.status(&wt), "");
+    assert_eq!(read(&wt.join(".env")), "S=1");
+    assert!(!wt.join("node_modules").exists());
+}

@@ -1,0 +1,85 @@
+//! 热基线：存放在 `.git/cowwt/baseline/<代号>/` 的干净目录树，只保存预热好的依赖。
+//!
+//! 每次刷新都生成新的一代再原子切换，读者永远不会看到写到一半的基线。
+//! 它不登记为 git worktree，因此不会出现在 `git worktree list` 里。
+
+use super::repo::Repo;
+use crate::fs::{remove_any, write_atomic};
+use crate::lock::FileLock;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Baseline {
+    pub generation: String,
+    pub commit: String,
+    /// 创建时间，Unix 秒。
+    pub created_at: u64,
+    /// 携带的缓存路径。
+    pub caches: Vec<String>,
+}
+
+impl Baseline {
+    pub fn current(repo: &Repo) -> Option<Self> {
+        let bytes = std::fs::read(state_file(repo)).ok()?;
+        let me: Self = serde_json::from_slice(&bytes).ok()?;
+        me.tree(repo).is_dir().then_some(me)
+    }
+
+    pub fn dir(&self, repo: &Repo) -> PathBuf {
+        generations(repo).join(&self.generation)
+    }
+
+    pub fn tree(&self, repo: &Repo) -> PathBuf {
+        self.dir(repo).join("tree")
+    }
+
+    pub fn index(&self, repo: &Repo) -> PathBuf {
+        self.dir(repo).join("index")
+    }
+
+    /// 切换为当前基线，并清理不再被引用的旧代。调用方须持有独占锁。
+    pub fn activate(&self, repo: &Repo, in_use: &[PathBuf]) -> Result<()> {
+        write_atomic(&state_file(repo), &serde_json::to_vec_pretty(self)?)?;
+        prune_generations(repo, Some(&self.generation), in_use);
+        Ok(())
+    }
+}
+
+/// 删除除 `keep` 与仍被叠加挂载引用的以外的所有基线代。
+pub fn prune_generations(repo: &Repo, keep: Option<&str>, in_use: &[PathBuf]) {
+    let Ok(entries) = std::fs::read_dir(generations(repo)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kept = keep.is_some_and(|k| entry.file_name() == k)
+            || in_use.iter().any(|p| p.starts_with(&path));
+        if !kept {
+            let _ = remove_any(&path);
+        }
+    }
+}
+
+pub fn generations(repo: &Repo) -> PathBuf {
+    repo.state_dir().join("baseline")
+}
+
+pub fn state_file(repo: &Repo) -> PathBuf {
+    repo.state_dir().join("baseline.json")
+}
+
+fn lock_file(repo: &Repo) -> PathBuf {
+    repo.state_dir().join("baseline.lock")
+}
+
+/// 作为克隆源读取基线期间持有，防止它被并发的刷新清理掉。
+pub fn read_lock(repo: &Repo) -> std::io::Result<FileLock> {
+    FileLock::shared(&lock_file(repo))
+}
+
+pub fn write_lock(repo: &Repo) -> std::io::Result<FileLock> {
+    FileLock::exclusive(&lock_file(repo))
+}
