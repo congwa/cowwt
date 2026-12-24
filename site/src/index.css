@@ -1,0 +1,53 @@
+@import 'tailwindcss';
+@import './generated/heading-font.css';
+
+/* static：背景色由脚本按名字引用，不能被裁剪掉 */
+@theme static {
+  --color-ink: #0c0c0d;
+  --color-mist: #e8e8e9;
+  --color-ash: #cfcfd1;
+  --color-paper: #ffffff;
+  --color-slate: #575759;
+  --color-stone: #b9b9bb;
+  --color-line: #dbdbdc;
+  --font-sans: system-ui, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  --font-display: 'Bricolage Grotesque Variable', 'Cow Heading SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
+}
+
+/* 拉丁字母的标题更宽，单独用小一档的字号 */
+@custom-variant lang-en (&:where(:lang(en), :lang(en) *));
+
+/* 与 Stage 的横竖屏判断一致：横屏奶牛在右侧，竖屏在下方 */
+@custom-variant wide (@media (min-aspect-ratio: 9/10));
+@custom-variant tall (@media (max-aspect-ratio: 9/10));
+/* 横放的手机 */
+@custom-variant short (@media (max-height: 520px));
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    @apply bg-ink text-ink font-sans;
+  }
+  a,
+  button {
+    @apply rounded-sm outline-offset-4 focus-visible:outline-3 focus-visible:outline-current;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+}
+
+@utility display {
+  font-family: var(--font-display);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+}
+@utility wrap-shell {
+  @apply mx-auto w-full max-w-[1312px] px-6;
+}
