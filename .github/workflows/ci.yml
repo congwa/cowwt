@@ -32,11 +32,11 @@ jobs:
           hdiutil attach -nobrowse apfs2.sparseimage
           hdiutil attach -nobrowse hfs2.sparseimage
       - name: 系统卷
-        run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 cargo test --workspace
+        run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 cargo test --workspace --no-fail-fast
       - name: 独立 APFS 卷
-        run: COWWT_TEST_DIR=/Volumes/apfs2 cargo test -p cowwt-cli
+        run: COWWT_TEST_DIR=/Volumes/apfs2 cargo test -p cowwt-cli --no-fail-fast
       - name: 不支持写时复制的 HFS+ 卷
-        run: COWWT_TEST_DIR=/Volumes/hfs2 cargo test -p cowwt-cli
+        run: COWWT_TEST_DIR=/Volumes/hfs2 cargo test -p cowwt-cli --no-fail-fast
 
   linux:
     runs-on: ubuntu-latest
@@ -58,7 +58,7 @@ jobs:
           sudo mkdir -p /mnt/cow
           sudo mount -o loop disk.img /mnt/cow
           sudo chown "$USER" /mnt/cow
-      - run: COWWT_TEST_DIR=/mnt/cow cargo test --workspace
+      - run: COWWT_TEST_DIR=/mnt/cow cargo test --workspace --no-fail-fast
 
   windows:
     runs-on: windows-2025
@@ -75,6 +75,6 @@ jobs:
           "create vdisk file=`"$vhd`" maximum=61440 type=expandable`nselect vdisk file=`"$vhd`"`nattach vdisk`ncreate partition primary`nassign letter=V" | diskpart
           if ('${{ matrix.fs }}' -eq 'ReFS') { Format-Volume -DriveLetter V -DevDrive -Force } else { Format-Volume -DriveLetter V -FileSystem NTFS -Force }
           New-Item -ItemType Directory V:\cow
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
         env:
           COWWT_TEST_DIR: V:\cow

@@ -219,6 +219,8 @@ fn cargo_stays_incremental_without_touching_the_source() {
         let out = Command::new(env!("CARGO"))
             .current_dir(dir)
             .env_remove("CARGO_TARGET_DIR")
+            // 彩色输出会在单词之间插入控制符，下面的断言就匹配不到了。
+            .env("CARGO_TERM_COLOR", "never")
             .args(args)
             .arg("--offline")
             .output()

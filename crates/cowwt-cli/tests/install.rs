@@ -139,7 +139,8 @@ fn claude_worktree_protocol() {
     write(&repo.join(".env"), "S=1");
     let create = event("WorktreeCreate", &repo, "name", "feat/one");
     let out = hook(&sb, &repo, &create);
-    let path = repo.join(".claude/worktrees/feat+one");
+    let worktrees = repo.join(".claude").join("worktrees");
+    let path = worktrees.join("feat+one");
     assert_eq!(text(&ok(&out).stdout), format!("{}\n", path.display()));
     assert_eq!(read(&path.join(".env")), "S=1");
     assert_eq!(
@@ -176,7 +177,7 @@ fn claude_worktree_protocol() {
         &repo,
         &event("WorktreeCreate", &repo, "name", "clean"),
     ));
-    let clean = repo.join(".claude/worktrees/clean");
+    let clean = worktrees.join("clean");
     ok(&hook(
         &sb,
         &repo,
