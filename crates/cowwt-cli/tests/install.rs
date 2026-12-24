@@ -250,3 +250,82 @@ fn missing_program_falls_back_to_real_git() {
     ]);
     assert_eq!(text(&ok(&cmd.output().unwrap()).stdout).trim(), "true");
 }
+
+/// 仿照 npm 的目录结构放置程序包，返回启动脚本的位置。
+#[cfg(unix)]
+fn npm_package(dir: &Path, version: &str) -> std::path::PathBuf {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let platform = dir.join(format!("node_modules/cowwt-{os}-{arch}"));
+    write(
+        &platform.join("package.json"),
+        &format!("{{\"version\":{version:?}}}"),
+    );
+    std::fs::create_dir_all(platform.join("bin")).unwrap();
+    std::fs::copy(EXE, platform.join("bin/cowwt")).unwrap();
+    let script = dir.join("node_modules/cowwt/bin/cowwt.js");
+    write(&script, "");
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn npm_install_keeps_an_independent_copy() {
+    let sb = Sandbox::new();
+    let copy = sb.home.join(".cowwt/bin/git-cow");
+    let record = sb.home.join(".cowwt/npm.json");
+    let version = env!("CARGO_PKG_VERSION");
+    let run = |exe: &Path, entry: &Path, args: &[&str]| {
+        let mut cmd = Command::new(exe);
+        sb.env(&mut cmd, &sb.root);
+        cmd.env("COWWT_NPM_ENTRY", entry).args(args);
+        ok(&cmd.output().unwrap()).clone()
+    };
+    let program = |script: &Path| {
+        let modules = script.ancestors().nth(3).unwrap();
+        let dir = std::fs::read_dir(modules).unwrap().flatten();
+        dir.map(|e| e.path().join("bin/cowwt"))
+            .find(|p| p.is_file())
+            .unwrap()
+    };
+
+    // pnpm：真实文件在带版本号的目录里，应当记住不带版本号的链接。
+    let base = sb.root.join("global");
+    let script = npm_package(&base.join(".pnpm/cowwt@1"), version);
+    let link = base.join("node_modules/cowwt");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(script.ancestors().nth(2).unwrap(), &link).unwrap();
+    let exe = program(&script);
+    run(&exe, &script, &["setup", "--dry-run"]);
+    assert!(!record.exists(), "预览不能产生改动");
+    run(&exe, &script, &["setup"]);
+    assert!(copy.symlink_metadata().unwrap().is_file());
+    assert!(
+        read(&record).contains(link.join("bin/cowwt.js").to_str().unwrap()),
+        "{}",
+        read(&record)
+    );
+
+    // 包没有了，接管照常工作，也能用副本重新启用。
+    std::fs::remove_dir_all(&base).unwrap();
+    let repo = sb.repo("repo");
+    write(&repo.join(".env"), "S=1");
+    run(&copy, Path::new(""), &["setup"]);
+    ok(&sb.git(&repo, &["worktree", "add", "../a"]));
+    assert_eq!(read(&sb.root.join("a/.env")), "S=1");
+
+    // 改用其他安装方式后不再跟随 npm。
+    ok(&sb.cowwt(&sb.root, &["setup"]));
+    assert!(!record.exists());
+    assert!(copy.symlink_metadata().unwrap().is_symlink());
+    ok(&sb.git(&repo, &["worktree", "add", "../b"]));
+    assert_eq!(read(&sb.root.join("b/.env")), "S=1");
+}

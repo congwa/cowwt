@@ -11,6 +11,7 @@ pub fn run(args: &[OsString]) -> ! {
     let Some(hit) = classify(args).filter(|_| !bypassed()) else {
         exec_real_git(args)
     };
+    super::npm::refresh();
     let (Ok(git), Some(mut native)) = (Git::discover(hit.globals), handover_command(args)) else {
         exec_real_git(args)
     };

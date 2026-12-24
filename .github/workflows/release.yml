@@ -8,7 +8,13 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
+    needs: test
     strategy:
       matrix:
         include:
@@ -47,3 +53,42 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" cowwt-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # 首次发布需要仓库密钥 NPM_TOKEN；在 npm 上为各个包配置可信发布之后，不再需要它。
+  npm:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: 生成 npm 包
+        run: |
+          set -euo pipefail
+          pairs=()
+          for dir in artifacts/*/; do
+            target="$(basename "$dir")"
+            file="cowwt"
+            if [[ "$target" == *windows* ]]; then
+              file="cowwt.exe"
+              unzip -oq "$dir"/*.zip -d "$dir"
+            else
+              tar -xzf "$dir"/*.tar.gz -C "$dir"
+            fi
+            pairs+=("$target=$dir$file")
+          done
+          node npm/build.mjs dist/npm "${pairs[@]}"
+      - name: 发布到 npm
+        run: |
+          npm install -g npm@11
+          node npm/publish.mjs dist/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

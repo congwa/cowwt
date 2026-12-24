@@ -1,6 +1,6 @@
 //! 安装与卸载全局接管。每一步都可重复执行，卸载只撤销自己写入的内容。
 
-use super::profile;
+use super::{npm, profile};
 use crate::cli::SetupArgs;
 use anyhow::{Context, Result};
 use cowwt_core::config::{home, user_home};
@@ -27,7 +27,7 @@ pub fn shims_dir() -> PathBuf {
     home().join("shims")
 }
 
-fn bin_dir() -> PathBuf {
+pub fn bin_dir() -> PathBuf {
     home().join("bin")
 }
 
@@ -64,13 +64,25 @@ impl Reporter {
 
 pub fn install(args: &SetupArgs) -> Result<i32> {
     let git = Git::discover(&[])?;
-    let exe = stable_exe()?;
+    let source = npm::Source::of_current_exe();
+    let from_npm = source.is_some() || npm::running_copy();
+    let exe = if from_npm {
+        npm::copy_path()
+    } else {
+        stable_exe()?
+    };
     let report = Reporter {
         dry_run: args.dry_run,
     };
     println!("真实 git: {}", git.exe().display());
     println!("cowwt:    {}", exe.display());
 
+    if let Some(source) = &source {
+        let changed = source.install(args.dry_run)?;
+        report.item(changed, &format!("{}（npm 包的独立副本）", exe.display()));
+    } else if !from_npm && !args.dry_run {
+        npm::forget()?;
+    }
     install_links(&exe, !args.no_shim, &report)?;
     install_profiles(&report)?;
     if cfg!(windows) && !args.dry_run {
@@ -98,18 +110,22 @@ pub fn install(args: &SetupArgs) -> Result<i32> {
 }
 
 fn install_links(exe: &Path, shim: bool, report: &Reporter) -> Result<()> {
-    let mut wanted = vec![(bin_dir().join(GIT_COW), true)];
-    wanted.push((shims_dir().join(GIT), shim));
-    for (link, enabled) in wanted {
+    let wanted = [
+        (bin_dir().join(GIT_COW), true),
+        (shims_dir().join(GIT), shim),
+    ];
+    // 使用 npm 副本时，git-cow 就是程序本身。
+    for (link, enabled) in wanted.into_iter().filter(|(link, _)| link != exe) {
         let current = link.symlink_metadata().is_ok();
         let up_to_date = current && same_program(&link, exe);
         let changed = if enabled { !up_to_date } else { current };
         if changed && !report.dry_run {
-            remove_any(&link)?;
             if enabled {
                 let dir = link.parent().context("无效的安装目录")?;
                 std::fs::create_dir_all(dir)?;
                 link_program(exe, &link)?;
+            } else {
+                remove_any(&link)?;
             }
         }
         if enabled || changed {
@@ -126,13 +142,15 @@ fn install_links(exe: &Path, shim: bool, report: &Reporter) -> Result<()> {
 /// 使用符号链接：程序升级后自动生效，程序被删除后 shell 会自动跳过它、找到真实 git。
 #[cfg(unix)]
 fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(exe, link)
+    npm::place(link, |tmp| std::os::unix::fs::symlink(exe, tmp))
 }
 
 /// Windows 创建符号链接需要额外权限，改用硬链接，跨卷时复制。
 #[cfg(windows)]
-fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(exe, link).or_else(|_| std::fs::copy(exe, link).map(drop))
+pub fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
+    npm::place(link, |tmp| {
+        std::fs::hard_link(exe, tmp).or_else(|_| std::fs::copy(exe, tmp).map(drop))
+    })
 }
 
 #[cfg(unix)]
@@ -353,9 +371,10 @@ fn is_ours(entry: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|hooks| {
             hooks.iter().any(|h| {
-                h.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c.contains("cowwt") && c.ends_with(CLAUDE_COMMAND_TAIL))
+                h.get("command").and_then(Value::as_str).is_some_and(|c| {
+                    (c.contains("cowwt") || c.contains("git-cow"))
+                        && c.ends_with(CLAUDE_COMMAND_TAIL)
+                })
             })
         })
 }

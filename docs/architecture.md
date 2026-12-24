@@ -47,6 +47,8 @@ post-checkout hook                          参数、环境、退出码与原生
 
 shim 与 `cowwt` 是同一个程序，按被调用时的名字区分身份。Unix 上使用符号链接：程序升级后自动生效，被删除后 shell 会跳过失效链接、直接找到真实 git。
 
+通过 npm 安装时，程序位于 `node_modules`，切换 Node 版本就会消失，因此 `setup` 另存一份独立副本 `~/.cowwt/bin/git-cow`，让 shim 指向它，并在 `~/.cowwt/npm.json` 记下来源。之后每次处理 `git worktree` 或运行 `cowwt` 时比较版本，包升级后先确认新程序能运行，再原子替换副本；其余 git 命令不做这项检查。
+
 shim 只识别命令行中直接写出的 `worktree add / remove / prune`。通过 git 别名触发的命令在 git 进程内部展开，由第二层兜底。
 
 ## 缓存重定位

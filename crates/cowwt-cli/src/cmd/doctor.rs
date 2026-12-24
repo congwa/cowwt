@@ -57,6 +57,9 @@ pub fn run(args: &DoctorArgs) -> Result<i32> {
     let cwd = std::env::current_dir()?;
     Line::info("版本", env!("CARGO_PKG_VERSION"));
     Line::info("数据目录", home().display());
+    if let Some(text) = super::npm::status() {
+        Line::info("npm 副本", text);
+    }
     let version = capture_text(git.at(&cwd).arg("--version")).unwrap_or_default();
     Line::ok("真实 git", format!("{}（{version}）", git.exe().display()));
 

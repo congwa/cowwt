@@ -172,7 +172,7 @@ mise install
 cargo test --workspace
 ```
 
-设置 `COWWT_TEST_DIR` 可以让集成测试在指定的卷上运行，例如 Btrfs 或 Dev Drive。设计说明见 [docs/architecture.md](docs/architecture.md)。
+设置 `COWWT_TEST_DIR` 可以让集成测试在指定的卷上运行，例如 Btrfs 或 Dev Drive。设计说明见 [docs/architecture.md](docs/architecture.md)，发布流程见 [docs/releasing.md](docs/releasing.md)。
 
 ## 许可证
 

@@ -163,7 +163,16 @@ enum HookKind {
 }
 
 pub fn run() -> i32 {
-    let result = match Cli::parse().command {
+    let command = Cli::parse().command;
+    let untouched = match &command {
+        Command::Setup(a) => a.dry_run,
+        Command::Uninstall => true,
+        _ => false,
+    };
+    if !untouched {
+        cmd::npm::refresh();
+    }
+    let result = match command {
         Command::Setup(a) => cmd::setup::install(&a),
         Command::Uninstall => cmd::setup::uninstall(),
         Command::Add(a) => {

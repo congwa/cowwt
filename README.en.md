@@ -174,7 +174,7 @@ mise install
 cargo test --workspace
 ```
 
-Set `COWWT_TEST_DIR` to run the integration tests on a particular volume, such as Btrfs or a Dev Drive. For the design, see [docs/architecture.en.md](docs/architecture.en.md).
+Set `COWWT_TEST_DIR` to run the integration tests on a particular volume, such as Btrfs or a Dev Drive. For the design, see [docs/architecture.en.md](docs/architecture.en.md). For releases, see [docs/releasing.en.md](docs/releasing.en.md).
 
 ## License
 
