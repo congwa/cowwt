@@ -162,29 +162,111 @@ fn concurrent_creation() {
     assert_eq!(listing(&sb, &repo), 7);
 }
 
-/// git 读到登记了一半的工作区会直接退出，因此必须等对方登记完。
+/// git 读到登记了一半的工作区会直接退出，因此创建和删除都必须等对方登记完。
 #[test]
-fn creation_waits_for_registration_in_progress() {
+fn waits_for_registration_in_progress() {
     let sb = Sandbox::new();
     let repo = sb.repo("repo");
-    let lock = repo.join(".git/cowwt/worktrees.lock");
-    let registering = cowwt_core::lock::FileLock::exclusive(&lock).unwrap();
+    ok(&sb.git(&repo, &["worktree", "add", "--detach", "../old"]));
     let half = repo.join(".git/worktrees/half");
-    write(&half.join("commondir"), "");
-    write(&half.join("HEAD"), "ref: refs/heads/half\n");
-    write(&half.join("gitdir"), "/nowhere/.git\n");
-    assert!(!sb
-        .native(&repo, &["worktree", "add", "../native"])
-        .status
-        .success());
-    std::thread::scope(|s| {
-        let add = s.spawn(|| sb.git(&repo, &["worktree", "add", "../wt"]));
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        std::fs::remove_dir_all(&half).unwrap();
-        drop(registering);
-        ok(&add.join().unwrap());
-    });
+    for args in [
+        &["worktree", "add", "../wt"][..],
+        // 不加速、整个转交给 git 的写法。
+        &["worktree", "add", "--no-checkout", "../bare"],
+        &["worktree", "remove", "../old"],
+    ] {
+        let lock = repo.join(".git/cowwt/worktrees.lock");
+        let registering = cowwt_core::lock::FileLock::exclusive(&lock).unwrap();
+        write(&half.join("commondir"), "");
+        write(&half.join("HEAD"), "ref: refs/heads/half\n");
+        write(&half.join("gitdir"), "/nowhere/.git\n");
+        let native = sb.native(&repo, &["worktree", "list"]);
+        assert!(!native.status.success(), "原生 git 应当报错");
+        std::thread::scope(|s| {
+            let run = s.spawn(|| sb.git(&repo, args));
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::fs::remove_dir_all(&half).unwrap();
+            drop(registering);
+            ok(&run.join().unwrap());
+        });
+    }
     assert_eq!(sb.status(&sb.root.join("wt")), "");
+    assert!(sb.root.join("bare/.git").exists() && !sb.root.join("bare/a.txt").exists());
+    assert!(!sb.root.join("old").exists());
+}
+
+/// 转交给 git 的创建只在登记阶段持锁，之后的检出与 hook 不会挡住别人。
+#[cfg(unix)]
+#[test]
+fn handed_over_creation_locks_only_while_registering() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join(".cowwt.toml"), "enabled = false\n");
+    // 两个 hook 分别停在登记之前与登记之后，等测试放行。
+    for name in ["reference-transaction", "post-checkout"] {
+        let hook = repo.join(".git/hooks").join(name);
+        let at = sb.root.join(name);
+        write(
+            &hook,
+            &format!(
+                "#!/bin/sh\ntouch '{0}.at'\nfor i in $(seq 200); do [ -f '{0}.go' ] && exit 0; sleep 0.05; done\nexit 1\n",
+                at.display()
+            ),
+        );
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let until = |done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        done()
+    };
+    let held = || cowwt_core::lock::is_held(&repo.join(".git/cowwt/worktrees.lock"));
+    std::thread::scope(|s| {
+        let add = s.spawn(|| sb.git(&repo, &["worktree", "add", "-b", "x", "../wt"]));
+        let before = until(&|| sb.root.join("reference-transaction.at").exists()) && held();
+        write(&sb.root.join("reference-transaction.go"), "");
+        let after = until(&|| sb.root.join("post-checkout.at").exists()) && until(&|| !held());
+        write(&sb.root.join("post-checkout.go"), "");
+        ok(&add.join().unwrap());
+        assert!(before, "登记期间应当持锁");
+        assert!(after, "登记完成后应当立即放开");
+    });
+}
+
+/// PATH 里的 git 可能是包装脚本，转交之后又执行回 cowwt。
+#[cfg(unix)]
+#[test]
+fn wrapper_scripts_do_not_loop() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let shim = sb.shims().join("git");
+    let wrapper = sb.root.join("wrap/git");
+    write(
+        &wrapper,
+        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", shim.display()),
+    );
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new(&shim);
+    sb.env(&mut cmd, &repo);
+    let path = std::env::join_paths([
+        sb.shims(),
+        sb.root.join("wrap"),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ]);
+    let started = std::time::Instant::now();
+    ok(&cmd
+        .env("PATH", path.unwrap())
+        .args(["worktree", "add", "--no-checkout", "../wt"])
+        .output()
+        .unwrap());
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert_eq!(listing(&sb, &repo), 2);
 }
 
 /// 用一个会挂起的 smudge 过滤器把检出停在半途，再发送信号。

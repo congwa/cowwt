@@ -5,11 +5,13 @@ use super::index::HashKind;
 use crate::fs::canonical;
 use crate::lock::FileLock;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// 登记一个工作区只需几十毫秒；等得更久说明对方不正常，此时按原生 git 的行为继续。
-const REGISTRY_WAIT: Duration = Duration::from_secs(10);
+pub const REGISTRY_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct Worktree {
@@ -56,6 +58,16 @@ impl Repo {
         Self::build(git, &out, &git.effective_cwd()?)
     }
 
+    /// 同 [`Self::from_user_context`]，但允许还没有提交。
+    pub fn from_user_context_unborn(git: &Git) -> Result<Self> {
+        let out = capture_text(git.as_user().args([
+            "rev-parse",
+            "--show-object-format",
+            "--git-common-dir",
+        ]))?;
+        Self::build(git, &out, &git.effective_cwd()?)
+    }
+
     /// 定位 `dir` 所在的仓库，允许还没有提交。
     pub fn at(git: &Git, dir: &Path) -> Result<Self> {
         let out = capture_text(git.at(dir).args([
@@ -93,6 +105,26 @@ impl Repo {
             exclusive,
             REGISTRY_WAIT,
         )
+    }
+
+    /// 等待正在进行的登记完成，但不占用锁。
+    pub fn await_registrations(&self) {
+        drop(self.registry_lock(false));
+    }
+
+    /// 已经登记完整、其他 git 进程可以安全读取的条目，以及各自的登记时间。
+    pub fn registered(&self) -> BTreeMap<OsString, SystemTime> {
+        let filled = |path: PathBuf| path.metadata().ok().filter(|m| m.len() > 0);
+        std::fs::read_dir(self.common_dir.join("worktrees"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                filled(entry.path().join("HEAD"))?;
+                let common = filled(entry.path().join("commondir"))?;
+                Some((entry.file_name(), common.modified().ok()?))
+            })
+            .collect()
     }
 
     /// 以公共 git 目录为上下文执行命令，不依赖任何具体 worktree。

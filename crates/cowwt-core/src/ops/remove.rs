@@ -19,12 +19,15 @@ use std::time::{Duration, SystemTime};
 
 /// `warm`：显式要求（或禁止）把缓存反哺给热基线；`None` 按配置和时机自动决定。
 pub fn run(git: &Git, args: &[OsString], warm: Option<bool>) -> Result<Outcome> {
-    if let Some((name, force)) = parse(args) {
-        if let Ok(repo) = Repo::from_user_context(git) {
-            if let Some(tree) = resolve(&repo, &git.effective_cwd()?, name) {
-                before_removal(&repo, &tree, force, warm)?;
-            }
+    let repo = Repo::from_user_context(git).ok();
+    if let (Some(repo), Some((name, force))) = (&repo, parse(args)) {
+        if let Some(tree) = resolve(repo, &git.effective_cwd()?, name) {
+            before_removal(repo, &tree, force, warm)?;
         }
+    }
+    // git 动手之前会先遍历登记信息。删除本身可能很久，期间不占锁，以免挡住别人创建。
+    if let Some(repo) = &repo {
+        repo.await_registrations();
     }
     let status = git
         .as_user()

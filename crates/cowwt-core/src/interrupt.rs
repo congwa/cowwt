@@ -40,3 +40,14 @@ pub fn install() {
     // SAFETY: 传入的是静态函数指针，生命周期覆盖整个进程。
     unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
 }
+
+/// 请子进程自行退出，让它有机会清理。Windows 控制台事件本来就会送达同组的子进程。
+pub fn terminate(child: &std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: 子进程尚未被回收，进程号不会被复用。
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    #[cfg(not(unix))]
+    let _ = child;
+}

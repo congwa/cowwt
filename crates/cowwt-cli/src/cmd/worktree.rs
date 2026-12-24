@@ -21,13 +21,15 @@ fn open() -> Result<(Repo, Config)> {
     Ok((repo, cfg))
 }
 
-fn finish(outcome: Outcome, verb: &str, args: &[OsString]) -> i32 {
+fn finish(git: &Git, outcome: Outcome, verb: &str, args: &[OsString]) -> Result<i32> {
     match outcome {
-        Outcome::Done(code) => code,
+        Outcome::Done(code) => Ok(code),
         Outcome::PassThrough => {
             let mut full: Vec<OsString> = vec!["worktree".into(), verb.into()];
             full.extend_from_slice(args);
-            cowwt_git_shim::exec_real_git(&full)
+            let mut native =
+                cowwt_git_shim::handover_command(&full).context("在 PATH 中找不到真实的 git")?;
+            ops::add::hand_over(git, &mut native)
         }
     }
 }
@@ -42,7 +44,7 @@ pub fn add(args: &[OsString], mode: Option<Mode>) -> Result<i32> {
         }
     }
     let outcome = ops::add::run(&git, &args, mode)?;
-    Ok(finish(outcome, "add", &args))
+    finish(&git, outcome, "add", &args)
 }
 
 /// 只给了分支名而没有路径时，按配置模板推导位置。
@@ -83,12 +85,12 @@ fn default_path(args: &[OsString]) -> Result<Option<PathBuf>> {
 
 pub fn remove(args: &[OsString], warm: Option<bool>) -> Result<i32> {
     let git = Git::discover(&[])?;
-    Ok(finish(ops::remove::run(&git, args, warm)?, "remove", args))
+    finish(&git, ops::remove::run(&git, args, warm)?, "remove", args)
 }
 
 pub fn prune(args: &[OsString]) -> Result<i32> {
     let git = Git::discover(&[])?;
-    Ok(finish(ops::remove::prune(&git, args)?, "prune", args))
+    finish(&git, ops::remove::prune(&git, args)?, "prune", args)
 }
 
 pub fn compact(args: &CompactArgs) -> Result<i32> {

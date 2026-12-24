@@ -120,13 +120,9 @@ fn claude_create(cwd: &Path, name: &str) -> Result<PathBuf> {
     let code = match add::run(&git, &args, None)? {
         Outcome::Done(code) => code,
         Outcome::PassThrough => {
-            let status = git
-                .as_user()
-                .args(["worktree", "add"])
-                .args(&args)
-                .stdout(Stdio::null())
-                .status()?;
-            status.code().unwrap_or(1)
+            let mut native = git.as_user();
+            native.args(["worktree", "add"]).args(&args);
+            add::hand_over(&git, native.stdout(Stdio::null()))?
         }
     };
     // hook 失败会让退出码非零，但只要工作区存在就仍然可用。

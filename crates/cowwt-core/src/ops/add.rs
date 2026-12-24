@@ -9,16 +9,17 @@ use crate::fs::{canonical, remove_any};
 use crate::git::args::AddArgs;
 use crate::git::cmd::{capture_text, exit_code, succeeds};
 use crate::git::donor::{self, checkout_config_in, Selected};
-use crate::git::repo::resolve_git_dir;
+use crate::git::repo::{resolve_git_dir, REGISTRY_WAIT};
 use crate::git::tracked::{self, DonorScan};
 use crate::git::{hooks, Git, Repo};
 use crate::{interrupt, ui};
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-/// 执行结果：要么已经处理完毕，要么应当原样交给 git。
+/// 执行结果：要么已经处理完毕，要么应当用 [`hand_over`] 原样交给 git。
 pub enum Outcome {
     Done(i32),
     PassThrough,
@@ -81,6 +82,51 @@ pub fn run(git: &Git, args: &[OsString], mode: Option<Mode>) -> Result<Outcome> 
         1
     });
     Ok(Outcome::Done(code))
+}
+
+/// 检查转交出去的 git 的间隔。
+const HANDOVER_POLL: Duration = Duration::from_millis(5);
+/// 收到中断后留给 git 自行收尾的时间，超过后转发终止信号。
+const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
+
+/// 由原生 git 完成整个创建过程，返回退出码。
+///
+/// 只在登记阶段持有锁：之后的检出可能很久，期间运行的 hook 也可能要读取登记信息。
+pub fn hand_over(git: &Git, cmd: &mut Command) -> Result<i32> {
+    interrupt::install();
+    let mut registering = Repo::from_user_context_unborn(git).ok().and_then(|repo| {
+        let lock = repo.registry_lock(true)?;
+        let before = repo.registered();
+        Some((lock, repo, before))
+    });
+    if interrupt::requested() {
+        return Ok(interrupt::EXIT_CODE);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("无法执行 {}", cmd.get_program().to_string_lossy()))?;
+    let started = Instant::now();
+    let mut interrupted: Option<Instant> = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(exit_code(status));
+        }
+        registering = registering.filter(|(_, repo, before)| {
+            started.elapsed() < REGISTRY_WAIT
+                && repo
+                    .registered()
+                    .iter()
+                    .all(|(name, at)| before.get(name) == Some(at))
+        });
+        if interrupt::requested()
+            && interrupted.get_or_insert_with(Instant::now).elapsed() > INTERRUPT_GRACE
+        {
+            // 在终端按 Ctrl+C 时 git 也会收到信号；这里处理只有 cowwt 收到的情况。
+            interrupt::terminate(&child);
+            interrupted = Some(Instant::now());
+        }
+        std::thread::sleep(HANDOVER_POLL);
+    }
 }
 
 /// 配置取自主工作区；裸仓库没有主工作区，只使用用户级配置。

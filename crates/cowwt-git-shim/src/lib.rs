@@ -15,6 +15,8 @@ pub const REAL_GIT_ENV: &str = "COWWT_REAL_GIT";
 pub const SHIM_MARKER: &str = ".cowwt-shim";
 /// 记录执行真实 git 的进程号。`exec` 不换进程号，再次进入时相同即说明绕回了自己。
 const SHIM_PID_ENV: &str = "COWWT_SHIM_PID";
+/// 以子进程方式转交给真实 git 时，记录发起转交的进程号。
+const HANDOVER_ENV: &str = "COWWT_HANDOVER_PID";
 
 #[cfg(windows)]
 const GIT_NAMES: &[&str] = &["git.exe", "git.cmd"];
@@ -106,7 +108,18 @@ pub fn invoked_as_git(argv0: &OsStr) -> bool {
 
 /// 是否要求绕过 cowwt。
 pub fn bypassed() -> bool {
-    std::env::var_os(BYPASS_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+    std::env::var_os(BYPASS_ENV).is_some_and(|v| !v.is_empty() && v != "0") || handed_over()
+}
+
+/// 转交出去的 git 其实是包装脚本，又 `exec` 回了 cowwt。`exec` 不换父进程，据此识别。
+#[cfg(unix)]
+fn handed_over() -> bool {
+    std::env::var(HANDOVER_ENV).is_ok_and(|v| v == std::os::unix::process::parent_id().to_string())
+}
+
+#[cfg(not(unix))]
+fn handed_over() -> bool {
+    false
 }
 
 /// 本进程是否由经过 shim 的 git 启动（如 `git cow …`）。
@@ -142,27 +155,42 @@ pub fn find_real_git() -> Option<PathBuf> {
     WELL_KNOWN.iter().map(PathBuf::from).find(|p| usable(p))
 }
 
+fn program(cmd: &Command) -> String {
+    cmd.get_program().to_string_lossy().into_owned()
+}
+
+fn real_git(args: &[OsString]) -> Option<Command> {
+    let mut cmd = Command::new(find_real_git()?);
+    cmd.args(args)
+        .env(SHIM_PID_ENV, std::process::id().to_string());
+    Some(cmd)
+}
+
+/// 需要在 git 运行期间继续持有锁时，用子进程代替 [`exec_real_git`]。
+pub fn handover_command(args: &[OsString]) -> Option<Command> {
+    let mut cmd = real_git(args)?;
+    cmd.env(HANDOVER_ENV, std::process::id().to_string());
+    Some(cmd)
+}
+
 /// 把当前进程替换成真实的 git；Windows 没有 exec，改为等待子进程并透传退出码。
 pub fn exec_real_git(args: &[OsString]) -> ! {
-    let Some(git) = find_real_git() else {
+    let Some(mut cmd) = real_git(args) else {
         eprintln!("cowwt: 在 PATH 中找不到真实的 git，请先安装 git");
         std::process::exit(127);
     };
-    let mut cmd = Command::new(&git);
-    cmd.args(args)
-        .env(SHIM_PID_ENV, std::process::id().to_string());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        eprintln!("cowwt: 无法执行 {}: {err}", git.display());
+        eprintln!("cowwt: 无法执行 {}: {err}", program(&cmd));
         std::process::exit(126);
     }
     #[cfg(not(unix))]
     match cmd.status() {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(err) => {
-            eprintln!("cowwt: 无法执行 {}: {err}", git.display());
+            eprintln!("cowwt: 无法执行 {}: {err}", program(&cmd));
             std::process::exit(126);
         }
     }
