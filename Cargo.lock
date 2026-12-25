@@ -136,6 +136,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "xxhash-rust",
 ]
 
 [[package]]

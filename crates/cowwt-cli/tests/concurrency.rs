@@ -389,8 +389,11 @@ fn an_interrupted_creation_keeps_files_of_others() {
         assert_eq!(out.status.code(), Some(130), "{}", log(&out));
         assert_eq!(wt.exists(), theirs);
         assert_eq!(registered(&sb, &repo), 1 + usize::from(theirs));
-        assert_eq!(rev(&sb, &repo, "refs/heads/doomed").is_empty(), !theirs);
-        if theirs {
+        // 与原生 git 一样，分支始终保留。
+        ok(&sb.native(&repo, &["rev-parse", "--verify", "refs/heads/doomed"]));
+        if !theirs {
+            ok(&sb.native(&repo, &["branch", "-D", "doomed"]));
+        } else {
             assert_eq!(read(&wt.join("src/m1/mine.txt")), "keep\n");
             assert!(log(&out).contains("mine.txt"));
         }
@@ -409,7 +412,7 @@ fn an_interrupted_creation_keeps_files_of_others() {
 
 #[cfg(unix)]
 #[test]
-fn rolling_back_never_overwrites_branch_updates() {
+fn rolling_back_never_touches_branches() {
     let sb = Sandbox::new();
     // 脚本读取该文件决定要不要改动分支，模拟另一个进程的提交。
     let plan = sb.root.join("plan");
@@ -426,23 +429,28 @@ fn rolling_back_never_overwrites_branch_updates() {
         all.extend(args);
         let out = sb.git(&repo, &all);
         assert_eq!(out.status.code(), Some(128), "{}", log(&out));
-        assert!(!sb.root.join("wt").exists());
-        assert_eq!(registered(&sb, &repo), 1);
         log(&out)
     };
     ok(&sb.native(&repo, &["branch", "reset-me", &first]));
     ok(&sb.native(&repo, &["branch", "existing", "HEAD"]));
 
-    // 没有别人改动：完全恢复原状。
+    // 没有别人改动：工作区撤销，分支与原生 git 一样留在登记时的位置。
     write(&plan, "");
-    run(&["-b", "fresh", "../wt"]);
-    assert_eq!(rev(&sb, &repo, "refs/heads/fresh"), "");
-    run(&["-B", "reset-me", "../wt", "HEAD"]);
-    assert_eq!(rev(&sb, &repo, "refs/heads/reset-me"), first);
-    run(&["../wt", "existing"]);
-    assert_eq!(rev(&sb, &repo, "refs/heads/existing"), head);
+    for args in [
+        &["-b", "fresh", "../wt"][..],
+        &["-B", "reset-me", "../wt", "HEAD"],
+        &["../wt", "existing"],
+    ] {
+        run(args);
+        assert!(!sb.root.join("wt").exists());
+        assert_eq!(registered(&sb, &repo), 1);
+    }
+    for branch in ["fresh", "reset-me", "existing"] {
+        assert_eq!(rev(&sb, &repo, &format!("refs/heads/{branch}")), head);
+    }
+    ok(&sb.native(&repo, &["branch", "-D", "fresh"]));
 
-    // 期间分支被更新：保留对方的提交。
+    // 期间分支被更新：保留对方的提交。提交也可能就是在新工作区里做的，因此连它一起保留。
     for (branch, args) in [
         ("fresh", &["-b", "fresh", "../wt"][..]),
         ("reset-me", &["-B", "reset-me", "../wt", "HEAD"]),
@@ -461,6 +469,8 @@ fn rolling_back_never_overwrites_branch_updates() {
             theirs,
             "{said}"
         );
+        assert_eq!(registered(&sb, &repo), 2, "{said}");
+        ok(&sb.native(&repo, &["worktree", "remove", "--force", "../wt"]));
     }
 }
 
@@ -950,4 +960,30 @@ fn compact_yields_to_a_running_creation() {
     ok(&creating.resume());
     let out = compact.wait_with_output().unwrap();
     assert!(text(&ok(&out).stdout).contains("新共享 40 个文件"));
+}
+
+/// 用户让 git 不比较 ctime 时，索引看不出恢复了 mtime 的改动，由 cowwt 自己核对。
+#[test]
+fn edits_before_the_index_is_written_show_up_without_ctime() {
+    for point in ["add.installed", "add.indexing"] {
+        let sb = Sandbox::new();
+        let repo = sb.repo("repo");
+        ok(&sb.native(&repo, &["config", "core.trustctime", "false"]));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for rel in ["a.txt", "src/m1/f1.txt"] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(repo.join(rel))
+                .unwrap();
+            file.set_modified(old).unwrap();
+        }
+        ok(&sb.native(&repo, &["update-index", "--refresh"]));
+        let args = ["worktree", "add", "--detach", "../wt"];
+        let run = sb.pause_at(&repo, "git", &args, point);
+        let wt = sb.root.join("wt");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        sneak(&wt.join("src/m1/f1.txt"), Edit::InPlace);
+        ok(&run.resume());
+        assert_eq!(sb.status(&wt), " M src/m1/f1.txt\n", "{point}");
+    }
 }

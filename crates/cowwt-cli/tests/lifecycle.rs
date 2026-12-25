@@ -312,10 +312,8 @@ fn interruption_rolls_back_completely() {
     assert_eq!(status.code(), Some(130));
     assert!(!sb.root.join("wt").exists());
     assert_eq!(listing(&sb, &repo), 1);
-    assert_eq!(
-        text(&sb.native(&repo, &["branch", "--list", "doomed"]).stdout),
-        ""
-    );
+    // 与原生 git 一样保留分支。
+    ok(&sb.native(&repo, &["rev-parse", "--verify", "refs/heads/doomed"]));
 }
 
 #[cfg(unix)]
@@ -333,10 +331,8 @@ fn failed_checkout_rolls_back() {
     assert_eq!(out.status.code(), Some(128), "{}", text(&out.stderr));
     assert!(!sb.root.join("wt").exists());
     assert_eq!(listing(&sb, &repo), 1);
-    assert_eq!(
-        text(&sb.native(&repo, &["branch", "--list", "doomed"]).stdout),
-        ""
-    );
+    // 与原生 git 一样保留分支。
+    ok(&sb.native(&repo, &["rev-parse", "--verify", "refs/heads/doomed"]));
 }
 
 #[test]

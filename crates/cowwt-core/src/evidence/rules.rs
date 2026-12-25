@@ -50,6 +50,8 @@ pub struct Rules {
     partial_lfs: bool,
     /// 用户级属性文件，已换算成绝对路径。
     attributes_file: PathBuf,
+    /// 没有自定义过滤器，也没有设置 `core.trustctime`。
+    simple: bool,
     /// 该属性文件就在工作区里面，内容取决于检出进行到哪一步。
     inside: bool,
 }
@@ -86,6 +88,13 @@ fn matters(key: &str) -> bool {
     KEYS.contains(&key) || key.starts_with("filter.") || key.starts_with("lfs.fetch")
 }
 
+/// 检出时执行的命令。标准的 Git LFS 不关心所在的目录，不算在内。
+pub fn is_custom_filter(key: &str, value: &str) -> bool {
+    let command = key.ends_with(".smudge") || key.ends_with(".process");
+    let plain_lfs = key.starts_with("filter.lfs.") && value.starts_with("git-lfs ");
+    key.starts_with("filter.") && command && !value.is_empty() && !plain_lfs
+}
+
 fn default_attributes_file(config: &HashMap<String, String>) -> PathBuf {
     if let Some(path) = config.get("core.attributesfile") {
         return match path.strip_prefix("~/") {
@@ -100,6 +109,11 @@ fn default_attributes_file(config: &HashMap<String, String>) -> PathBuf {
 }
 
 impl Rules {
+    /// 检出不受自定义过滤器影响，git 也会比较 ctime，不必再查询相应的配置。
+    pub fn is_simple(&self) -> bool {
+        self.simple
+    }
+
     /// `cmd` 必须处在目标工作区的上下文里，这样条件包含与私有配置都会计入。
     /// `target` 是目标工作区的绝对路径：git 检出时在那里解析属性文件的相对路径。
     /// `root` 是已有内容所在的目录。
@@ -116,12 +130,15 @@ impl Rules {
         let mut config = HashMap::new();
         let mut files = vec![common_dir.join("info/attributes")];
         let mut global = None;
+        let mut simple = true;
         for line in String::from_utf8_lossy(&out).lines() {
             let (key, value) = line.split_once('=').unwrap_or((line, ""));
             match key {
                 "GIT_ATTR_SYSTEM" => files.push(value.into()),
                 "GIT_ATTR_GLOBAL" => global = Some(PathBuf::from(value)),
                 _ => {
+                    // 含换行的取值会多出几行，最多让这里的判断偏保守。
+                    simple &= key != "core.trustctime" && !is_custom_filter(key, value);
                     // 节名与变量名已是小写；中间的驱动名区分大小写。
                     if matters(key) {
                         h.update(line.as_bytes());
@@ -180,6 +197,7 @@ impl Rules {
             drivers,
             has_attributes,
             partial_lfs,
+            simple,
             attributes_file,
             inside,
         })
@@ -332,6 +350,7 @@ mod tests {
             .map(String::from)
             .collect();
         Rules {
+            simple: true,
             digest: 0,
             config,
             drivers,

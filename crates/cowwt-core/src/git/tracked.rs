@@ -18,9 +18,6 @@ use std::process::Stdio;
 
 /// 内容会影响其他文件检出结果的文件。
 const RULE_FILES: [&str; 2] = [".gitattributes", ".lfsconfig"];
-/// 索引里的 ctime 能否反映内容改动。git 在 Windows 上记的是创建时间，
-/// 写入后把 mtime 恢复原样，索引看不出来。
-const INDEX_SEES_CTIME: bool = !cfg!(windows);
 /// 只有支持目录级克隆的平台才值得把整目录合并成一次操作。
 const MERGE_DIRS: bool = cfg!(target_os = "macos");
 
@@ -420,14 +417,22 @@ pub fn place(
     Ok(staged.len())
 }
 
-/// 装入之前私有目录里各文件的完整身份，供 [`reconcile`] 比较。索引自己就能看出改动的平台不需要。
+/// 某一时刻各个被跟踪文件的完整身份，用来找出此后被改动的文件。
+///
+/// 只在索引自己看不出改动时才需要：写入后把 mtime 恢复原样，只有 ctime 会变，而 git 在 Windows
+/// 上记的是创建时间，`core.trustctime` 为假时则完全不比较它。
 pub struct Before(Option<HashMap<PathBuf, FileId>>);
 
 impl Before {
-    pub fn read(index: &Index, tree: &Path) -> Result<Self> {
-        if INDEX_SEES_CTIME {
+    /// `ignores_ctime` 是用户的配置。
+    pub fn read(index: &Index, tree: &Path, ignores_ctime: bool) -> Result<Self> {
+        if !cfg!(windows) && !ignores_ctime {
             return Ok(Self(None));
         }
+        Ok(Self(Some(Self::collect(index, tree)?)))
+    }
+
+    fn collect(index: &Index, tree: &Path) -> Result<HashMap<PathBuf, FileId>> {
         let dirs = Dir::build(index);
         let seed = vec![(PathBuf::new(), &dirs)];
         let found = sched::walk(Channel::Read, seed, |(rel, dir): (PathBuf, &Dir), more| {
@@ -441,7 +446,24 @@ impl Before {
             }
             Ok(out)
         })?;
-        Ok(Self(Some(found.into_iter().flatten().collect())))
+        Ok(found.into_iter().flatten().collect())
+    }
+
+    /// 索引写好之后再核对一次：作废在此期间又被改动的条目，返回是否需要重写索引。
+    pub fn recheck(&self, index: &mut Index, root: &Path) -> Result<bool> {
+        let Some(before) = &self.0 else {
+            return Ok(false);
+        };
+        let now = Self::collect(index, root)?;
+        let mut found = false;
+        for i in 0..index.entries.len() {
+            let rel = local_path(&index.entries[i].path);
+            if before.get(&rel) != now.get(&rel) {
+                index.invalidate(i);
+                found = true;
+            }
+        }
+        Ok(found)
     }
 
     fn unchanged(&self, rel: &Path, now: &FileId) -> bool {
@@ -451,10 +473,12 @@ impl Before {
 
 /// 内容装入 `root` 之后更新索引：改过名的文件登记新的状态，已被别人改动的条目作废，
 /// 让 git 重新比较内容。`renamed` 是装入之前的身份与内容摘要。
+///
+/// `before` 随之更新为此刻核对过的身份。
 pub fn reconcile(
     index: &mut Index,
     root: &Path,
-    before: &Before,
+    before: &mut Before,
     renamed: &HashMap<PathBuf, (FileId, u128)>,
 ) -> Result<()> {
     let tree = Dir::build(index);
@@ -487,14 +511,18 @@ pub fn reconcile(
                     && digest(&path).is_ok_and(|d| d == *content)
                     && FileId::read(&path).is_ok_and(|again| again == now)
             });
-            out.push((i, same.then(|| Stat::from(&now))));
+            out.push((i, rel, now, same));
         }
         Ok(out)
     })?;
-    for (i, st) in updates.into_iter().flatten() {
-        match st {
-            Some(st) => index.adopt(i, &st),
-            None => index.invalidate(i),
+    for (i, rel, now, same) in updates.into_iter().flatten() {
+        if same {
+            index.adopt(i, &Stat::from(&now));
+        } else {
+            index.invalidate(i);
+        }
+        if let Some(before) = &mut before.0 {
+            before.insert(rel, now);
         }
     }
     Ok(())

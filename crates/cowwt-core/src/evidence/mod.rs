@@ -10,7 +10,7 @@ pub mod store;
 mod verify;
 
 pub use attributes::{hex, Workspace};
-pub use rules::{Class, Rules};
+pub use rules::{is_custom_filter, Class, Rules};
 pub use verify::{check, Item, Verdict};
 
 use crate::fs::{unique_sibling, FileId};

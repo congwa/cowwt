@@ -207,6 +207,17 @@ pub fn pipe(cmd: &mut Command, input: Vec<u8>, ok_codes: &[i32]) -> Result<Vec<u
     Ok(out.stdout)
 }
 
+/// git 的提示一定是英文。拿不准时返回 `false`：没有环境变量时可能采用系统语言。
+pub fn speaks_english() -> bool {
+    let get = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let Some(locale) = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(get) else {
+        return false;
+    };
+    let english = |tag: &str| tag == "en" || tag.starts_with("en_");
+    matches!(&*locale, "C" | "POSIX" | "C.UTF-8")
+        || (english(&locale) && get("LANGUAGE").is_none_or(|l| l.split(':').all(english)))
+}
+
 /// 子进程退出码；被信号终止时按惯例返回 128 + 信号值。
 pub fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]

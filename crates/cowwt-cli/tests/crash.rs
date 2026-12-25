@@ -71,7 +71,10 @@ fn killed_while_creating() {
         assert_eq!(sb.status(&sb.root.join(&next[3..])), "", "{point}");
         if !usable {
             // 按提示补齐之后与正常创建的一致。
-            ok(&sb.native(&wt, &["reset", "--hard"]));
+            if said.contains("checkout-index") {
+                ok(&sb.native(&wt, &["reset", "-q"]));
+                ok(&sb.native(&wt, &["checkout-index", "-a", "-q"]));
+            }
         }
         assert_eq!(sb.status(&wt), "", "{point}");
         assert_eq!(

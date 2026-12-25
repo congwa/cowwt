@@ -1,34 +1,38 @@
 //! `git worktree add` 的加速实现。
 //!
-//! 流程：git 创建空工作区 → 在旁边的私有目录里克隆源码、由 `git reset --hard` 收口、
+//! 流程：git 创建空工作区 → 在旁边的私有目录里克隆源码、由 `git read-tree` 收口、
 //! 备好缓存 → 确认空工作区没有被别人用过 → 不覆盖地一次装入并写入索引 → 执行 post-checkout。
 //! 分支、参数校验与最终内容全部由 git 决定。
 //!
 //! 装入之前目标里只有 `.git`，可以完整撤销；装入之后一律保留。全程只认最初创建的那个目录
 //! 与它的登记，不按路径重新查找仓库。
+//!
+//! 登记之后不再写任何引用：用户可能已经在新工作区里提交，分支只能由 git 登记时改动一次。
 
 use super::fill::worktree_roots;
 use super::populate::{
-    install_caches, prepare_caches, register_repo, sources, CacheJob, CacheReport,
+    install_caches, prepare_caches, register_repo, sources, CacheJob, CacheReport, Ready,
 };
 use super::rollback::Rollback;
 use crate::config::{Config, Mode, Verify};
 use crate::evidence::Rules;
-use crate::fs::{canonical, Anchor};
+use crate::fs::{canonical, unique_sibling, Anchor};
 use crate::git::args::AddArgs;
-use crate::git::cmd::exit_code;
+use crate::git::cmd::{capture, exit_code, speaks_english};
 use crate::git::donor::{self, checkout_config_in, Selected};
+use crate::git::filters::{self, Filters};
 use crate::git::index::Index;
 use crate::git::repo::{resolve_git_dir, REGISTRY_WAIT};
 use crate::git::tracked::{self, DonorScan, Target};
 use crate::git::{hooks, Git, Repo, Worktree};
 use crate::sched::{self, quota};
 use crate::txn::registration::{self, Registration};
-use crate::txn::{self, refs, Txn};
+use crate::txn::{self, Txn};
 use crate::{checkpoint, interrupt, ui};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -83,10 +87,6 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     let dst = git.effective_cwd()?.join(&parsed.path);
     let rollback = Rollback {
         repo: &repo,
-        branch: parsed
-            .candidate_branch()
-            .map(|name| refs::Before::read(&repo, &name.to_string_lossy())),
-        reset_branch: parsed.reset_branch,
         keep_dir: dst.is_dir(),
     };
 
@@ -105,39 +105,47 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     // 释放登记锁之前就要认定它，此后路径和名称被别人重新使用也能分辨。
     let dst = canonical(&dst);
     let bound = Anchor::open(&dst)
-        .map_err(Into::into)
+        .map_err(anyhow::Error::from)
         .and_then(|dir| Ok((Registration::claim(&repo, &dst)?, dir)));
     drop(registering);
     let (mine, dir) = match bound {
         Ok(bound) => bound,
         Err(e) => {
-            incomplete(&dst, &e);
+            ui::warn(&tr!(
+                "{0} 没有创建完整，已保留: {e:#}\n请先用 git status 查看其中的内容，再决定保留还是用 git worktree remove 删除",
+                "{0} is incomplete and was kept: {e:#}\ncheck it with git status before you decide to keep it or remove it with git worktree remove",
+                dst.display()
+            ));
             return Ok(Outcome::Failed(FATAL));
         }
     };
-    let found = repo.worktrees().and_then(|trees| {
-        let created = find_created(&repo, &trees, &dst, &mine)?;
-        Ok((trees, created))
-    });
-    let (trees, created) = match found {
-        Ok(found) => found,
+    let trees = match repo.worktrees() {
+        Ok(trees) => trees,
         Err(e) => {
-            incomplete(&dst, &e);
+            incomplete(&repo, &dst, &mine, &e);
             mine.release();
             return Ok(Outcome::Failed(FATAL));
         }
+    };
+    // 路径上此刻可能已是别人的工作区，因此以登记为准。
+    let created = Worktree {
+        root: dst.clone(),
+        head: Some(mine.commit().to_owned()),
+        branch: mine.branch(),
+        bare: false,
     };
 
     let mut work = Work {
         repo: &repo,
         cfg: &cfg,
         trees: &trees,
+        roots: worktree_roots(&trees),
         created: &created,
         quiet: parsed.quiet,
         mine: &mine,
         dir,
         txn: None,
-        state: State::Preparing,
+        state: Cell::new(State::Preparing),
     };
     let result = work.create();
     let Work {
@@ -153,28 +161,23 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
             Ok(done) => done.reset_code,
             Err(_) => FATAL,
         };
-        if let State::Preparing = state {
+        if let State::Preparing = state.get() {
             // Windows 上句柄打开期间目录无法移动。
             drop(dir);
-            let undone = rollback.run(&created, &mine, txn);
+            rollback.run(&created, &mine, txn);
             mine.release();
-            return match result {
-                // 已经恢复原状，可以由原生 git 重新执行一遍。
-                Err(e) if undone && !interrupt::requested() => Err(e),
-                Err(e) => {
-                    if !interrupt::requested() {
-                        ui::warn(&format!("{e:#}"));
-                    }
-                    Ok(Outcome::Failed(code))
+            if let Err(e) = result {
+                if !interrupt::requested() {
+                    ui::warn(&format!("{e:#}"));
                 }
-                Ok(_) => Ok(Outcome::Failed(code)),
-            };
+            }
+            return Ok(Outcome::Failed(code));
         }
         // 已经开始写入目标，其中的内容不能再撤回。
         let e = result.err().unwrap_or_else(|| {
             anyhow::anyhow!(pick("git 没有完成检出", "git did not finish the checkout"))
         });
-        incomplete(&dst, &e);
+        incomplete(&repo, &dst, &mine, &e);
         mine.release();
         return Ok(Outcome::Failed(code));
     }
@@ -182,7 +185,7 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     if let Some(txn) = txn {
         txn.finish();
     }
-    let still_there = done.in_place && dir.in_place() && mine.is_ours();
+    let intact = done.intact && dir.in_place() && mine.is_linked();
     let git_dir = mine.dir().to_path_buf();
     mine.release();
     if !parsed.quiet {
@@ -195,10 +198,10 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     // hook 可能运行很久，不能让后台去重一直等着它。
     drop(foreground);
     drop(active);
-    if !still_there {
+    if !intact {
         ui::warn(&tr!(
-            "{} 在创建期间被移走或删除，其余缓存没有带入，也没有执行 post-checkout hook",
-            "{} was moved or removed in the meantime, so the remaining caches were not brought along and the post-checkout hook was not run",
+            "{} 在创建期间被移走、换掉，或者被提交、切换到了别的版本；其余缓存没有带入，也没有执行 post-checkout hook",
+            "{} was moved, replaced or switched to another commit in the meantime, so the remaining caches were not brought along and the post-checkout hook was not run",
             dst.display()
         ));
         return Ok(Outcome::Failed(1));
@@ -223,44 +226,23 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     Ok(Outcome::Done(code))
 }
 
+/// 把路径原样写入 git 的指针文件。
+fn write_path(file: &Path, path: &Path) -> std::io::Result<()> {
+    let mut data = path.as_os_str().as_encoded_bytes().to_vec();
+    data.push(b'\n');
+    std::fs::write(file, data)
+}
+
 /// 与 git 遇到致命错误时的退出码一致。
 const FATAL: i32 = 128;
 
-fn incomplete(dst: &Path, e: &anyhow::Error) {
+fn incomplete(repo: &Repo, dst: &Path, mine: &Registration, e: &anyhow::Error) {
     ui::warn(&tr!(
-        "{0} 没有创建完整，已保留: {e:#}\n可在其中运行 git reset --hard 补齐，或用 git worktree remove 删除",
-        "{0} is incomplete and was kept: {e:#}\nrun git reset --hard in it to complete it, or remove it with git worktree remove",
-        dst.display()
+        "{0} 没有创建完整，已保留: {e:#}\n{1}",
+        "{0} is incomplete and was kept: {e:#}\n{1}",
+        dst.display(),
+        registration::advice(repo, mine.dir())
     ));
-}
-
-/// 新工作区检出的提交与分支。路径上此刻可能已是别人的工作区，因此以登记为准。
-fn find_created(
-    repo: &Repo,
-    trees: &[Worktree],
-    dst: &Path,
-    mine: &Registration,
-) -> Result<Worktree> {
-    let (branch, detached) = mine.checked_out();
-    let listed = trees
-        .iter()
-        .find(|w| w.branch == branch && canonical(&w.root) == dst)
-        .and_then(|w| w.head.clone())
-        .filter(|head| detached.as_ref().is_none_or(|d| d == head));
-    let head = match listed {
-        Some(head) => head,
-        None => {
-            let mut cmd = repo.git.at(mine.dir());
-            cmd.env("GIT_DIR", mine.dir());
-            crate::git::cmd::capture_text(cmd.args(["rev-parse", "HEAD"]))?
-        }
-    };
-    Ok(Worktree {
-        root: dst.to_path_buf(),
-        head: Some(head),
-        branch,
-        bare: false,
-    })
 }
 
 /// 登记阶段检查进展的间隔。
@@ -339,8 +321,8 @@ struct Created {
     total: usize,
     source: Option<PathBuf>,
     caches: CacheReport,
-    /// 装入期间目录一直在原处。
-    in_place: bool,
+    /// 装入期间它一直是原处的那个工作区，检出的提交也没有变过。
+    intact: bool,
 }
 
 impl Created {
@@ -364,6 +346,7 @@ impl Created {
 }
 
 /// 决定失败时能否撤销。
+#[derive(Clone, Copy)]
 enum State {
     /// 只写过私有目录。
     Preparing,
@@ -376,66 +359,236 @@ struct Work<'a> {
     repo: &'a Repo,
     cfg: &'a Config,
     trees: &'a [Worktree],
+    /// 需要避开的其他工作区。
+    roots: Vec<PathBuf>,
     created: &'a Worktree,
     quiet: bool,
     mine: &'a Registration,
     /// 本次创建的目录，写入只经过它。
     dir: Anchor,
     txn: Option<Txn>,
-    state: State,
+    state: Cell<State>,
 }
 
 impl Work<'_> {
     fn create(&mut self) -> Result<Created> {
-        match Txn::beside(self.repo, &self.created.root).and_then(|mut txn| {
-            txn.claims(self.mine)?;
-            let tree = txn.tree()?;
-            Ok((txn, tree))
-        }) {
-            Ok((txn, tree)) => {
+        let staged = Txn::beside(self.repo, &self.created.root)
+            .and_then(|mut txn| {
+                txn.claims(self.mine)?;
+                let tree = txn.tree()?;
+                Ok((txn, tree))
+            })
+            .and_then(|(txn, tree)| {
                 self.txn = Some(txn);
                 self.staged(&tree)
-            }
-            Err(e) => {
-                interrupt::check()?;
-                ui::detail(&tr!(
-                    "无法建立暂存区，改为正常检出: {e:#}",
-                    "could not create a staging area, using a normal checkout: {e:#}"
-                ));
-                self.directly()
-            }
+            });
+        let e = match staged {
+            Err(e) if matches!(self.state.get(), State::Preparing) => e,
+            other => return other,
+        };
+        interrupt::check()?;
+        // 目标还是空的，而且没有人用过，可以由 git 直接检出。
+        let untouched =
+            self.intact() && self.mine.used(self.repo).is_ok_and(|used| used.is_empty());
+        if !untouched {
+            return Err(e);
         }
+        ui::detail(&tr!(
+            "加速未成功，改为正常检出: {e:#}",
+            "acceleration failed, using a normal checkout: {e:#}"
+        ));
+        self.directly()
     }
 
-    fn reset(&self, mut cmd: Command) -> Result<i32> {
-        cmd.args(["reset", "--hard", "--no-recurse-submodules"]);
-        if self.quiet {
-            cmd.arg("--quiet");
+    /// 原处仍是本次创建的工作区。
+    fn intact(&self) -> bool {
+        self.dir.in_place() && self.mine.is_linked()
+    }
+
+    /// 源码与索引已经齐全，此后被终止也不需要提醒用户检查。
+    fn mark_usable(&self) -> Result<()> {
+        self.txn.as_ref().map_or(Ok(()), Txn::mark_usable)
+    }
+
+    /// 用 `git read-tree` 检出 `commit`，返回退出码。它不改动任何引用：`git reset` 会把
+    /// 分支写回开始时的提交，抹掉用户在此期间的提交。
+    fn check_out(&self, mut cmd: Command, how: &[&str]) -> Result<i32> {
+        cmd.arg("read-tree").args(how);
+        if !self.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            cmd.arg("-v");
         }
+        cmd.args(["-u", "--no-recurse-submodules", self.mine.commit()]);
         Ok(exit_code(cmd.status()?))
     }
 
-    /// 没有暂存区时，由 git 直接在目标里检出，行为与原生命令相同。
+    /// 输出原生命令在检出之后的那一行提示。
+    ///
+    /// 它是本地化的，不是英文环境时让 git 在隔离的 git 目录里自己说出来：`HEAD` 直接
+    /// 指向提交，稀疏规则排除全部文件，不会写到别处。
+    fn announce(&self) {
+        if self.quiet {
+            return;
+        }
+        let repo = self.repo;
+        let own = self.txn.as_ref().map(|t| t.stage().join("announce"));
+        let dir = own.unwrap_or_else(|| {
+            let id = unique_sibling(Path::new("announce"));
+            repo.state_dir().join(id)
+        });
+        let line: Result<Vec<u8>> = (|| {
+            anyhow::ensure!(!speaks_english(), "the message is known");
+            let tree = dir.join("tree");
+            std::fs::create_dir_all(&tree)?;
+            std::fs::create_dir_all(dir.join("info"))?;
+            std::fs::write(dir.join("HEAD"), format!("{}\n", self.mine.commit()))?;
+            write_path(&dir.join("commondir"), &repo.common_dir)?;
+            std::fs::write(dir.join("info/sparse-checkout"), "!/*\n")?;
+            let mut cmd = repo.git.detached(&dir, &tree, &dir.join("index"));
+            for item in [
+                "core.sparseCheckout=true",
+                "core.sparseCheckoutCone=false",
+                "core.fsmonitor=false",
+                "core.hooksPath=/dev/null",
+            ] {
+                cmd.args(["-c", item]);
+            }
+            let said = capture(cmd.args(["reset", "--hard", "--no-recurse-submodules"]))?;
+            // 使用 reftable 的仓库不支持这样的目录，此时没有输出。
+            anyhow::ensure!(!said.is_empty(), "no message");
+            Ok(said)
+        })()
+        .or_else(|_: anyhow::Error| {
+            let mut cmd = repo.git_cmd();
+            cmd.args(["log", "-1", "-s", "--no-show-signature", "--no-color"]);
+            let said = capture(cmd.args(["--format=HEAD is now at %h %s", self.mine.commit()]))?;
+            // 没有标题的提交，后面也没有空格。
+            Ok(match said.strip_suffix(b" \n") {
+                Some(head) => [head, b"\n"].concat(),
+                None => said,
+            })
+        });
+        let _ = txn::discard_staged(&dir, Path::new(""));
+        if let Ok(line) = line {
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), &line);
+        }
+    }
+
+    /// 由 git 直接在目标里检出。与原生命令的区别只在于不覆盖已有的文件。
     fn directly(&mut self) -> Result<Created> {
-        let (root, git_dir) = (&self.created.root, self.mine.dir());
-        drop(self.mine.begin(self.repo)?);
-        let mut cmd = self
-            .repo
-            .git
-            .detached(git_dir, root, &git_dir.join("index"));
+        let lock = self.mine.begin(self.repo)?;
+        let index = self.mine.draft_index();
+        let root = &self.created.root;
+        let mut cmd = self.repo.git.detached(self.mine.dir(), root, &index);
         // 相对当前目录，而当前目录就是最初打开的那个。
         cmd.env("GIT_WORK_TREE", ".");
         #[cfg(unix)]
         self.dir.enter(&mut cmd)?;
-        self.state = State::Writing;
-        Ok(Created {
-            reset_code: self.reset(cmd)?,
+        self.state.set(State::Writing);
+        let mut out = Created {
+            reset_code: self.check_out(cmd, &["-m"])?,
             adopted: 0,
             total: 0,
             source: None,
             caches: CacheReport::default(),
-            in_place: true,
-        })
+            intact: true,
+        };
+        if out.reset_code != 0 {
+            return Ok(out);
+        }
+        lock.commit(&std::fs::read(&index)?, &index)?;
+        drop(lock);
+        self.mark_usable()?;
+        self.announce();
+        out.intact = self.intact() && self.mine.same_head(self.repo)?;
+        if out.intact && self.txn.is_some() && self.cfg.mode == Mode::Warm {
+            let git_dir = self.mine.dir();
+            let selected = donor::select(
+                self.repo,
+                self.trees,
+                self.mine.commit(),
+                root,
+                self.cfg,
+                true,
+            );
+            let scan = selected.as_ref().and_then(|sel| {
+                let state = self.repo.state_dir();
+                tracked::scan(&self.repo.git, &sel.donor, self.repo.hash, None, &state).ok()
+            });
+            let caches = self.caches(
+                selected.as_ref().zip(scan.as_ref()),
+                root,
+                &git_dir.join("index"),
+            )?;
+            self.install_caches(caches, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// 备好缓存。它只是锦上添花，任何失败都不影响源码。
+    fn caches<'s>(
+        &'s self,
+        from: Option<(&Selected, &DonorScan)>,
+        present: &'s Path,
+        index: &Path,
+    ) -> Result<Option<(CacheJob<'s>, Vec<Ready>)>> {
+        let repo = self.repo;
+        let dst = &self.created.root;
+        let stage = self.txn.as_ref().context("transaction")?.stage();
+        let from = from.map(|(sel, scan)| (&sel.donor, scan.unknown()));
+        let here = repo.git.effective_cwd().ok();
+        let prepared = sources(repo, self.trees, self.cfg, dst, here.as_deref(), from).and_then(
+            |(dirs, local)| {
+                let job = CacheJob {
+                    repo,
+                    cfg: self.cfg,
+                    dst,
+                    present,
+                    worktrees: &self.roots,
+                    dirs,
+                    local,
+                };
+                let ask = || repo.git.detached(self.mine.dir(), present, index);
+                let ready = prepare_caches(&job, stage, &ask)?;
+                Ok((job, ready))
+            },
+        );
+        match prepared {
+            Ok(found) => Ok(Some(found)),
+            Err(e) => {
+                interrupt::check()?;
+                ui::warn(&tr!(
+                    "未能带入缓存: {e:#}",
+                    "could not bring caches along: {e:#}"
+                ));
+                Ok(None)
+            }
+        }
+    }
+
+    /// 装入备好的缓存。是否被忽略以目标里此刻的规则文件为准。
+    fn install_caches(
+        &self,
+        caches: Option<(CacheJob<'_>, Vec<Ready>)>,
+        out: &mut Created,
+    ) -> Result<()> {
+        let Some((job, ready)) = caches.filter(|_| out.intact) else {
+            return Ok(());
+        };
+        let git_dir = self.mine.dir();
+        let index = git_dir.join("index");
+        let ask = || self.repo.git.detached(git_dir, job.dst, &index);
+        out.intact = install_caches(
+            &job,
+            ready,
+            &self.dir,
+            &|| self.intact(),
+            &ask,
+            &mut out.caches,
+        )?;
+        if out.intact {
+            mark_filled(git_dir);
+        }
+        Ok(())
     }
 
     /// 在私有目录 `tree` 里准备好一切，再一次装入目标。
@@ -460,6 +613,7 @@ impl Work<'_> {
             }
         }
         let mut adopted = 0;
+        let mut simple = false;
         if let (Some(sel), Some(scan)) = (&selected, &mut scan) {
             let rules = Rules::read(
                 repo.git.detached(self.mine.dir(), tree, &index),
@@ -469,6 +623,7 @@ impl Work<'_> {
                 scan.index(),
             );
             let placed = rules.and_then(|rules| {
+                simple = rules.is_simple();
                 let target = Target {
                     tree,
                     git_dir: self.mine.dir(),
@@ -489,84 +644,72 @@ impl Work<'_> {
             }
         }
 
-        // git 会在登记目录里写 ORIG_HEAD 与引用日志，名称若已归别人使用就不能再执行。
+        // 名称若已归别人使用，其中的配置与 HEAD 就不再对应本次创建的工作区。
         self.mine.ensure_ours()?;
         // 过滤器里执行的 git 命令从这里找到新工作区，而不是外层的仓库。
         std::fs::write(
             tree.join(".git"),
             format!("gitdir: {}\n", self.mine.dir().display()),
         )?;
-        let mut git = repo.git.detached(self.mine.dir(), tree, &index);
-        // 这些格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
-        for item in [
-            "core.splitIndex=false",
-            "core.untrackedCache=false",
-            "core.fsmonitor=false",
-        ] {
-            git.args(["-c", item]);
+        let plain = |tree: &Path| {
+            let mut git = repo.git.detached(self.mine.dir(), tree, &index);
+            // 这些格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
+            for item in [
+                "core.splitIndex=false",
+                "core.untrackedCache=false",
+                "core.fsmonitor=false",
+            ] {
+                git.args(["-c", item]);
+            }
+            git
+        };
+        let filters = if simple {
+            Filters::default()
+        } else {
+            Filters::read(plain(tree))?
+        };
+        let mut git = plain(tree);
+        filters.disable(&mut git)?;
+        let mut code = self.check_out(git, &["--reset"])?;
+        if code == 0 && !filters.is_empty() {
+            code = filters::apply(&filters, &plain, repo.hash, tree, &index, &self.dir)?;
         }
         let mut out = Created {
-            reset_code: self.reset(git)?,
+            reset_code: code,
             adopted,
             total: scan.as_ref().map_or(0, DonorScan::total),
             source: selected.as_ref().map(|s| s.donor.root.clone()),
             caches: CacheReport::default(),
-            in_place: true,
+            intact: true,
         };
         if out.reset_code != 0 {
             return Ok(out);
         }
         interrupt::check()?;
 
-        // 缓存只是锦上添花，任何失败都不影响源码。
-        let roots = worktree_roots(self.trees);
-        let stage = self.txn.as_ref().context("transaction")?.stage();
-        let mut caches = None;
-        if warm {
-            let from = selected.as_ref().zip(scan.as_ref());
-            let from = from.map(|(sel, scan)| (&sel.donor, scan.unknown()));
-            let here = repo.git.effective_cwd().ok();
-            let prepared = sources(repo, self.trees, self.cfg, dst, here.as_deref(), from)
-                .and_then(|(dirs, local)| {
-                    let job = CacheJob {
-                        repo,
-                        cfg: self.cfg,
-                        dst,
-                        present: tree,
-                        worktrees: &roots,
-                        dirs,
-                        local,
-                    };
-                    let mut check_ignore = repo.git.detached(self.mine.dir(), tree, &index);
-                    let ready = prepare_caches(&job, stage, &mut check_ignore)?;
-                    Ok((job, ready))
-                });
-            match prepared {
-                Ok(found) => caches = Some(found),
-                Err(e) => {
-                    interrupt::check()?;
-                    ui::warn(&tr!(
-                        "未能带入缓存: {e:#}",
-                        "could not bring caches along: {e:#}"
-                    ));
-                }
-            }
-        }
+        let caches = if warm {
+            self.caches(selected.as_ref().zip(scan.as_ref()), tree, &index)?
+        } else {
+            None
+        };
 
         let mut data = std::fs::read(&index)?;
         // 解析不了的格式原样写入，git 会自行核对内容。
         let mut parsed = match Index::parse(data.clone(), repo.hash) {
-            Ok(parsed) => Some((tracked::Before::read(&parsed, tree)?, parsed)),
+            Ok(parsed) => {
+                let before = tracked::Before::read(&parsed, tree, filters.ignores_ctime)?;
+                Some((before, parsed))
+            }
             Err(_) => None,
         };
 
         checkpoint::reach("add.installing");
         interrupt::check()?;
         let lock = self.mine.begin(repo)?;
-        anyhow::ensure!(self.dir.in_place(), registration::gone());
+        anyhow::ensure!(self.intact(), registration::gone());
         // 从这里开始只剩改名，不再响应中断：别人随时可能改动已经装入的内容，不能再撤回。
         let _shield = interrupt::shield();
-        self.state = State::Writing;
+        self.state.set(State::Writing);
         let merged = txn::merge(&self.dir, tree)?;
         checkpoint::reach("add.installed");
         for rel in &merged.occupied {
@@ -582,17 +725,17 @@ impl Work<'_> {
         }
         checkpoint::reach("add.indexing");
         lock.commit(&data, &index)?;
-        if let Some(txn) = &mut self.txn {
-            txn.mark_usable()?;
-        }
-
-        out.in_place = self.dir.in_place();
-        if let Some((job, ready)) = caches.filter(|_| out.in_place) {
-            out.in_place = install_caches(&job, ready, &self.dir, &mut out.caches)?;
-            if out.in_place {
-                mark_filled(self.mine.dir());
+        // 核对与写入之间仍可能有改动。在此之后的，与原生检出完成之后的改动没有区别。
+        if let Some((before, parsed)) = &mut parsed {
+            if before.recheck(parsed, self.dir.path())? {
+                lock.commit(&parsed.patched(), &index)?;
             }
         }
+        drop(lock);
+        self.mark_usable()?;
+        self.announce();
+        out.intact = self.intact() && self.mine.same_head(repo)?;
+        self.install_caches(caches, &mut out)?;
         Ok(out)
     }
 }

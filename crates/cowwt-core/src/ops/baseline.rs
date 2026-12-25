@@ -167,10 +167,17 @@ fn build(
         }),
         local: None,
     };
-    let mut check_ignore = git.detached(&repo.common_dir, tree, &index);
-    let ready = prepare_caches(&job, txn.stage(), &mut check_ignore)?;
+    let ask = || git.detached(&repo.common_dir, tree, &index);
+    let ready = prepare_caches(&job, txn.stage(), &ask)?;
     crate::interrupt::check()?;
-    install_caches(&job, ready, &Anchor::open(tree)?, &mut report)?;
+    install_caches(
+        &job,
+        ready,
+        &Anchor::open(tree)?,
+        &|| true,
+        &ask,
+        &mut report,
+    )?;
     txn.finish();
     Ok(Baseline {
         format: FORMAT,

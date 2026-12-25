@@ -1,10 +1,11 @@
 //! 保留区：`.git/cowwt/recovered/<id>/`。存放无法判定能否删除的文件，cowwt 从不自动清空它。
 
-use crate::fs::{copy_file, remove_any, rename_new, unique_sibling, write_atomic};
+use crate::fs::{copy_file, remove_any, rename_new, unique_sibling, write_atomic, Anchor};
 use crate::git::Repo;
 use anyhow::{bail, Context, Result};
 use cowwt_git_shim::tr;
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -161,6 +162,54 @@ fn find(repo: &Repo, id: &str) -> Result<Kept> {
     }
 }
 
+/// 名字已被占用时依次改用的名字。
+fn names<'a>(name: &'a OsStr, id: &'a str) -> impl Iterator<Item = OsString> + 'a {
+    let with = move |suffix: String| {
+        let mut out = name.to_owned();
+        out.push(suffix);
+        out
+    };
+    std::iter::once(name.to_owned())
+        .chain(std::iter::once(with(format!(".recovered-{id}"))))
+        .chain((2..100).map(move |n| with(format!(".recovered-{id}-{n}"))))
+}
+
+/// 打开 `rel` 的上级目录，不存在时建立。途中遇到链接或文件时不穿过去，改用旁边的目录。
+fn parent_of(root: &Anchor, rel: &Path, id: &str) -> io::Result<Option<Anchor>> {
+    let mut held: Option<Anchor> = None;
+    for part in rel.parent().into_iter().flat_map(Path::iter) {
+        let at = held.as_ref().unwrap_or(root);
+        let mut next = Err(io::ErrorKind::AlreadyExists.into());
+        for name in names(part, id) {
+            next = at.child(&name, true);
+            if next.is_ok() || !at.contains(&name) {
+                break;
+            }
+        }
+        held = Some(next?);
+    }
+    Ok(held)
+}
+
+/// 把 `from` 放到 `root` 的 `rel`，不覆盖任何东西，返回最终位置。
+fn put(root: &Anchor, from: &Path, rel: &Path, id: &str) -> io::Result<PathBuf> {
+    let held = parent_of(root, rel, id)?;
+    let at = held.as_ref().unwrap_or(root);
+    let mut result = Err(io::ErrorKind::AlreadyExists.into());
+    for name in names(rel.file_name().unwrap_or_default(), id) {
+        let to = at.path().join(&name);
+        result = match at.receive(from, &name) {
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => relocate(from, &to),
+            other => other,
+        }
+        .map(|()| to);
+        if result.is_ok() || !at.contains(&name) {
+            break;
+        }
+    }
+    result
+}
+
 /// 放回原位置，返回每个文件的最终位置。原位置已有文件时放在它旁边，绝不覆盖。
 /// 有目录读不到时一个文件都不动，修好权限后可以再次执行。
 pub fn restore(repo: &Repo, id: &str) -> Result<Vec<PathBuf>> {
@@ -184,16 +233,12 @@ pub fn restore(repo: &Repo, id: &str) -> Result<Vec<PathBuf>> {
         )
     })?;
     let mut out = Vec::new();
+    std::fs::create_dir_all(&root)?;
+    let target = Anchor::open(&root)
+        .with_context(|| tr!("无法放回 {}", "cannot restore {}", root.display()))?;
     for rel in &kept.files {
-        let from = dir.join(FILES).join(rel);
-        let mut to = root.join(rel);
-        std::fs::create_dir_all(to.parent().unwrap_or(&root))?;
-        if to.symlink_metadata().is_ok() {
-            let name = to.file_name().unwrap_or_default().to_string_lossy();
-            to = to.with_file_name(format!("{name}.recovered-{id}"));
-        }
-        relocate(&from, &to)
-            .with_context(|| tr!("无法放回 {}", "cannot restore {}", to.display()))?;
+        let to = put(&target, &dir.join(FILES).join(rel), rel, id)
+            .with_context(|| tr!("无法放回 {}", "cannot restore {}", root.join(rel).display()))?;
         out.push(to);
     }
     // 文件都已移走，剩下的只应是空目录；出现别的东西就原样留着。

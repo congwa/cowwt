@@ -495,3 +495,95 @@ fn relative_attributes_file() {
         }
     }
 }
+
+/// 过滤器看到的目录与原生 git 检出时相同。
+#[test]
+fn filters_run_in_the_new_worktree() {
+    let show = "git rev-parse --show-toplevel; pwd; git rev-parse --git-dir; echo %f; cat";
+    let mut commands = vec![show, "sh tools/smudge.sh %f"];
+    if cfg!(unix) {
+        commands.push("./tools/smudge.sh %f");
+    }
+    for smudge in commands {
+        let sb = Sandbox::new();
+        let repo = sb.repo("repo");
+        write(&repo.join(".gitattributes"), "*.gen filter=demo\n");
+        write(
+            &repo.join("tools/smudge.sh"),
+            "#!/bin/sh\ngit rev-parse --show-toplevel; pwd; git rev-parse --git-dir; echo \"$1\"; cat\n",
+        );
+        #[cfg(unix)]
+        {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(repo.join("tools/smudge.sh"), mode).unwrap();
+        }
+        write(&repo.join("x.gen"), "content\n");
+        write(&repo.join("z dir/y.gen"), "content\n");
+        sb.commit(&repo, "filtered");
+        ok(&sb.native(&repo, &["config", "filter.demo.smudge", smudge]));
+        ok(&sb.native(&repo, &["config", "filter.demo.clean", "sed 1,4d"]));
+        ok(&sb.native(&repo, &["config", "filter.demo.required", "true"]));
+        ok(&sb.native(&repo, &["worktree", "add", "--detach", "../wt"]));
+        let wt = sb.root.join("wt");
+        let expected = snapshot(&wt);
+        let root = wt.to_string_lossy().replace('\\', "/");
+        assert!(read(&wt.join("x.gen")).starts_with(&root));
+        for verify in ["", "--verify"] {
+            ok(&sb.native(&repo, &["worktree", "remove", "--force", "../wt"]));
+            let mut args = vec!["add", "--detach", "../wt"];
+            if !verify.is_empty() {
+                args.insert(1, verify);
+            }
+            let out = sb.cowwt(&repo, &args);
+            ok(&out);
+            assert!(
+                snapshot(&wt) == expected,
+                "{smudge} {verify}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(sb.status(&wt), "", "{smudge}");
+        }
+    }
+}
+
+/// 成功后的提示由 cowwt 代为输出，各种语言环境与标题都要与原生一致。
+#[test]
+fn success_message_matches_native() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let messages = ["", "标题 %h", "one\ntwo\n\nbody", "  spaces  "];
+    for (i, message) in messages.into_iter().enumerate() {
+        let commit = ["commit", "-q", "--allow-empty", "--allow-empty-message"];
+        ok(&sb.native(&repo, &[&commit[..], &["-m", message]].concat()));
+        for (locale, language) in [
+            ("C", ""),
+            ("en_US.UTF-8", ""),
+            ("zh_CN.UTF-8", ""),
+            ("", "zh"),
+        ] {
+            let run = |bypass: bool, at: &str| {
+                let mut cmd = std::process::Command::new(if bypass {
+                    cowwt_git_shim::find_real_git().unwrap()
+                } else {
+                    sb.shims()
+                        .join(if cfg!(windows) { "git.exe" } else { "git" })
+                });
+                sb.env(&mut cmd, &repo);
+                if bypass {
+                    cmd.env("COWWT_BYPASS", "1");
+                }
+                cmd.env("LC_ALL", locale).env("LANGUAGE", language);
+                let out = cmd
+                    .args(["worktree", "add", "--detach", at])
+                    .output()
+                    .unwrap();
+                text(&ok(&out).stdout)
+            };
+            let native = run(true, "../native");
+            assert_eq!(run(false, "../ours"), native, "{i} {locale} {language}");
+            for at in ["../native", "../ours"] {
+                ok(&sb.native(&repo, &["worktree", "remove", "--force", at]));
+            }
+        }
+    }
+}

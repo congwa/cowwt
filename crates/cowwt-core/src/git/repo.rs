@@ -38,11 +38,17 @@ pub fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     pointed_git_dir(root, root)
 }
 
-/// 读取 `at/.git` 指针文件。其中的相对路径以 `root` 为准：目录可能已被移到 `at`。
+/// 读取 `at/.git` 指针文件。其中的相对路径以 `root` 为准：目录可能已被移到 `at`，
+/// `root` 此刻不一定存在，因此开头的 `..` 按路径本身计算。
 pub fn pointed_git_dir(at: &Path, root: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(at.join(".git")).ok()?;
-    let target = text.strip_prefix("gitdir:")?.trim();
-    Some(root.join(target))
+    let mut target = Path::new(text.strip_prefix("gitdir:")?.trim());
+    let mut base = root;
+    while let Ok(rest) = target.strip_prefix("..") {
+        base = base.parent()?;
+        target = rest;
+    }
+    Some(base.join(target))
 }
 
 #[derive(Debug, Clone)]

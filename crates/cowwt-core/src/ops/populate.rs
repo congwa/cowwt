@@ -180,24 +180,78 @@ fn candidates(root: &Path, unknown: &[Unknown], cfg: &Config) -> Vec<Unknown> {
     out
 }
 
-/// 只保留按目标工作区规则确实被忽略的条目，否则它们会变成新工作区里的未跟踪文件。
-fn keep_ignored(check_ignore: &mut Command, items: Vec<Unknown>) -> Result<Vec<Unknown>> {
-    if items.is_empty() {
-        return Ok(items);
+/// 构造在目标工作区的上下文里执行 git 的命令。
+type Ask<'a> = &'a dyn Fn() -> Command;
+
+/// 一个条目为什么被忽略。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ignored {
+    /// 它自己被忽略，git 不会再看里面，其中的内容不可能例外。
+    Whole,
+    /// 匹配的是目录里的内容（`dir/*`、`dir/**`），后面的规则可以排除其中一部分。
+    Contents,
+    No,
+}
+
+/// 按目标工作区的规则判断。目录名要带结尾斜杠，这样即使目标中还不存在，
+/// `node_modules/` 这类规则也能匹配。
+fn ignored(ask: Ask, names: &[String]) -> Result<Vec<Ignored>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
     }
-    // 目录要带结尾斜杠，这样即使目标中还不存在，`node_modules/` 这类规则也能匹配。
-    let name = |u: &Unknown| slashed(&u.rel) + if u.is_dir { "/" } else { "" };
-    let input: String = items.iter().map(|u| name(u) + "\0").collect();
+    let input: String = names.iter().map(|n| n.clone() + "\0").collect();
     let out = pipe(
-        check_ignore.args(["check-ignore", "-z", "--stdin"]),
+        ask().args(["check-ignore", "-z", "-v", "-n", "--stdin"]),
         input.into_bytes(),
         &[0, 1],
     )?;
-    let ignored: std::collections::HashSet<&[u8]> = out.split(|&b| b == 0).collect();
-    Ok(items
+    // 每个条目输出“来源、行号、规则、路径”四段，顺序与输入一致。
+    let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+    let found: Vec<Ignored> = names
+        .iter()
+        .zip(fields.as_chunks::<4>().0)
+        .map_while(|(name, group)| (group[3] == name.as_bytes()).then(|| verdict(group[2])))
+        .collect();
+    ensure!(
+        found.len() == names.len(),
+        "unexpected output from git check-ignore"
+    );
+    Ok(found)
+}
+
+fn verdict(rule: &[u8]) -> Ignored {
+    if rule.is_empty() || rule.starts_with(b"!") {
+        return Ignored::No;
+    }
+    let rule = rule.strip_suffix(b"/").unwrap_or(rule);
+    let last = rule.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    // 只由星号组成的末段能匹配空名字，因此带斜杠的目录名也会命中它。
+    if last.iter().all(|&b| b == b'*') {
+        Ignored::Contents
+    } else {
+        Ignored::Whole
+    }
+}
+
+/// 目录里的规则文件会改变其余内容是否被忽略。
+const IGNORE_FILE: &str = ".gitignore";
+
+/// 找出 `scan` 中没有被忽略的内容，路径相对 `rel`。
+fn exposed(ask: Ask, rel: &Path, scan: &TreeScan) -> Result<HashSet<PathBuf>> {
+    let all: Vec<&Path> = contents(scan).collect();
+    let names: Vec<String> = all.iter().map(|p| slashed(&rel.join(p))).collect();
+    let found = ignored(ask, &names)?;
+    Ok(all
         .into_iter()
-        .filter(|u| ignored.contains(name(u).as_bytes()))
+        .zip(found)
+        .filter(|(_, i)| *i == Ignored::No)
+        .map(|(p, _)| p.to_path_buf())
         .collect())
+}
+
+fn contents(scan: &TreeScan) -> impl Iterator<Item = &Path> {
+    let links = scan.links.iter().map(|(at, _)| at);
+    scan.files.iter().chain(links).map(PathBuf::as_path)
 }
 
 /// 来源与去向。
@@ -218,6 +272,8 @@ pub struct Ready {
     rel: PathBuf,
     count: u64,
     how: How,
+    /// 装入之前要再次确认被忽略的条目。
+    names: Vec<String>,
 }
 
 enum How {
@@ -228,11 +284,7 @@ enum How {
 }
 
 /// 在暂存区里备好命中白名单的忽略内容，不触碰目标工作区。单项失败只影响该项。
-pub fn prepare_caches(
-    job: &CacheJob,
-    stage: &Path,
-    check_ignore: &mut Command,
-) -> Result<Vec<Ready>> {
+pub fn prepare_caches(job: &CacheJob, stage: &Path, ask: Ask) -> Result<Vec<Ready>> {
     let mut items = Vec::new();
     if let Some(d) = &job.dirs {
         let found = candidates(&d.root, &d.unknown, job.cfg);
@@ -244,17 +296,27 @@ pub fn prepare_caches(
     }
     checkpoint::reach("add.caching");
     let mut ready = Vec::new();
-    for (n, item) in keep_ignored(check_ignore, items)?.into_iter().enumerate() {
+    // 没有被忽略的会变成新工作区里的未跟踪文件，不带入。
+    let names: Vec<String> = items
+        .iter()
+        .map(|u| slashed(&u.rel) + if u.is_dir { "/" } else { "" })
+        .collect();
+    let found = ignored(ask, &names)?;
+    for (n, ((item, name), found)) in items.into_iter().zip(names).zip(found).enumerate() {
         interrupt::check()?;
+        if found == Ignored::No {
+            continue;
+        }
         if job.present.join(&item.rel).symlink_metadata().is_ok() {
             occupied(&item.rel);
             continue;
         }
         let staged = stage.join(format!("cache-{n}"));
         let done = if item.is_dir {
-            prepare_dir(job, &item.rel, staged)
+            let partly = (found == Ignored::Contents).then_some(ask);
+            prepare_dir(job, &item.rel, name, staged, partly)
         } else {
-            prepare_file(job, &item.rel, staged)
+            prepare_file(job, &item.rel, name, staged)
         };
         match done {
             Ok(found) => ready.extend(found),
@@ -265,17 +327,47 @@ pub fn prepare_caches(
 }
 
 /// 把备好的内容装入目标目录。只剩改名，不响应中断：别的程序随时可能改动已经装入的内容，
-/// 不能再撤回。缓存里写的是目标原来的路径，目录一旦不在那里就停下，返回 `false`。
+/// 不能再撤回。`intact` 判断目标是否仍是原处的那个工作区，一旦不是就停下，返回 `false`。
+///
+/// `ask` 使用目标里实际的规则文件：准备期间用户可能改过，或者保留了自己的那一份。
 pub fn install_caches(
     job: &CacheJob,
     ready: Vec<Ready>,
     target: &Anchor,
+    intact: &dyn Fn() -> bool,
+    ask: Ask,
     report: &mut CacheReport,
 ) -> Result<bool> {
     let _shield = interrupt::shield();
+    if ready.is_empty() || !intact() {
+        return Ok(intact());
+    }
+    let names: Vec<String> = ready.iter().flat_map(|r| r.names.clone()).collect();
+    let mut still = match ignored(ask, &names) {
+        Ok(found) => found.into_iter(),
+        Err(e) => {
+            ui::warn(&tr!(
+                "未能带入缓存: {e:#}",
+                "could not bring caches along: {e:#}"
+            ));
+            return Ok(intact());
+        }
+    };
     for item in ready {
+        // 整个目录核对过的，现在也必须整个被忽略。逐项取完，保持与后面的条目对齐。
+        let exposed = item.names.iter().zip(still.by_ref()).filter(|(name, i)| {
+            *i == Ignored::No || (*i == Ignored::Contents && name.ends_with('/'))
+        });
+        if exposed.count() > 0 {
+            let name = slashed(&item.rel);
+            ui::warn(&tr!(
+                "{name} 在新工作区中没有被忽略，未带入",
+                "{name} is not ignored in the new worktree and was not brought along"
+            ));
+            continue;
+        }
         checkpoint::reach("add.cache-installing");
-        if !target.in_place() {
+        if !intact() {
             return Ok(false);
         }
         let name = slashed(&item.rel);
@@ -299,7 +391,7 @@ pub fn install_caches(
         }
         checkpoint::reach("add.cache-installed");
     }
-    Ok(target.in_place())
+    Ok(intact())
 }
 
 fn occupied(rel: &Path) {
@@ -321,7 +413,15 @@ fn failed(rel: &Path, e: &anyhow::Error) -> Result<()> {
 }
 
 /// 按策略跳过时返回 `None`。
-fn prepare_dir(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Ready>> {
+///
+/// `partly` 表示目录自己没有被忽略，只是其中的内容匹配了规则，需要逐个文件判断。
+fn prepare_dir(
+    job: &CacheJob,
+    rel: &Path,
+    name: String,
+    staged: PathBuf,
+    partly: Option<Ask>,
+) -> Result<Option<Ready>> {
     let Some(dirs) = &job.dirs else {
         return Ok(None);
     };
@@ -346,14 +446,41 @@ fn prepare_dir(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Rea
         let excluded = |p: &crate::pattern::Pattern| p.matches(&name) == Match::Full;
         job.cfg.exclude.iter().any(excluded) || job.worktrees.contains(&dirs.root.join(&full))
     };
-    let ready = |count, how| Ready {
-        rel: rel.to_path_buf(),
-        count,
-        how,
+    let mut unignored = HashSet::new();
+    if let Some(ask) = partly {
+        let scan = scan_tree(&src, &skip)?;
+        unignored = exposed(ask, rel, &scan)?;
+        // 里面的规则文件带过去之后又会改变结果，无法预先判断。
+        let nested = contents(&scan).any(|p| p.file_name() == Some(IGNORE_FILE.as_ref()));
+        // 叠加挂载只能共享整个目录。
+        let all_or_nothing = matches!(dirs.placement, Placement::Overlay);
+        if nested || (all_or_nothing && !unignored.is_empty()) {
+            ui::detail(&tr!(
+                "{} 中只有一部分内容被忽略，跳过",
+                "only part of {} is ignored, skipped",
+                src.display()
+            ));
+            return Ok(None);
+        }
+    }
+    let skip = |inner: &Path| unignored.contains(inner) || skip(inner);
+    let ready = |scan: &TreeScan, how| {
+        let names = match partly {
+            Some(_) => contents(scan).map(|p| slashed(&rel.join(p))).collect(),
+            None => vec![name],
+        };
+        Ready {
+            rel: rel.to_path_buf(),
+            count: scan.count(),
+            how,
+            names,
+        }
     };
     if matches!(dirs.placement, Placement::Overlay) {
         let scan = scan_tree(&src, &skip)?;
-        return Ok(Some(ready(scan.count(), How::Mount(scan))));
+        let mut out = ready(&scan, How::Mount(TreeScan::default()));
+        out.how = How::Mount(scan);
+        return Ok(Some(out));
     }
     let scan = steady_copy(&src, &staged, &skip, &dirs.placement)?;
     // 构建可能在扫描之后才开始，此时的产物同样不完整。
@@ -362,7 +489,7 @@ fn prepare_dir(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Rea
     }
     let mv = Move::new(&dirs.root, job.dst);
     correct_paths(rel, &staged, &scan, &mv, job.cfg)?;
-    Ok(Some(ready(scan.count(), How::Install(staged))))
+    Ok(Some(ready(&scan, How::Install(staged))))
 }
 
 fn mount_dir(job: &CacheJob, rel: &Path, scan: &TreeScan) -> Result<Installed> {
@@ -439,7 +566,12 @@ fn correct_paths(rel: &Path, at: &Path, scan: &TreeScan, mv: &Move, cfg: &Config
 }
 
 /// 按策略跳过时返回 `None`。
-fn prepare_file(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Ready>> {
+fn prepare_file(
+    job: &CacheJob,
+    rel: &Path,
+    name: String,
+    staged: PathBuf,
+) -> Result<Option<Ready>> {
     let Some(local) = &job.local else {
         return Ok(None);
     };
@@ -480,6 +612,7 @@ fn prepare_file(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Re
         rel: rel.to_path_buf(),
         count: 1,
         how: How::Install(staged),
+        names: vec![name],
     }))
 }
 

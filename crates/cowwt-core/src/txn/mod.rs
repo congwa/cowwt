@@ -8,7 +8,6 @@ mod active;
 mod install;
 mod journal;
 pub mod recovered;
-pub mod refs;
 pub mod registration;
 
 pub use active::{enter, Active};
@@ -154,15 +153,14 @@ impl Txn {
     }
 
     /// 目标已经完整，此后被终止也不需要提醒用户检查。
-    pub fn mark_usable(&mut self) -> Result<()> {
+    pub fn mark_usable(&self) -> Result<()> {
         self.journal.append(&Event::Usable)
     }
 
     /// 即将交换一批文件；返回之后才可以动手。
     #[cfg(target_os = "macos")]
     pub fn swapping(&mut self, batch: &[crate::share::Swap]) -> Result<()> {
-        self.journal.append(&Event::Swapping(batch.to_vec()))?;
-        self.journal.sync()?;
+        self.journal.swapping(&self.stage, batch)?;
         self.pending = true;
         Ok(())
     }
@@ -170,7 +168,7 @@ impl Txn {
     /// 上一批交换已全部有结论。
     #[cfg(target_os = "macos")]
     pub fn settled(&mut self) -> Result<()> {
-        self.journal.append(&Event::Settled)?;
+        self.journal.settled(&self.stage)?;
         self.pending = false;
         Ok(())
     }
@@ -267,12 +265,21 @@ pub fn recover_abandoned(repo: &Repo) -> Vec<String> {
 fn settle_all(repo: &Repo) -> Vec<String> {
     let mut notes = registration::settle_abandoned(repo);
     let (dead, broken) = journal::abandoned(&repo.state_dir());
-    for path in broken {
+    for journal::Broken { path, stage } in broken {
+        let stage = stage.map_or_else(
+            || {
+                let id = path.file_name().unwrap_or_default().to_string_lossy();
+                tr!(
+                    "名为 .cowwt-{id} 或 {id} 的目录",
+                    "a directory named .cowwt-{id} or {id}"
+                )
+            },
+            |at| at.display().to_string(),
+        );
         notes.push(tr!(
-            "无法读取操作日志 {0}，没有收尾；相应的内容可能还在名为 .cowwt-{1} 的目录里",
-            "cannot read the journal {0}, so that operation was not finished; its files may still be in a directory named .cowwt-{1}",
-            path.display(),
-            path.file_name().unwrap_or_default().to_string_lossy()
+            "操作日志 {0} 已损坏或不完整，没有收尾，也没有删除任何内容；相应的文件可能还在这里: {stage}",
+            "the journal {0} is damaged or incomplete, so that operation was not finished and nothing was deleted; its files may still be here: {stage}",
+            path.display()
         ));
     }
     for dead in dead {
@@ -313,15 +320,20 @@ fn settle(repo: &Repo, dead: &journal::Abandoned) -> Result<Vec<String>> {
             ));
         }
     }
+    // 去掉标记之后就认不出它了。
+    let place = dead
+        .claimed()
+        .and_then(|(dir, token)| Some((registration::whereabouts(dir, token)?, dir)));
     if let Some((dir, token)) = dead.claimed() {
         registration::abandon(dir, token);
     }
     remove_stage(stage)?;
-    if dead.unusable() && target.join(".git").exists() {
+    if let Some((root, git_dir)) = place.filter(|_| dead.unusable()) {
         notes.push(tr!(
-            "创建 {0} 时被强制终止，它可能缺少文件；可在其中运行 git reset --hard 补齐，或用 git worktree remove 删除",
-            "creating {0} was terminated and it may be missing files; run git reset --hard in it to complete it, or remove it with git worktree remove",
-            target.display()
+            "创建 {0} 时被强制终止，它可能缺少文件；{1}",
+            "creating {0} was terminated and it may be missing files; {1}",
+            root.display(),
+            registration::advice(repo, git_dir)
         ));
     }
     Ok(notes)

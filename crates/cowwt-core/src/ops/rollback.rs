@@ -2,10 +2,11 @@
 //!
 //! 只在向目标装入内容之前使用：此时目标里只应有 git 写下的 `.git`，登记里也没有索引。
 //! 出现任何别的东西都说明有人已经在使用这个工作区，整个保留。
+//!
+//! 分支与原生 git 一样保留：无法证明它此刻仍只属于本次操作，别人可能刚用同名分支保存了提交。
 
 use crate::fs::{canonical, copy_dir_attrs};
 use crate::git::{Repo, Worktree};
-use crate::txn::refs::{Before, Undone};
 use crate::txn::registration::Registration;
 use crate::txn::{self, Txn};
 use crate::{checkpoint, interrupt, ui};
@@ -19,10 +20,6 @@ const LISTED: usize = 20;
 
 pub struct Rollback<'a> {
     pub repo: &'a Repo,
-    /// 本次可能新建或重置的分支。
-    pub branch: Option<Before>,
-    /// 用户使用了 `-B`。
-    pub reset_branch: bool,
     /// 目标目录原本就存在（git 允许使用空目录），回滚时要留着它。
     pub keep_dir: bool,
 }
@@ -43,24 +40,22 @@ impl Foreign {
 }
 
 impl Rollback<'_> {
-    /// 返回是否已经恢复原状。
-    pub fn run(self, created: &Worktree, mine: &Registration, txn: Option<Txn>) -> bool {
+    pub fn run(self, created: &Worktree, mine: &Registration, txn: Option<Txn>) {
         let _shield = interrupt::shield();
         ui::detail(pick(
             "回滚未完成的工作区",
             "rolling back the unfinished worktree",
         ));
-        self.undo(created, mine, txn).unwrap_or_else(|e| {
+        if let Err(e) = self.undo(created, mine, txn) {
             ui::warn(&tr!(
                 "未能清理 {0}，已保留: {e:#}",
                 "could not clean up {0}, so it was kept: {e:#}",
                 created.root.display()
             ));
-            false
-        })
+        }
     }
 
-    fn undo(&self, created: &Worktree, mine: &Registration, txn: Option<Txn>) -> Result<bool> {
+    fn undo(&self, created: &Worktree, mine: &Registration, txn: Option<Txn>) -> Result<()> {
         let dst = &created.root;
         let mut txn = match txn {
             Some(txn) => txn,
@@ -77,8 +72,7 @@ impl Rollback<'_> {
         if txn::exists(dst)? && !mine.owns(dst, dst) {
             not_ours(dst);
             txn.finish();
-            self.undo_branch(created)?;
-            return Ok(false);
+            return Ok(());
         }
         let Some(old) = txn.quarantine(dst)? else {
             // 目录已被别人删除或移走。登记还在原处时一并注销。
@@ -92,7 +86,7 @@ impl Rollback<'_> {
                     dst.display()
                 ));
             }
-            return Ok(used.is_empty() && self.undo_branch(created)? && !gone);
+            return Ok(());
         };
         // 核对与移动之间，路径上也可能刚好换成别人新建的。
         let ours = mine.owns(&old, dst);
@@ -100,7 +94,7 @@ impl Rollback<'_> {
         if !ours {
             let at = txn::put_back(self.repo, txn.id(), &old, dst)?;
             not_ours(&at);
-            return Ok(false);
+            return Ok(());
         }
         let empty = txn.stage().join("empty");
         let found = contents(&old).and_then(|files| {
@@ -123,19 +117,19 @@ impl Rollback<'_> {
         if !matches!(&found, Ok(f) if f.is_empty()) {
             let at = txn::put_back(self.repo, txn.id(), &old, dst)?;
             report_kept(&at, &found?);
-            return Ok(false);
+            return Ok(());
         }
         if self.keep_dir {
             // 已被别人占用时不需要恢复。
             txn.restore(&empty, dst)?;
         }
         txn.finish();
-        self.undo_branch(created)
+        Ok(())
     }
 
     /// 没有人用过这个工作区时执行 `delete` 并注销它，否则返回说明有人用过的内容。
     ///
-    /// 登记已经不是本次的时，只执行 `delete`。注销与删除分支都会遍历登记信息，因此要持有登记锁。
+    /// 登记已经不是本次的时，只执行 `delete`。其他 git 进程会遍历登记信息，因此要持有登记锁。
     fn unregister(
         &self,
         mine: &Registration,
@@ -171,21 +165,6 @@ impl Rollback<'_> {
                 other
             }
         }
-    }
-
-    fn undo_branch(&self, created: &Worktree) -> Result<bool> {
-        let (Some(before), Some(branch)) = (&self.branch, &created.branch) else {
-            return Ok(true);
-        };
-        let commit = created.head.as_deref().unwrap_or_default();
-        if before.undo(self.repo, branch, commit, self.reset_branch)? == Undone::Kept {
-            ui::warn(&tr!(
-                "分支 {} 已被其他进程更新或使用，保持现状",
-                "branch {} was updated or is used by another process, so it was left as it is",
-                before.branch()
-            ));
-        }
-        Ok(true)
     }
 }
 

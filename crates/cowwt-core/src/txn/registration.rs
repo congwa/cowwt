@@ -5,14 +5,14 @@
 
 use super::new_id;
 use crate::fs::{canonical, remove_any, rename_new};
-use crate::git::cmd::capture_text;
+use crate::git::cmd::{capture_text, pipe};
 use crate::git::index::Index;
 use crate::git::repo::pointed_git_dir;
 use crate::git::Repo;
 use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -25,8 +25,31 @@ const INDEX: &str = "index";
 const INDEX_LOCK: &str = "index.lock";
 /// 写好之后再改名为正式索引。
 const NEW_INDEX: &str = "cowwt-index";
-/// 创建过程自己会产生的内容，不说明有人在使用这个工作区。
-const OURS: [&str; 5] = [MARKER, "ORIG_HEAD", "logs", "reftable", "fsmonitor--daemon"];
+/// 直接在目标里检出时，git 先把索引写在这里。
+const DRAFT_INDEX: &str = "cowwt-draft";
+/// cowwt 自己写的文件，以及 git 随时可能在后台整理的内容，不说明有人在使用这个工作区。
+const OURS: [&str; 5] = [
+    MARKER,
+    NEW_INDEX,
+    DRAFT_INDEX,
+    "cowwt-draft.lock",
+    "reftable",
+];
+/// 有些 git 版本会在后台启动它，文件名带有后缀。
+const FSMONITOR: &str = "fsmonitor--daemon";
+const HEAD_LOG: &str = "logs/HEAD";
+/// 登记时 git 可能写下的文件。出现别的文件，说明认定归属之前就有人用过它。
+const EXPECTED: [&str; 8] = [
+    HEAD,
+    "commondir",
+    POINTER,
+    HEAD_LOG,
+    LOCKED,
+    CONFIG,
+    "info/sparse-checkout",
+    // 使用 reftable 的仓库里只是一个占位文件。
+    "refs/heads",
+];
 /// 已经确认可以删除的登记使用的后缀。
 const DOOMED: &str = "doomed";
 /// 用户执行 `git worktree lock` 留下的标记，不妨碍装入内容。
@@ -39,12 +62,18 @@ const LOCK_POLL: Duration = Duration::from_millis(5);
 pub struct Registration {
     /// `.git/worktrees/<名称>`
     dir: PathBuf,
+    /// 工作区所在的位置。
+    root: PathBuf,
     token: String,
     /// 登记时 [`POINTER`] 的内容，即工作区的位置。
     pointer: Vec<u8>,
     head: Vec<u8>,
-    /// 登记时已有的文件，相对 `dir`。
-    files: BTreeSet<PathBuf>,
+    /// 检出的提交。
+    commit: String,
+    /// 登记时 git 写下的文件及其内容，路径相对 `dir`。
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    /// 认定归属之前就已经出现、说明有人用过它的文件。
+    early: Vec<PathBuf>,
 }
 
 /// 已移出、等待判定的登记：`<状态目录>/unregistered/<标记>/<名称>`。
@@ -89,6 +118,63 @@ fn head(repo: &Repo, dir: &Path) -> Result<Vec<u8>> {
     Ok(text.into_bytes())
 }
 
+/// 直接从文件读出 `HEAD` 所指的提交，省去子进程。分支另存在别处时返回 `None`。
+fn loose_commit(repo: &Repo, dir: &Path) -> Option<String> {
+    let is_id = |s: &String| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let read = |path: PathBuf| Some(std::fs::read_to_string(path).ok()?.trim_end().to_owned());
+    let head = read(dir.join(HEAD))?;
+    match head.strip_prefix("ref: ") {
+        Some(name) if name.starts_with("refs/heads/") => read(repo.common_dir.join(name)),
+        Some(_) => None,
+        None => Some(head),
+    }
+    .filter(is_id)
+}
+
+fn commit(repo: &Repo, dir: &Path) -> Result<String> {
+    if let Some(id) = loose_commit(repo, dir) {
+        return Ok(id);
+    }
+    capture_text(repo.git.at(dir).env("GIT_DIR", dir).args([
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}",
+    ]))
+}
+
+/// git 创建工作区时从执行命令的工作区复制的文件。
+const COPIED: [&str; 2] = [CONFIG, "info/sparse-checkout"];
+const CONFIG: &str = "config.worktree";
+
+/// `copy` 是否仍是 git 从 `from` 复制来的样子，不是的话说明已经有人改过。
+fn is_pristine(repo: &Repo, rel: &Path, from: &Path, copy: &[u8]) -> Result<bool> {
+    let source = match std::fs::read(from.join(rel)) {
+        Ok(source) => source,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if source == copy || rel != Path::new(CONFIG) {
+        return Ok(source == copy);
+    }
+    // git 复制配置时会去掉只适用于原工作区的两项。
+    let items = |data: &[u8]| -> Result<Vec<Vec<u8>>> {
+        let mut cmd = repo.git_cmd();
+        cmd.args(["config", "-z", "--file", "-", "--list"]);
+        let out = pipe(&mut cmd, data.to_vec(), &[0])?;
+        Ok(out
+            .split(|&b| b == 0)
+            .filter(|i| !i.starts_with(b"core.bare\n") && !i.starts_with(b"core.worktree\n"))
+            .map(<[u8]>::to_vec)
+            .collect())
+    };
+    Ok(items(&source)? == items(copy)?)
+}
+
+fn is_ours_to_write(rel: &Path) -> bool {
+    let first = rel.iter().next().unwrap_or_default().to_string_lossy();
+    OURS.iter().any(|n| first == *n) || first.starts_with(FSMONITOR)
+}
+
 /// 不存在，或者没有任何条目：有些编辑器查询状态时会写下空的索引。
 fn is_blank(index: &Path, repo: &Repo) -> Result<bool> {
     match std::fs::read(index) {
@@ -110,8 +196,40 @@ impl Registration {
         );
         let pointer = std::fs::read(dir.join(POINTER))?;
         let head = head(repo, &dir)?;
-        let mut files = BTreeSet::new();
-        list(&dir, Path::new(""), &mut files)?;
+        let commit = commit(repo, &dir)?;
+        let mut found = BTreeSet::new();
+        list(&dir, Path::new(""), &mut found)?;
+        let (mut files, mut early) = (BTreeMap::new(), Vec::new());
+        let mut origin = None;
+        for rel in found.into_iter().filter(|rel| !is_ours_to_write(rel)) {
+            // 编辑器查询状态时会短暂占用索引，装入之前会等它放开。
+            if rel == Path::new(INDEX_LOCK) {
+                continue;
+            }
+            if !EXPECTED.iter().any(|n| rel == Path::new(n)) {
+                early.push(rel);
+                continue;
+            }
+            let content = std::fs::read(dir.join(&rel))?;
+            // 创建工作区只记一条，更多的说明已经有人提交或移动过 HEAD。
+            if rel == Path::new(HEAD_LOG) && content.iter().filter(|&&b| b == b'\n').count() > 1 {
+                early.push(rel.clone());
+            }
+            if COPIED.iter().any(|n| rel == Path::new(n)) {
+                let from = match &origin {
+                    Some(from) => from,
+                    None => {
+                        let mut ask = repo.git.as_user();
+                        let dir = capture_text(ask.args(["rev-parse", "--absolute-git-dir"]))?;
+                        origin.insert(PathBuf::from(dir))
+                    }
+                };
+                if !is_pristine(repo, &rel, from, &content)? {
+                    early.push(rel.clone());
+                }
+            }
+            files.insert(rel, content);
+        }
         let token = new_id();
         // 已有标记说明它属于别人。
         std::fs::OpenOptions::new()
@@ -121,10 +239,13 @@ impl Registration {
             .write_all(token.as_bytes())?;
         Ok(Self {
             dir,
+            root: root.to_path_buf(),
             token,
             pointer,
             head,
+            commit,
             files,
+            early,
         })
     }
 
@@ -137,13 +258,20 @@ impl Registration {
         &self.dir
     }
 
-    /// 创建时检出的分支；游离状态时是提交。
-    pub fn checked_out(&self) -> (Option<String>, Option<String>) {
+    /// 创建时检出的提交。
+    pub fn commit(&self) -> &str {
+        &self.commit
+    }
+
+    /// 创建时检出的分支；游离状态时为 `None`。
+    pub fn branch(&self) -> Option<String> {
         let text = String::from_utf8_lossy(&self.head);
-        match text.trim().strip_prefix("ref: ") {
-            Some(name) => (Some(name.to_owned()), None),
-            None => (None, Some(text.trim().to_owned())),
-        }
+        Some(text.trim().strip_prefix("ref: ")?.to_owned())
+    }
+
+    /// 直接在目标里检出时使用的临时索引。
+    pub fn draft_index(&self) -> PathBuf {
+        self.dir.join(DRAFT_INDEX)
     }
 
     /// `moved` 是不是本次创建的工作区。它原来位于 `root`，此刻可能已经移到别处。
@@ -158,6 +286,18 @@ impl Registration {
             && std::fs::read(self.dir.join(POINTER)).is_ok_and(|p| p == self.pointer)
     }
 
+    /// 原来的位置上仍是本次创建的工作区：它的 `.git` 指向这份登记。目录本身没变时，
+    /// 里面的 `.git` 也可能已经换成另一个仓库。
+    pub fn is_linked(&self) -> bool {
+        self.is_ours() && self.owns(&self.root, &self.root)
+    }
+
+    /// 检出的仍是创建时的分支与提交。
+    pub fn same_head(&self, repo: &Repo) -> Result<bool> {
+        // 分支被移到别的提交上时，`HEAD` 文件本身不变。
+        Ok(head(repo, &self.dir)? == self.head && commit(repo, &self.dir)? == self.commit)
+    }
+
     pub fn ensure_ours(&self) -> Result<()> {
         ensure!(self.is_ours(), gone());
         Ok(())
@@ -167,25 +307,30 @@ impl Registration {
     fn changes(&self, repo: &Repo, dir: &Path) -> Result<Vec<PathBuf>> {
         let mut now = BTreeSet::new();
         list(dir, Path::new(""), &mut now)?;
-        let ours = |rel: &Path| {
-            let first = rel.iter().next().unwrap_or_default().to_string_lossy();
-            OURS.iter().any(|n| first == *n) || first.starts_with("fsmonitor--daemon")
-        };
-        let mut out: Vec<PathBuf> = now
-            .difference(&self.files)
-            .filter(|rel| !ours(rel))
-            .cloned()
-            .collect();
-        if is_blank(&dir.join(INDEX), repo)? {
-            out.retain(|rel| rel != Path::new(INDEX));
+        let mut out: BTreeSet<PathBuf> = self.early.iter().cloned().collect();
+        for rel in now {
+            // 位置与检出的分支另行比较。
+            if is_ours_to_write(&rel) || rel == Path::new(POINTER) || rel == Path::new(HEAD) {
+                continue;
+            }
+            let same = match self.files.get(&rel) {
+                Some(before) => std::fs::read(dir.join(&rel))? == *before,
+                None => false,
+            };
+            if !same {
+                out.insert(rel);
+            }
         }
-        Ok(out)
+        if is_blank(&dir.join(INDEX), repo)? {
+            out.remove(Path::new(INDEX));
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// 创建之后有人在其中暂存、提交或切换分支时，返回相应的文件。
     pub fn used(&self, repo: &Repo) -> Result<Vec<PathBuf>> {
         let mut out = self.changes(repo, &self.dir)?;
-        if head(repo, &self.dir)? != self.head {
+        if !self.same_head(repo)? {
             out.push(HEAD.into());
         }
         Ok(out)
@@ -219,7 +364,7 @@ impl Registration {
         };
         let lock = IndexLock { of: self };
         file.write_all(self.token.as_bytes())?;
-        self.ensure_ours()?;
+        ensure!(self.is_linked(), gone());
         let used: Vec<_> = self
             .used(repo)?
             .into_iter()
@@ -341,7 +486,7 @@ pub struct IndexLock<'a> {
 impl IndexLock<'_> {
     /// 写入 `data` 作为正式索引。权限与修改时间取自 `like`：git 靠修改时间判断哪些文件
     /// 可能在写入索引的同一时刻又被改动，必须早于内容装入工作区的时刻。
-    pub fn commit(self, data: &[u8], like: &Path) -> Result<()> {
+    pub fn commit(&self, data: &[u8], like: &Path) -> Result<()> {
         let dir = &self.of.dir;
         let fresh = dir.join(NEW_INDEX);
         let like = like.metadata()?;
@@ -376,11 +521,38 @@ impl Drop for IndexLock<'_> {
     }
 }
 
+/// 被终止的操作创建的工作区此刻在哪里。它可能已被移走，原来的路径上换成了别人的，
+/// 只有登记与工作区互相指向对方时才返回。
+pub(super) fn whereabouts(dir: &Path, token: &str) -> Option<PathBuf> {
+    if !marked(dir, token) {
+        return None;
+    }
+    let pointer = std::fs::read_to_string(dir.join(POINTER)).ok()?;
+    let root = canonical(dir.join(pointer.trim()).parent()?);
+    let back = canonical(&pointed_git_dir(&root, &root)?);
+    (back == canonical(dir)).then_some(root)
+}
+
 /// 创建它的进程已被强制终止：放开索引，去掉标记。
 pub(super) fn abandon(dir: &Path, token: &str) {
     unlock(dir, token);
     if marked(dir, token) {
         let _ = std::fs::remove_file(dir.join(MARKER));
+    }
+}
+
+/// 补齐工作区的办法。有人在其中暂存过内容时，不能建议会改写索引的命令。
+pub fn advice(repo: &Repo, git_dir: &Path) -> &'static str {
+    if is_blank(&git_dir.join(INDEX), repo).unwrap_or(false) {
+        pick(
+            "可在其中依次运行 git reset 和 git checkout-index -a -q 补上缺少的文件，不会覆盖已有的；也可用 git worktree remove 删除它",
+            "run git reset and then git checkout-index -a -q in it to add the missing files without overwriting existing ones, or remove it with git worktree remove",
+        )
+    } else {
+        pick(
+            "其中可能有你暂存或提交的内容，请先用 git status 查看，再决定保留还是用 git worktree remove 删除",
+            "it may have content you staged or committed; check it with git status before you decide to keep it or remove it with git worktree remove",
+        )
     }
 }
 
@@ -391,6 +563,8 @@ fn unlock(dir: &Path, token: &str) {
         let _ = std::fs::remove_file(lock);
     }
     if marked(dir, token) {
-        let _ = std::fs::remove_file(dir.join(NEW_INDEX));
+        for name in [NEW_INDEX, DRAFT_INDEX, "cowwt-draft.lock"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
     }
 }

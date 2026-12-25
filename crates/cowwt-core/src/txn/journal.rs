@@ -1,4 +1,4 @@
-//! 事务日志：`.git/cowwt/journal/<id>`，每行一条 JSON。
+//! 事务日志：`.git/cowwt/journal/<id>`，每行是校验和加一条 JSON。
 //!
 //! 所属进程在整个事务期间持有文件锁；拿得到锁就说明那个进程已经不在。
 
@@ -12,6 +12,10 @@ use std::time::Duration;
 
 /// 正在建立、还没有加锁的日志使用的扩展名。
 const NEW: &str = "new";
+/// 暂存区里的标记：有一批交换还没有结论，其中可能是唯一一份旧内容。内容是第几批。
+///
+/// 日志损坏或缺了一截时，仅凭日志看不出这件事。
+const SWAPPING: &str = "swapping";
 /// 建立日志只需片刻，超过这么久说明进程已经不在。
 const STALE_NEW: Duration = Duration::from_secs(60);
 
@@ -43,6 +47,22 @@ pub struct Journal {
     file: Option<File>,
     path: PathBuf,
     keep: bool,
+    /// 已经开始过的交换批次。
+    #[cfg(target_os = "macos")]
+    batches: usize,
+}
+
+fn checksum(json: &str) -> String {
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(json.as_bytes()))
+}
+
+/// 解读一行；校验不符时返回 `None`。
+fn decode(line: &str) -> Option<Event> {
+    let (sum, json) = line.split_once(' ')?;
+    if sum != checksum(json) {
+        return None;
+    }
+    serde_json::from_str(json).ok()
 }
 
 fn dir(state_dir: &Path) -> PathBuf {
@@ -66,6 +86,8 @@ impl Journal {
             file: Some(file),
             path: fresh.clone(),
             keep: false,
+            #[cfg(target_os = "macos")]
+            batches: 0,
         };
         me.append(&Event::Begin(header.clone()))?;
         std::fs::rename(&fresh, &path)?;
@@ -73,16 +95,32 @@ impl Journal {
         Ok(me)
     }
 
-    pub fn append(&mut self, event: &Event) -> Result<()> {
-        let mut line = serde_json::to_vec(event)?;
-        line.push(b'\n');
-        let mut file = self.file.as_ref().context("journal")?;
-        Ok(file.write_all(&line)?)
+    pub fn append(&self, event: &Event) -> Result<()> {
+        let json = serde_json::to_string(event)?;
+        let line = format!("{} {json}\n", checksum(&json));
+        let mut file: &std::fs::File = self.file.as_ref().context("journal")?;
+        Ok(file.write_all(line.as_bytes())?)
+    }
+
+    /// 即将交换一批文件。返回之后，日志与暂存区里都已记下这件事。
+    #[cfg(target_os = "macos")]
+    pub fn swapping(&mut self, stage: &Path, batch: &[crate::share::Swap]) -> Result<()> {
+        self.append(&Event::Swapping(batch.to_vec()))?;
+        self.batches += 1;
+        std::fs::write(stage.join(SWAPPING), self.batches.to_string())?;
+        self.sync()
+    }
+
+    /// 上一批交换已全部有结论。
+    #[cfg(target_os = "macos")]
+    pub fn settled(&mut self, stage: &Path) -> Result<()> {
+        self.append(&Event::Settled)?;
+        Ok(std::fs::remove_file(stage.join(SWAPPING))?)
     }
 
     /// 只有交换文件之前需要：断电后仍能知道每个文件原来的位置。
     #[cfg(target_os = "macos")]
-    pub fn sync(&self) -> Result<()> {
+    fn sync(&self) -> Result<()> {
         Ok(self.file.as_ref().context("journal")?.sync_data()?)
     }
 
@@ -151,10 +189,53 @@ pub fn any(state_dir: &Path) -> bool {
     }
 }
 
-/// 所属进程已经不在的日志，以及其中读不出内容的那些。
+/// 读不懂或不完整的日志。
+pub struct Broken {
+    pub path: PathBuf,
+    /// 从日志里得知的暂存区。
+    pub stage: Option<PathBuf>,
+}
+
+/// 解读整个日志；有任何损坏或缺失、因而不能据此收尾时返回错误。
+fn parse(text: &str) -> Result<(Header, Vec<Event>), Option<PathBuf>> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // 每条记录以换行结尾。末尾多出的半行，可能是写到一半被终止，此时对应的动作还没有开始；
+    // 也可能是写好之后才损坏的，由下面的标记区分。
+    let torn = lines.pop().is_some_and(|rest| !rest.is_empty());
+    let mut events = lines.into_iter().map(decode);
+    let Some(Some(Event::Begin(header))) = events.next() else {
+        return Err(None);
+    };
+    let broken = || Err(Some(header.stage.clone()));
+    let Some(events) = events.collect::<Option<Vec<Event>>>() else {
+        return broken();
+    };
+    let batches = events
+        .iter()
+        .filter(|e| matches!(e, Event::Swapping(_)))
+        .count();
+    let settled = !matches!(
+        events
+            .iter()
+            .rfind(|e| matches!(e, Event::Swapping(_) | Event::Settled)),
+        Some(Event::Swapping(_))
+    );
+    match std::fs::read_to_string(header.stage.join(SWAPPING)) {
+        // 没有悬而未决的交换。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // 标记的这一批必须在日志里，而且没有丢掉后面的记录。
+        Ok(n) if n.parse() == Ok(batches) && !(torn && settled) => {}
+        // 暂存区读不到时交给收尾过程报告原因。
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !torn => {}
+        _ => return broken(),
+    }
+    Ok((header, events))
+}
+
+/// 所属进程已经不在的日志，以及其中损坏或不完整的那些。
 ///
 /// 日志是找到暂存区的唯一线索，读不懂也不能删除。
-pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<PathBuf>) {
+pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<Broken>) {
     let (mut out, mut broken) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(dir(state_dir))
         .into_iter()
@@ -179,20 +260,18 @@ pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<PathBuf>) {
         if !path.exists() {
             continue;
         }
-        let Ok(text) = lock.read_to_string() else {
-            broken.push(path);
-            continue;
-        };
-        // 最后一行可能只写了一半，说明对应的动作还没有开始。
-        let mut events = text.lines().map_while(|l| serde_json::from_str(l).ok());
-        let Some(Event::Begin(header)) = events.next() else {
-            broken.push(path);
-            continue;
+        let parsed = lock.read_to_string().map_err(|_| None);
+        let (header, events) = match parsed.and_then(|text| parse(&text)) {
+            Ok(parsed) => parsed,
+            Err(stage) => {
+                broken.push(Broken { path, stage });
+                continue;
+            }
         };
         out.push(Abandoned {
             id: entry.file_name().to_string_lossy().into_owned(),
             header,
-            events: events.collect(),
+            events,
             path,
             _lock: lock,
         });

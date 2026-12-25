@@ -137,7 +137,7 @@ fn files_in_the_target_are_never_taken_for_half_written_ones() {
     let run = doomed(&sb, &repo, "add.caching");
     interrupt(&run);
     assert_eq!(run.resume().status.code(), Some(130));
-    assert!(!wt.exists() && !has_branch(&sb, &repo, "doomed"));
+    assert!(!wt.exists() && has_branch(&sb, &repo, "doomed"));
     assert_eq!(registered(&sb, &repo), 1);
 }
 
@@ -184,6 +184,7 @@ fn caches_are_installed_all_or_nothing() {
     assert_eq!(run.resume().status.code(), Some(130));
     assert!(!wt.exists());
     assert_eq!(registered(&sb, &repo), 1);
+    ok(&sb.native(&repo, &["branch", "-D", "doomed"]));
 
     // 已经装入：工作区是完整的，此时取消会保留它，别人的改动也都还在。
     for how in [Edit::InPlace, Edit::Replace] {
@@ -217,7 +218,7 @@ fn an_empty_target_directory_can_be_used_again() {
     assert_eq!(std::fs::read_dir(&wt).unwrap().count(), 0);
     assert_eq!(wt.metadata().unwrap().permissions().mode() & 0o777, 0o750);
     assert_eq!(registered(&sb, &repo), 1);
-    ok(&sb.git(&repo, &["worktree", "add", "-b", "doomed", "../wt"]));
+    ok(&sb.git(&repo, &["worktree", "add", "../wt", "doomed"]));
     assert_eq!(sb.status(&wt), "");
     let git_dir = repo.join(".git/worktrees/wt");
     assert!(!git_dir.join("cowwt-owner").exists(), "成功后不留标记");
@@ -372,11 +373,13 @@ fn uninstall_keeps_what_could_not_be_settled() {
     write(&stage.join("quarantine/data"), "the only copy\n");
     // 原位置已被占用，保留区又无法建立。
     write(&state.join("recovered"), "");
-    let header = format!(
-        "{{\"Begin\":{{\"stage\":{:?},\"target\":{:?}}}}}\n",
+    let json = format!(
+        "{{\"Begin\":{{\"stage\":{:?},\"target\":{:?}}}}}",
         stage,
         sb.root.join("wt")
     );
+    let sum = xxhash_rust::xxh3::xxh3_64(json.as_bytes());
+    let header = format!("{sum:016x} {json}\n");
     write(&state.join("journal/dead"), &header);
     let out = sb.cowwt(&sb.root, &["uninstall"]);
     assert_eq!(out.status.code(), Some(1), "{}", log(&out));

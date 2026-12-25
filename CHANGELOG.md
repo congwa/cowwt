@@ -6,9 +6,10 @@
 
 - `.env` 等单个文件改为取自主工作区，不再取自缓存最多的工作区。设置 `[copy_ignored] local_from = "current"` 可改为取自执行命令时所在的工作区。
 - 新工作区的内容先在旁边的私有目录里全部备好，再一次装入目标。装入之前目标目录里只有 `.git`。
-- 创建失败或中断时，如果目标目录里有任何文件，或有人已在其中暂存、提交，会保留目录、登记与索引并说明原因，不再删除。
+- 创建失败或中断时，如果目标目录里有任何文件，或有人已在其中暂存、提交、改过工作区配置，会保留目录、登记与索引并说明原因，不再删除。
+- 创建失败或中断后，分支与原生 git 一样保留，不再删除或改回。重试时改用 `git worktree add <路径> <分支>`，或先删除该分支。
 - 开始装入之后才收到中断时，会装完并保留工作区，跳过 hook，以 130 退出。
-- 创建期间工作区被移走或换成别的工作区时，停止写入并以非零退出，不执行 hook。
+- 创建期间工作区被移走、换成别的工作区，或检出的提交变了时，停止写入并以非零退出，不执行 hook。
 - 目标里已有同名文件时保留它并提示，不再用检出的版本覆盖。
 - 有操作正在仓库中运行，或有操作没能收尾时，`cowwt uninstall` 不清理该仓库，并以 1 退出。
 - `compact` 的退出码：0 正常（包括有文件被跳过），1 出错，3 有文件出现两个版本，另一个版本可用 `cowwt recover` 取回。
@@ -26,6 +27,14 @@
 - 创建期间移走新工作区，不再影响主工作区的未提交修改，也不再改动原路径上新建的其他工作区。
 - 上次中断留下的内容因权限或读取错误看不清时，不再被清理；修好权限后可以取回。
 - `cowwt recover restore` 不知道文件原来的位置时直接报错，不再把文件放进当前目录。
+- 创建期间在新工作区里提交、暂存或修改工作区配置，不再被覆盖或退回，不论发生得多早。
+- 取消创建不再删除其他进程刚创建的同名分支。
+- 创建期间改了 `.gitignore`，或忽略规则写成 `node_modules/*` 加例外时，不再带入没有被忽略的 `.env` 等文件。
+- 依赖所在目录的检出过滤器，结果与原生 git 一致。
+- 中断操作的日志损坏或不完整时，不再清理暂存区，并说明它在哪里。
+- `cowwt recover restore` 不再跟随链接把文件放到工作区之外。
+- 强制终止后的提示指向真正没有创建完的工作区，不再建议 `git reset --hard`。
+- 设置了 `worktree.useRelativePaths` 时，取消创建能正常清理；`core.trustctime` 为假时，创建期间的改动能显示出来。
 
 **新增**
 
@@ -37,9 +46,10 @@
 
 - Single files such as `.env` now come from the main worktree instead of the worktree with the most caches. Set `[copy_ignored] local_from = "current"` to take them from the worktree you run the command in.
 - A new worktree is now prepared completely in a private directory next to the target and then installed in one go. Until then the target contains only `.git`.
-- When creation fails or is interrupted and the target has any file, or someone has staged or committed in it, the directory, its registration and its index are kept and the reason is shown. They are no longer deleted.
+- When creation fails or is interrupted and the target has any file, or someone has staged, committed or changed the worktree config in it, the directory, its registration and its index are kept and the reason is shown. They are no longer deleted.
+- After a failed or interrupted creation the branch is kept, as with plain git; it is no longer deleted or moved back. To retry, use `git worktree add <path> <branch>`, or delete the branch first.
 - If an interrupt arrives after installation has started, installation finishes and the worktree is kept; the hook is skipped and the exit code is 130.
-- If the worktree is moved or replaced by another one while it is being created, writing stops, the hook is not run and the exit code is not zero.
+- If the worktree is moved, replaced by another one or switched to another commit while it is being created, writing stops, the hook is not run and the exit code is not zero.
 - Files that already exist in the target at the path of a tracked file are kept and reported instead of being overwritten by the checkout.
 - `cowwt uninstall` leaves a repository alone and exits with 1 while an operation is running in it or could not be finished.
 - `compact` exit codes: 0 for success (including skipped files), 1 for an error, 3 when a file ended up with two versions; get the other one back with `cowwt recover`.
@@ -57,6 +67,14 @@
 - Moving a new worktree away while it is being created no longer affects uncommitted changes in the main worktree, or another worktree created at the same path.
 - Files left by an interrupted operation are no longer cleaned up when they cannot be read because of permissions or I/O errors; fix the permissions to get them back.
 - `cowwt recover restore` reports an error when it does not know where files belong, instead of putting them in the current directory.
+- Commits, staged content and worktree config changes made in a new worktree during creation are no longer overwritten or moved back, however early they happen.
+- Cancelling a creation no longer deletes a branch of the same name that another process has just created.
+- `.env` and other files that are not ignored are no longer brought along when `.gitignore` changes during creation, or when the rules are written as `node_modules/*` with exceptions.
+- Checkout filters that depend on the directory they run in give the same result as plain git.
+- When the journal of an interrupted operation is damaged or incomplete, its staging area is no longer cleaned up, and its location is reported.
+- `cowwt recover restore` no longer follows links and puts files outside the worktree.
+- The message after a forced termination names the worktree that is really incomplete, and no longer suggests `git reset --hard`.
+- Cancelling a creation cleans up correctly with `worktree.useRelativePaths`, and edits made during creation show up when `core.trustctime` is false.
 
 **Additions**
 

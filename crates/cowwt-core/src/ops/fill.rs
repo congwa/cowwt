@@ -54,7 +54,7 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
     let from = selected.as_ref().zip(scan.as_ref());
     let from = from.map(|(sel, scan)| (&sel.donor, scan.unknown()));
     let (dirs, local) = sources(&repo, &trees, &cfg, &dst, here, from)?;
-    let mut txn = Txn::beside(&repo, &dst)?;
+    let txn = Txn::beside(&repo, &dst)?;
     // 工作区已经由 git 检出好，缓存带到一半被终止也不影响使用。
     txn.mark_usable()?;
     let job = CacheJob {
@@ -66,10 +66,13 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         dirs,
         local,
     };
-    let mut check_ignore = git.detached(&git_dir, &dst, &git_dir.join("index"));
-    let ready = prepare_caches(&job, txn.stage(), &mut check_ignore)?;
+    let ask = || git.detached(&git_dir, &dst, &git_dir.join("index"));
+    // 目录没变时，里面的 `.git` 也可能已经换成另一个仓库。
+    let intact =
+        || target.in_place() && resolve_git_dir(&dst).is_some_and(|d| canonical(&d) == git_dir);
+    let ready = prepare_caches(&job, txn.stage(), &ask)?;
     interrupt::check()?;
-    let complete = install_caches(&job, ready, &target, &mut report)?;
+    let complete = install_caches(&job, ready, &target, &intact, &ask, &mut report)?;
     txn.finish();
     if complete {
         mark_filled(&git_dir);
