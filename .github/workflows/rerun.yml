@@ -1,7 +1,7 @@
 name: Rerun
 
 # GitHub 没有空闲机器时，任务排队约 15 分钟就会被取消，排队时限无法设置。
-# 这里只重跑这种情况，最多三次；有任务真正失败，或是人为取消的，都不处理。
+# 这里只重跑这种情况，最多 12 次，合计可等待约三小时；有任务真正失败，或是人为取消的，都不处理。
 on:
   workflow_run:
     workflows: [CI, Release]
@@ -26,6 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
+          limit=12
           last=0
           while true; do
             if ! state="$(gh api "$repo/actions/runs/$RUN_ID" -q '"\(.status) \(.conclusion) \(.run_attempt)"')"; then
@@ -58,8 +59,8 @@ jobs:
               echo "不是因为没有分到机器，不重跑"
               exit 0
             fi
-            if [[ "$attempt" -gt 3 ]]; then
-              echo "::warning::已重跑三次，仍有 $unassigned 个任务没有分到机器"
+            if [[ "$attempt" -gt "$limit" ]]; then
+              echo "::warning::已重跑 $limit 次，仍有 $unassigned 个任务没有分到机器"
               exit 0
             fi
             echo "$unassigned 个任务没有分到机器，开始第 $attempt 次重跑"
