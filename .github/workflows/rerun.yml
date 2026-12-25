@@ -1,0 +1,68 @@
+name: Rerun
+
+# GitHub 没有空闲机器时，任务排队约 15 分钟就会被取消，排队时限无法设置。
+# 这里只重跑这种情况，最多三次；有任务真正失败，或是人为取消的，都不处理。
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+concurrency: rerun-${{ github.event.workflow_run.id }}
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: 没有分到机器时重跑
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          last=0
+          while true; do
+            if ! state="$(gh api "$repo/actions/runs/$RUN_ID" -q '"\(.status) \(.conclusion) \(.run_attempt)"')"; then
+              sleep 30
+              continue
+            fi
+            read -r status conclusion attempt <<<"$state"
+            if [[ "$status" != completed || "$attempt" -le "$last" ]]; then
+              sleep 30
+              continue
+            fi
+            if [[ "$conclusion" == success ]]; then
+              echo "第 $attempt 次运行已通过"
+              exit 0
+            fi
+            jobs="$(gh api "$repo/actions/runs/$RUN_ID/jobs?per_page=100" -q '.jobs[] | "\(.id) \(.conclusion)"')"
+            if grep -qE ' (failure|timed_out)$' <<<"$jobs"; then
+              echo "有任务真正失败，不重跑"
+              exit 0
+            fi
+            unassigned=0
+            while read -r id result; do
+              [[ "$result" == cancelled ]] || continue
+              notes="$(gh api "$repo/check-runs/$id/annotations" -q '.[].message')"
+              if [[ "$notes" == *"not acquired by Runner"* ]]; then
+                unassigned=$((unassigned + 1))
+              fi
+            done <<<"$jobs"
+            if [[ "$unassigned" -eq 0 ]]; then
+              echo "不是因为没有分到机器，不重跑"
+              exit 0
+            fi
+            if [[ "$attempt" -gt 3 ]]; then
+              echo "::warning::已重跑三次，仍有 $unassigned 个任务没有分到机器"
+              exit 0
+            fi
+            echo "$unassigned 个任务没有分到机器，开始第 $attempt 次重跑"
+            gh api -X POST "$repo/actions/runs/$RUN_ID/rerun-failed-jobs" >/dev/null
+            last="$attempt"
+          done

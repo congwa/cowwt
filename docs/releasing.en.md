@@ -40,7 +40,9 @@ This updates the version, commits, tags, and pushes. GitHub Actions runs all tes
 
 After users run `npm install -g cowwt@latest`, the next `git worktree add / remove / prune` or `cowwt` command switches to the new version. They do not need to run `cowwt setup` again.
 
-If publishing to npm fails halfway, wait a few minutes and rerun the failed job. Packages that are already published are skipped. The main `cowwt` package goes last, and only after all five platform packages can be downloaded. Prerelease versions, which contain a `-`, use the `next` tag and do not affect the default install.
+If publishing to npm fails halfway, wait a few minutes and rerun the failed job. Packages that are already published are skipped. The main `cowwt` package goes last, and only after all five platform packages can be downloaded. When GitHub has no free machine, a job is cancelled after about 15 minutes in the queue. [rerun.yml](../.github/workflows/rerun.yml) reruns it automatically, up to three times. Real test or build failures are not rerun.
+
+Prerelease versions, which contain a `-`, use the `next` tag and do not affect the default install.
 
 ## Local checks
 

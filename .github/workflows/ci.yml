@@ -1,9 +1,12 @@
 name: CI
 
+# 只改文档或网站时不运行；发布时由 release.yml 调用，始终运行全部测试。
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "site/**"]
   pull_request:
+    paths-ignore: ["**.md", "site/**"]
   workflow_call:
 
 permissions:
