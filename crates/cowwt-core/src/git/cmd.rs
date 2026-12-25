@@ -77,9 +77,9 @@ impl Git {
             cmd.env_remove(name);
         }
         cmd.args(self.config_globals())
-            .env("GIT_DIR", git_dir)
-            .env("GIT_WORK_TREE", tree)
-            .env("GIT_INDEX_FILE", index)
+            .env("GIT_DIR", as_git_writes(git_dir))
+            .env("GIT_WORK_TREE", as_git_writes(tree))
+            .env("GIT_INDEX_FILE", as_git_writes(index))
             .current_dir(tree);
         cmd
     }
@@ -205,6 +205,14 @@ pub fn pipe(cmd: &mut Command, input: Vec<u8>, ok_codes: &[i32]) -> Result<Vec<u
         ));
     }
     Ok(out.stdout)
+}
+
+/// git 在各个平台上都用 `/` 分隔路径，过滤器与 hook 会原样看到环境变量里的写法。
+fn as_git_writes(path: &Path) -> OsString {
+    match path.to_str() {
+        Some(text) if cfg!(windows) => text.replace('\\', "/").into(),
+        _ => path.into(),
+    }
 }
 
 /// git 的提示一定是英文。拿不准时返回 `false`：没有环境变量时可能采用系统语言。

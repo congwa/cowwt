@@ -536,6 +536,10 @@ fn filters_run_in_the_new_worktree() {
             }
             let out = sb.cowwt(&repo, &args);
             ok(&out);
+            for rel in ["x.gen", "z dir/y.gen"] {
+                let native = text(&expected[rel].1);
+                assert_eq!(read(&wt.join(rel)), native, "{smudge} {verify}");
+            }
             assert!(
                 snapshot(&wt) == expected,
                 "{smudge} {verify}: {}",
