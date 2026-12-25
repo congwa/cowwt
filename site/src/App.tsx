@@ -1,34 +1,24 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef } from 'react'
 import { Command } from './components/Command'
 import { CowStage } from './components/CowStage'
 import { Numbers, Platforms } from './components/Numbers'
 import { Clauses, Rich } from './components/Rich'
-import { CONTENT, HEADLINE, INSTALL, REPO, type Lang } from './content'
-
-const LANG_KEY = 'cowwt-lang'
-
-function initialLang(): Lang {
-  const asked = new URLSearchParams(location.search).get('lang') ?? localStorage.getItem(LANG_KEY) ?? navigator.language
-  return asked.toLowerCase().startsWith('zh') ? 'zh' : 'en'
-}
+import { CONTENT, HEADLINE, INSTALL, LANG_KEY, PATHS, REPO, type Lang } from './content'
 
 const bodyText = 'max-w-[25em] text-lg leading-[1.75] md:text-xl md:leading-[1.75] short:max-w-[24em] short:text-base'
 
-export default function App() {
-  const main = useRef<HTMLElement>(null)
-  const [lang, setLang] = useState<Lang>(initialLang)
-  const t = CONTENT[lang]
-
-  useEffect(() => {
-    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
-    document.title = t.title
-  }, [lang, t])
-
-  const toggle = () => {
-    const next = lang === 'zh' ? 'en' : 'zh'
-    localStorage.setItem(LANG_KEY, next)
-    setLang(next)
+function remember(lang: Lang) {
+  try {
+    localStorage.setItem(LANG_KEY, lang)
+  } catch {
+    // 浏览器禁止存储时，首页也不会自动跳转，见 render.tsx
   }
+}
+
+export default function App({ lang }: { lang: Lang }) {
+  const main = useRef<HTMLElement>(null)
+  const t = CONTENT[lang]
+  const other = lang === 'zh' ? 'en' : 'zh'
 
   return (
     <>
@@ -51,14 +41,15 @@ export default function App() {
             <a href={REPO} className="leading-11 underline-offset-6 hover:underline">
               GitHub
             </a>
-            <button
-              type="button"
-              onClick={toggle}
+            <a
+              href={lang === 'zh' ? '../' : PATHS.zh}
+              hrefLang={other}
+              onClick={() => remember(other)}
               aria-label={t.switchTo}
-              className="size-11 cursor-pointer rounded-lg border-2 border-white text-[15px] font-bold hover:bg-white hover:text-ink"
+              className="grid size-11 place-items-center rounded-lg border-2 border-white text-[15px] font-bold hover:bg-white hover:text-ink"
             >
               {lang === 'zh' ? 'EN' : '中'}
-            </button>
+            </a>
           </nav>
         </div>
       </header>

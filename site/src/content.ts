@@ -9,6 +9,7 @@ export const HEADLINE = ['Copy-on-Write', 'Worktree']
 /** 反引号中的内容以等宽字体显示 */
 const zh = {
   title: 'cowwt：解决 git worktree 占用磁盘的问题',
+  description: '解决 git worktree 越开越占磁盘的问题：用写时复制让工作区共享相同的数据，只有改动的部分才占空间。支持 macOS、Linux 和 Windows。',
   nav: { label: '主导航', how: '原理', numbers: '实测', platforms: '平台' },
   hero: {
     lead: '解决 worktree 越开越占磁盘的问题。',
@@ -74,6 +75,7 @@ export type Content = typeof zh
 
 const en: Content = {
   title: 'cowwt: stop git worktrees from eating your disk',
+  description: 'Stop git worktrees from eating your disk. cowwt uses copy-on-write so that worktrees share the same data and only your changes take up space, on macOS, Linux and Windows.',
   nav: { label: 'Main', how: 'How it works', numbers: 'Numbers', platforms: 'Platforms' },
   hero: {
     lead: 'Stop worktrees from eating your disk.',
@@ -137,3 +139,8 @@ const en: Content = {
 
 export const CONTENT = { zh, en }
 export type Lang = keyof typeof CONTENT
+
+/** 每种语言一个网址，相对于网站根目录 */
+export const PATHS: Record<Lang, string> = { en: '', zh: 'zh/' }
+/** 记住访客选择的语言 */
+export const LANG_KEY = 'cowwt-lang'

@@ -18,5 +18,9 @@ npm run build
   Copy in Chinese and English. The heading font subset is regenerated automatically by `dev` and `build`.
 - `src/scene/cowShape.ts`：奶牛的方块造型。The block model of the cow.
 - `src/scene/Stage.ts`：随滚动推进的动作时间线。The scroll-driven timeline.
-- 产物在 `dist/`，使用相对路径，可以部署到任意静态托管或子目录。
-  Output goes to `dist/` with relative paths, so it can be hosted anywhere, including a subdirectory.
+- `src/render.tsx`、`scripts/prerender.mjs`：构建时把正文写进网页，英文在 `/`，中文在 `/zh/`。
+  At build time the text is written into the pages: English at `/`, Chinese at `/zh/`.
+- `public/sitemap.xml`、`public/robots.txt`：供搜索引擎使用；增加语言时同步修改。
+  For search engines. Update them when adding a language.
+- 产物在 `dist/`，部署时上传整个目录（包括 `zh/`）。
+  Output goes to `dist/`. Deploy the whole directory, including `zh/`.
