@@ -54,7 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # 首次发布需要仓库密钥 NPM_TOKEN；在 npm 上为各个包配置可信发布之后，不再需要它。
+  # 通过 npm 可信发布认证，不使用令牌；设置方法见 docs/releasing.md。
   npm:
     needs: publish
     runs-on: ubuntu-latest
@@ -66,7 +66,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -90,5 +89,3 @@ jobs:
         run: |
           npm install -g npm@11
           node npm/publish.mjs dist/npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -34,13 +34,13 @@ cowwt 让新工作区引用已有工作区的数据块，再让 git 自己核对
 
 ## 安装
 
-从源码安装（需要 Rust 1.89 或更高版本）：
+用 npm 安装（需要 Node.js 18 或更高版本）：
 
 ```bash
-cargo install --path crates/cowwt-cli
+npm install -g cowwt
 ```
 
-使用已发布的版本：
+不用 npm 时，macOS 和 Linux：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.sh | sh
@@ -52,6 +52,12 @@ Windows（PowerShell）：
 irm https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.ps1 | iex
 ```
 
+也可以从源码安装（需要 Rust 1.89 或更高版本）：
+
+```bash
+cargo install --path crates/cowwt-cli
+```
+
 然后启用：
 
 ```bash
@@ -59,6 +65,8 @@ cowwt setup
 ```
 
 重新打开终端即可。`cowwt setup --dry-run` 可以先预览改动，`cowwt doctor` 随时检查状态。
+
+通过 npm 安装的，以后运行 `npm install -g cowwt@latest` 即可升级，不需要重新运行 `cowwt setup`。
 
 ## setup 做了什么
 
@@ -156,7 +164,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 cowwt uninstall
 ```
 
-它会移除 shim、启动文件中的标记块、git 全局配置、hook 和热基线。你在安装之后对这些文件做的其他修改会保留，所有工作区都不受影响。随后用安装时的方式删除程序本身。
+它会移除 shim、启动文件中的标记块、git 全局配置、hook 和热基线。你在安装之后对这些文件做的其他修改会保留，所有工作区都不受影响。随后用安装时的方式删除程序本身，例如 `npm uninstall -g cowwt`。
 
 请先运行 `cowwt uninstall` 再删除程序。顺序颠倒也不会影响 git：失效的 shim 会被跳过；但如果启用过 `--claude-hook`，需要手动从 Claude Code 的设置里删掉它。
 

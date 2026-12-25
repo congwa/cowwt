@@ -34,13 +34,13 @@ Once cowwt has taken over, every other git command takes about 1.3 ms longer.
 
 ## Installation
 
-From source (requires Rust 1.89 or later):
+With npm (requires Node.js 18 or later):
 
 ```bash
-cargo install --path crates/cowwt-cli
+npm install -g cowwt
 ```
 
-From a published release:
+Without npm, on macOS and Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.sh | sh
@@ -52,6 +52,12 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.ps1 | iex
 ```
 
+Or from source (requires Rust 1.89 or later):
+
+```bash
+cargo install --path crates/cowwt-cli
+```
+
 Then enable it:
 
 ```bash
@@ -59,6 +65,8 @@ cowwt setup
 ```
 
 Open a new terminal and you are done. `cowwt setup --dry-run` previews the changes first, and `cowwt doctor` checks the status at any time.
+
+If you installed with npm, upgrade with `npm install -g cowwt@latest`. You do not need to run `cowwt setup` again.
 
 The program's own messages are currently in Chinese only.
 
@@ -158,7 +166,7 @@ Availability is decided by an actual test, not by the file system's name.
 cowwt uninstall
 ```
 
-This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. Then remove the program itself the same way you installed it.
+This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. Then remove the program itself the same way you installed it, for example with `npm uninstall -g cowwt`.
 
 Run `cowwt uninstall` before deleting the program. Doing it in the other order does not break git, because a dead shim is skipped. If you had enabled `--claude-hook`, however, you need to remove it from the Claude Code settings by hand.
 

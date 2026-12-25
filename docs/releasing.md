@@ -15,16 +15,20 @@
 
 安装时只下载当前平台的包，不运行安装脚本。
 
-## 首次发布前
+## 首次设置
 
-1. 在 npm 上创建细粒度访问令牌，权限为读写（发布），并勾选 “Bypass two-factor authentication”。
-2. 把令牌保存为 GitHub 仓库的 Actions 密钥。下面的命令会提示粘贴，令牌不会留在命令历史里：
+GitHub Actions 通过 npm 的可信发布（Trusted Publishing）认证，仓库里不保存令牌。在本机设置一次即可，需要 npm 11.15 或更高版本，并且 npm 账号已开启两步验证：
 
-   ```bash
-   gh secret set NPM_TOKEN --repo congwa/cowwt
-   ```
+```bash
+npm login
+node npm/trust.mjs
+```
 
-首次发布成功后，建议在 npm 上为六个包分别配置可信发布（Trusted Publisher）：仓库 `congwa/cowwt`，工作流 `release.yml`，允许 `npm publish`。确认下一次发布正常后，删除 `NPM_TOKEN` 并在 npm 上撤销令牌。
+它允许 `congwa/cowwt` 的 `release.yml` 发布全部六个包。第一次会打开浏览器要求两步验证，勾选“5 分钟内不再询问”，后面几个包就不用重复验证。
+
+**设置后两天内要成功发布一次，否则设置会失效**，所以请在准备发布新版本时再运行。成功发布一次后长期有效。
+
+npm 只允许为已经存在的包设置可信发布。以后增加平台时，先用 `npm/build.mjs` 生成新包，在本机 `npm login` 后用 `npm publish <目录> --access public` 发布第一次，再设置。
 
 ## 每次发布
 
@@ -36,7 +40,7 @@ scripts/release.sh 0.1.1
 
 用户执行 `npm install -g cowwt@latest` 后，下次使用 `git worktree add / remove / prune` 或 `cowwt` 时自动换成新版本，不需要重新运行 `cowwt setup`。
 
-npm 发布中途失败时，直接重新运行失败的任务即可，已经发布的包会跳过。带有 `-` 的预发布版本使用 `next` 标签，不影响默认安装的版本。
+npm 发布中途失败时，等几分钟再重新运行失败的任务，已经发布的包会跳过。主包 `cowwt` 最后发布，并且会等五个平台包都能下载之后才发。带有 `-` 的预发布版本使用 `next` 标签，不影响默认安装的版本。
 
 ## 本地检查
 

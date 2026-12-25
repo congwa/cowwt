@@ -15,16 +15,20 @@ Pushing a `v*` tag makes [release.yml](../.github/workflows/release.yml) run the
 
 Only the package for the current platform is downloaded, and no install scripts run.
 
-## Before the first release
+## One-time setup
 
-1. Create a granular access token on npm with read and write (publish) permission, and check "Bypass two-factor authentication".
-2. Save the token as a GitHub Actions secret. This command prompts you to paste it, so it stays out of your shell history:
+GitHub Actions authenticates through npm Trusted Publishing, so no token is stored in the repository. Set it up once on your own machine. You need npm 11.15 or later and two-factor authentication enabled on your npm account:
 
-   ```bash
-   gh secret set NPM_TOKEN --repo congwa/cowwt
-   ```
+```bash
+npm login
+node npm/trust.mjs
+```
 
-After the first successful release, consider configuring a Trusted Publisher on npm for each of the six packages: repository `congwa/cowwt`, workflow `release.yml`, with `npm publish` allowed. Once the next release works, delete `NPM_TOKEN` and revoke the token on npm.
+This allows `release.yml` in `congwa/cowwt` to publish all six packages. The first package opens your browser for two-factor authentication. Choose to skip it for the next 5 minutes so you are not asked again for the others.
+
+**Publish successfully within two days of the setup, or it expires.** Run it only when you are ready to release a new version. After one successful release it stays valid.
+
+npm allows trusted publishing only for packages that already exist. To add a platform later, build the new package with `npm/build.mjs`, run `npm login`, publish it once from your machine with `npm publish <directory> --access public`, and then set it up.
 
 ## Every release
 
@@ -36,7 +40,7 @@ This updates the version, commits, tags, and pushes. GitHub Actions runs all tes
 
 After users run `npm install -g cowwt@latest`, the next `git worktree add / remove / prune` or `cowwt` command switches to the new version. They do not need to run `cowwt setup` again.
 
-If publishing to npm fails halfway, rerun the failed job. Packages that are already published are skipped. Prerelease versions, which contain a `-`, use the `next` tag and do not affect the default install.
+If publishing to npm fails halfway, wait a few minutes and rerun the failed job. Packages that are already published are skipped. The main `cowwt` package goes last, and only after all five platform packages can be downloaded. Prerelease versions, which contain a `-`, use the `next` tag and do not affect the default install.
 
 ## Local checks
 
