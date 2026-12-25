@@ -246,9 +246,17 @@ fn wrapper_scripts_do_not_loop() {
     let repo = sb.repo("repo");
     let shim = sb.shims().join("git");
     let wrapper = sb.root.join("wrap/git");
+    let runs = sb.root.join("runs");
+    // 查询仓库与转交各经过两遍：里层认出自己是被转交的，第二遍就改用系统里的 git。
+    // 认不出来会一层套一层，超过次数由脚本报错，不必计时。
+    const LIMIT: usize = 4;
     write(
         &wrapper,
-        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", shim.display()),
+        &format!(
+            "#!/bin/sh\necho x >> '{0}'\n[ $(wc -l < '{0}') -le {LIMIT} ] || exit 9\nexec '{1}' \"$@\"\n",
+            runs.display(),
+            shim.display()
+        ),
     );
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut cmd = Command::new(&shim);
@@ -259,13 +267,12 @@ fn wrapper_scripts_do_not_loop() {
         "/usr/bin".into(),
         "/bin".into(),
     ]);
-    let started = std::time::Instant::now();
     ok(&cmd
         .env("PATH", path.unwrap())
         .args(["worktree", "add", "--no-checkout", "../wt"])
         .output()
         .unwrap());
-    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert!(runs.exists(), "没有经过包装脚本");
     assert_eq!(listing(&sb, &repo), 2);
 }
 

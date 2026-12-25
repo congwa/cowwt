@@ -553,6 +553,13 @@ impl Work<'_> {
             }
         }
 
+        let mut data = std::fs::read(&index)?;
+        // 解析不了的格式原样写入，git 会自行核对内容。
+        let mut parsed = match Index::parse(data.clone(), repo.hash) {
+            Ok(parsed) => Some((tracked::Before::read(&parsed, tree)?, parsed)),
+            Err(_) => None,
+        };
+
         checkpoint::reach("add.installing");
         interrupt::check()?;
         let lock = self.mine.begin(repo)?;
@@ -569,10 +576,8 @@ impl Work<'_> {
                 rel.display()
             ));
         }
-        let mut data = std::fs::read(&index)?;
-        // 解析不了的格式原样写入，git 会自行核对内容。
-        if let Ok(mut parsed) = Index::parse(data.clone(), repo.hash) {
-            tracked::reconcile(&mut parsed, self.dir.path(), &merged.renamed)?;
+        if let Some((before, parsed)) = &mut parsed {
+            tracked::reconcile(parsed, self.dir.path(), before, &merged.renamed)?;
             data = parsed.patched();
         }
         checkpoint::reach("add.indexing");

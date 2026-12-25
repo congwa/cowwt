@@ -18,6 +18,9 @@ use std::process::Stdio;
 
 /// 内容会影响其他文件检出结果的文件。
 const RULE_FILES: [&str; 2] = [".gitattributes", ".lfsconfig"];
+/// 索引里的 ctime 能否反映内容改动。git 在 Windows 上记的是创建时间，
+/// 写入后把 mtime 恢复原样，索引看不出来。
+const INDEX_SEES_CTIME: bool = !cfg!(windows);
 /// 只有支持目录级克隆的平台才值得把整目录合并成一次操作。
 const MERGE_DIRS: bool = cfg!(target_os = "macos");
 
@@ -417,11 +420,41 @@ pub fn place(
     Ok(staged.len())
 }
 
+/// 装入之前私有目录里各文件的完整身份，供 [`reconcile`] 比较。索引自己就能看出改动的平台不需要。
+pub struct Before(Option<HashMap<PathBuf, FileId>>);
+
+impl Before {
+    pub fn read(index: &Index, tree: &Path) -> Result<Self> {
+        if INDEX_SEES_CTIME {
+            return Ok(Self(None));
+        }
+        let dirs = Dir::build(index);
+        let seed = vec![(PathBuf::new(), &dirs)];
+        let found = sched::walk(Channel::Read, seed, |(rel, dir): (PathBuf, &Dir), more| {
+            let mut out = Vec::new();
+            for (name, id) in identities(&tree.join(&rel))? {
+                if id.kind == Kind::Dir {
+                    more.extend(dir.dirs.get(&name).map(|sub| (rel.join(&name), sub)));
+                } else if dir.files.contains_key(&name) {
+                    out.push((rel.join(&name), id));
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(Self(Some(found.into_iter().flatten().collect())))
+    }
+
+    fn unchanged(&self, rel: &Path, now: &FileId) -> bool {
+        self.0.as_ref().is_none_or(|ids| ids.get(rel) == Some(now))
+    }
+}
+
 /// 内容装入 `root` 之后更新索引：改过名的文件登记新的状态，已被别人改动的条目作废，
 /// 让 git 重新比较内容。`renamed` 是装入之前的身份与内容摘要。
 pub fn reconcile(
     index: &mut Index,
     root: &Path,
+    before: &Before,
     renamed: &HashMap<PathBuf, (FileId, u128)>,
 ) -> Result<()> {
     let tree = Dir::build(index);
@@ -438,20 +471,22 @@ pub fn reconcile(
                 continue;
             };
             let entry = &index.entries[i];
-            if !entry.is_plain(now.kind) || entry.records(&Stat::from(&now)) {
+            if !entry.is_plain(now.kind) {
                 continue;
             }
-            let path = root.join(&rel).join(&name);
+            let rel = rel.join(&name);
+            if entry.records(&Stat::from(&now)) && before.unchanged(&rel, &now) {
+                continue;
+            }
+            let path = root.join(&rel);
             // 摘要前后身份都没变，登记的状态才对应核对过的内容。
-            let same = renamed
-                .get(&rel.join(&name))
-                .is_some_and(|(before, content)| {
-                    entry.records(&Stat::from(before))
-                        && before.same_object(&now)
-                        && before.same_except_ctime(&now)
-                        && digest(&path).is_ok_and(|d| d == *content)
-                        && FileId::read(&path).is_ok_and(|again| again == now)
-                });
+            let same = renamed.get(&rel).is_some_and(|(before, content)| {
+                entry.records(&Stat::from(before))
+                    && before.same_object(&now)
+                    && before.same_except_ctime(&now)
+                    && digest(&path).is_ok_and(|d| d == *content)
+                    && FileId::read(&path).is_ok_and(|again| again == now)
+            });
             out.push((i, same.then(|| Stat::from(&now))));
         }
         Ok(out)
