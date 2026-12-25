@@ -1,5 +1,6 @@
 //! Linux：`ioctl(FICLONE)`，适用于 Btrfs、开启 reflink 的 XFS、bcachefs 等。
 
+use cowwt_git_shim::lang::pick;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -19,7 +20,10 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "只能克隆普通文件和符号链接",
+            pick(
+                "只能克隆普通文件和符号链接",
+                "only regular files and symbolic links can be cloned",
+            ),
         ));
     }
     let from = File::open(src)?;

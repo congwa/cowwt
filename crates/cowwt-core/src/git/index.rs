@@ -6,6 +6,8 @@
 
 use crate::fs::{Kind, Stat};
 use anyhow::{bail, ensure, Context, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use sha1::Digest;
 use std::ops::Range;
 
@@ -112,12 +114,16 @@ pub struct Index {
 }
 
 fn be32(data: &[u8], at: usize) -> Result<u32> {
-    let bytes = data.get(at..at + 4).context("索引文件不完整")?;
+    let bytes = data
+        .get(at..at + 4)
+        .with_context(|| pick("索引文件不完整", "the index file is truncated"))?;
     Ok(u32::from_be_bytes(bytes.try_into()?))
 }
 
 fn be16(data: &[u8], at: usize) -> Result<u16> {
-    let bytes = data.get(at..at + 2).context("索引文件不完整")?;
+    let bytes = data
+        .get(at..at + 2)
+        .with_context(|| pick("索引文件不完整", "the index file is truncated"))?;
     Ok(u16::from_be_bytes(bytes.try_into()?))
 }
 
@@ -128,26 +134,38 @@ fn varint(data: &[u8]) -> Result<(usize, usize)> {
         value = value
             .checked_shl(7)
             .and_then(|v| v.checked_add((byte & 0x7F) as usize))
-            .context("索引变长整数溢出")?;
+            .with_context(|| pick("索引变长整数溢出", "integer overflow in the index file"))?;
         if byte & 0x80 == 0 {
             return Ok((value, i + 1));
         }
         value += 1;
     }
-    bail!("索引变长整数不完整")
+    bail!(pick(
+        "索引变长整数不完整",
+        "truncated integer in the index file"
+    ))
 }
 
 impl Index {
     /// 解析索引。需要 git 先行转换的格式会返回错误。
     pub fn parse(data: Vec<u8>, hash: HashKind) -> Result<Self> {
-        ensure!(data.get(..4) == Some(SIGNATURE), "不是 git 索引文件");
+        ensure!(
+            data.get(..4) == Some(SIGNATURE),
+            pick("不是 git 索引文件", "not a git index file")
+        );
         let version = be32(&data, 4)?;
-        ensure!((2..=4).contains(&version), "不支持的索引版本 {version}");
+        ensure!(
+            (2..=4).contains(&version),
+            tr!(
+                "不支持的索引版本 {version}",
+                "unsupported index version {version}"
+            )
+        );
         let count = be32(&data, 8)? as usize;
         let body_end = data
             .len()
             .checked_sub(hash.len())
-            .context("索引文件不完整")?;
+            .with_context(|| pick("索引文件不完整", "the index file is truncated"))?;
 
         let mut entries = Vec::with_capacity(count.min(data.len() / STAT_LEN));
         let mut at = HEADER_LEN;
@@ -165,16 +183,26 @@ impl Index {
             }
             let mut path = Vec::new();
             if version == 4 {
-                let (strip, used) = varint(data.get(name_at..body_end).context("索引文件不完整")?)?;
-                let keep = prev.len().checked_sub(strip).context("索引路径压缩有误")?;
+                let (strip, used) = varint(
+                    data.get(name_at..body_end)
+                        .with_context(|| pick("索引文件不完整", "the index file is truncated"))?,
+                )?;
+                let keep = prev.len().checked_sub(strip).with_context(|| {
+                    pick(
+                        "索引路径压缩有误",
+                        "invalid path compression in the index file",
+                    )
+                })?;
                 path.extend_from_slice(&prev[..keep]);
                 name_at += used;
             }
-            let rest = data.get(name_at..body_end).context("索引文件不完整")?;
+            let rest = data
+                .get(name_at..body_end)
+                .with_context(|| pick("索引文件不完整", "the index file is truncated"))?;
             let len = rest
                 .iter()
                 .position(|&b| b == 0)
-                .context("索引路径没有结尾")?;
+                .with_context(|| pick("索引路径没有结尾", "unterminated path in the index file"))?;
             path.extend_from_slice(&rest[..len]);
             let name_end = name_at + len;
             // v2/v3 用 1 到 8 个 NUL 把条目补齐到 8 的倍数；v4 只有一个结尾 NUL。
@@ -183,7 +211,10 @@ impl Index {
             } else {
                 start + ((name_end - start + 8) & !7)
             };
-            ensure!(at <= body_end, "索引文件不完整");
+            ensure!(
+                at <= body_end,
+                pick("索引文件不完整", "the index file is truncated")
+            );
             prev.clone_from(&path);
             entries.push(Entry {
                 offset: start,
@@ -202,12 +233,19 @@ impl Index {
         while at + 8 <= body_end {
             let sig = &data[at..at + 4];
             let end = at + 8 + be32(&data, at + 4)? as usize;
-            ensure!(end <= body_end, "索引扩展不完整");
+            ensure!(
+                end <= body_end,
+                pick("索引扩展不完整", "truncated extension in the index file")
+            );
             match sig {
                 b"TREE" => tree_ext = Some(at..end),
                 // 可选扩展以大写字母开头，其余必须理解才能使用该索引。
                 _ if sig[0].is_ascii_uppercase() => {}
-                _ => bail!("索引使用了扩展 {}", String::from_utf8_lossy(sig)),
+                _ => bail!(tr!(
+                    "索引使用了扩展 {}",
+                    "the index file uses the extension {}",
+                    String::from_utf8_lossy(sig)
+                )),
             }
             at = end;
         }

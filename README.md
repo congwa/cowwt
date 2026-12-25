@@ -6,6 +6,8 @@
 
 原生 git 每创建一个工作区，就重新写一份完整的文件。cowwt 用写时复制（Copy-on-Write）让工作区共享相同的数据，只有改动的部分才占空间。实测新增占用从约 157 MB 降到约 8 MB，创建也更快，依赖和构建缓存一起就位。
 
+![对比动图：依次创建 5 个工作区，原生 git 多占 822 MB，用时 7.1 秒；装了 cowwt 多占 42 MB，用时 2.3 秒](docs/media/demo.zh.gif)
+
 两条命令装好：
 
 ```bash
@@ -144,6 +146,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 | `COWWT_BYPASS=1` | 完全绕过 cowwt |
 | `COWWT_VERBOSE=1` | 输出详细过程 |
 | `COWWT_QUIET=1` | 不输出任何提示 |
+| `COWWT_LANG` | 设为 `zh` 或 `en` 时固定提示语言（0.1.1 起） |
 | `COWWT_REAL_GIT` | 指定真实 git 的路径 |
 | `COWWT_HOME` | 指定数据目录 |
 

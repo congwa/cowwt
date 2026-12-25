@@ -9,6 +9,8 @@ use cowwt_core::git::{Git, Repo};
 use cowwt_core::ops::add::{config_root, Outcome};
 use cowwt_core::ops::{add, fill, remove};
 use cowwt_core::ui;
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -47,19 +49,26 @@ fn fill_here() {
     match result {
         Ok(report) if !report.placed.is_empty() => ui::note(&report.summary()),
         Ok(_) => {}
-        Err(e) => ui::warn(&format!("未能带入缓存: {e:#}")),
+        Err(e) => ui::warn(&tr!(
+            "未能带入缓存: {e:#}",
+            "could not bring caches along: {e:#}"
+        )),
     }
 }
 
 /// Claude Code 的 `WorktreeCreate` / `WorktreeRemove`：从 stdin 读取 JSON。
 pub fn claude() -> Result<i32> {
-    let input: Value =
-        serde_json::from_reader(std::io::stdin().lock()).context("hook 输入不是有效的 JSON")?;
+    let input: Value = serde_json::from_reader(std::io::stdin().lock()).with_context(|| {
+        pick(
+            "hook 输入不是有效的 JSON",
+            "the hook input is not valid JSON",
+        )
+    })?;
     let field = |name: &str| {
         input
             .get(name)
             .and_then(Value::as_str)
-            .with_context(|| format!("hook 输入缺少 {name}"))
+            .with_context(|| tr!("hook 输入缺少 {name}", "the hook input is missing {name}"))
     };
     match field("hook_event_name")? {
         "WorktreeCreate" => {
@@ -68,7 +77,10 @@ pub fn claude() -> Result<i32> {
             println!("{}", path.display());
         }
         "WorktreeRemove" => claude_remove(Path::new(field("worktree_path")?))?,
-        other => bail!("不支持的 hook 事件 {other}"),
+        other => bail!(tr!(
+            "不支持的 hook 事件 {other}",
+            "unsupported hook event {other}"
+        )),
     }
     Ok(0)
 }
@@ -88,15 +100,21 @@ fn claude_create(cwd: &Path, name: &str) -> Result<PathBuf> {
     };
     ensure!(
         !slug.is_empty() && !slug.starts_with(['.', '-']) && !slug.contains(['\\', '\0']),
-        "无效的 worktree 名称 {name:?}"
+        tr!(
+            "无效的 worktree 名称 {name:?}",
+            "invalid worktree name {name:?}"
+        )
     );
     let path = root.join(CLAUDE_DIR).join("worktrees").join(&slug);
     if path.join(".git").exists() {
         let existing = Repo::at(&git, &path)?;
         ensure!(
             existing.common_dir == repo.common_dir,
-            "{} 属于另一个仓库",
-            path.display()
+            tr!(
+                "{} 属于另一个仓库",
+                "{} belongs to another repository",
+                path.display()
+            )
         );
         return Ok(path);
     }
@@ -128,7 +146,10 @@ fn claude_create(cwd: &Path, name: &str) -> Result<PathBuf> {
     // hook 失败会让退出码非零，但只要工作区存在就仍然可用。
     ensure!(
         code == 0 || path.join(".git").exists(),
-        "git worktree add 失败（退出码 {code}）"
+        tr!(
+            "git worktree add 失败（退出码 {code}）",
+            "git worktree add failed (exit code {code})"
+        )
     );
     Ok(path)
 }
@@ -173,10 +194,15 @@ fn claude_base_ref(root: &Path) -> Option<String> {
 fn fetch_request(repo: &Repo, number: u64) -> Result<String> {
     for kind in ["pull", "merge-requests"] {
         if fetch(repo, &[&format!("refs/{kind}/{number}/head")]) {
-            return repo.commit("FETCH_HEAD").context("无法解析 FETCH_HEAD");
+            return repo
+                .commit("FETCH_HEAD")
+                .with_context(|| pick("无法解析 FETCH_HEAD", "cannot resolve FETCH_HEAD"));
         }
     }
-    bail!("无法从 origin 获取 #{number}")
+    bail!(tr!(
+        "无法从 origin 获取 #{number}",
+        "cannot fetch #{number} from origin"
+    ))
 }
 
 /// 限时、绝不等待输入的 fetch。
@@ -212,8 +238,11 @@ fn claude_remove(path: &Path) -> Result<()> {
     }
     ensure!(
         path.join(".git").is_file() && resolve_git_dir(path).is_some(),
-        "{} 不是 linked worktree，拒绝删除",
-        path.display()
+        tr!(
+            "{} 不是 linked worktree，拒绝删除",
+            "{} is not a linked worktree; refusing to remove it",
+            path.display()
+        )
     );
     let repo = Repo::at(&git_at(path)?, path)?;
     let branch = repo
@@ -230,9 +259,18 @@ fn claude_remove(path: &Path) -> Result<()> {
         .chain([path.into()])
         .collect::<Vec<_>>();
     let Outcome::Done(code) = remove::run(&git, &args, None)? else {
-        bail!("git worktree remove 未执行");
+        bail!(pick(
+            "git worktree remove 未执行",
+            "git worktree remove did not run"
+        ));
     };
-    ensure!(code == 0, "git worktree remove 失败（退出码 {code}）");
+    ensure!(
+        code == 0,
+        tr!(
+            "git worktree remove 失败（退出码 {code}）",
+            "git worktree remove failed (exit code {code})"
+        )
+    );
 
     let own = path
         .file_name()
@@ -248,7 +286,13 @@ fn claude_remove(path: &Path) -> Result<()> {
         if merged {
             succeeds(repo.git_cmd().args(["branch", "-q", "-D", "--", short]));
         } else {
-            eprintln!("cowwt: 分支 {short} 含有未合并的提交，已保留");
+            eprintln!(
+                "{}",
+                tr!(
+                    "cowwt: 分支 {short} 含有未合并的提交，已保留",
+                    "cowwt: kept branch {short} because it has unmerged commits"
+                )
+            );
         }
     }
     Ok(())

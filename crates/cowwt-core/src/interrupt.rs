@@ -1,5 +1,6 @@
 //! 中断处理：收到 Ctrl+C 或终止信号时只置标记，由编排层在安全点回滚。
 
+use cowwt_git_shim::lang::pick;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -13,7 +14,7 @@ pub fn requested() -> bool {
 
 /// 若已请求中断则返回错误，供长流程在各阶段之间检查。
 pub fn check() -> anyhow::Result<()> {
-    anyhow::ensure!(!requested(), "操作被中断");
+    anyhow::ensure!(!requested(), pick("操作被中断", "interrupted"));
     Ok(())
 }
 

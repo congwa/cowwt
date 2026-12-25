@@ -4,6 +4,7 @@ use cowwt_core::git::Git;
 use cowwt_core::ops::add::Outcome;
 use cowwt_core::ops::{add, remove};
 use cowwt_core::ui;
+use cowwt_git_shim::tr;
 use cowwt_git_shim::{bypassed, classify, exec_real_git, handover_command, Verb};
 use std::ffi::OsString;
 
@@ -18,7 +19,10 @@ pub fn run(args: &[OsString]) -> ! {
     let result = match hit.verb {
         // 创建失败时已经回滚干净，可以放心让原生 git 从头执行。
         Verb::Add => add::run(&git, hit.rest, None).or_else(|e| {
-            ui::warn(&format!("加速未成功，改用原生 git: {e:#}"));
+            ui::warn(&tr!(
+                "加速未成功，改用原生 git: {e:#}",
+                "acceleration failed, using plain git instead: {e:#}"
+            ));
             Ok(Outcome::PassThrough)
         }),
         Verb::Remove => remove::run(&git, hit.rest, None),

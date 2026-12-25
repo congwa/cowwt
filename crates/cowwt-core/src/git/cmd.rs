@@ -1,6 +1,8 @@
 //! 调用真实 git 的统一入口。
 
 use anyhow::{bail, Context, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -28,7 +30,12 @@ pub struct Git {
 
 impl Git {
     pub fn discover(globals: &[OsString]) -> Result<Self> {
-        let exe = cowwt_git_shim::find_real_git().context("在 PATH 中找不到真实的 git")?;
+        let exe = cowwt_git_shim::find_real_git().with_context(|| {
+            pick(
+                "在 PATH 中找不到真实的 git",
+                "cannot find the real git in PATH",
+            )
+        })?;
         Ok(Self {
             exe,
             globals: globals.to_vec(),
@@ -131,11 +138,12 @@ impl Git {
 pub fn capture(cmd: &mut Command) -> Result<Vec<u8>> {
     let out = run(cmd)?;
     if !out.status.success() {
-        bail!(
+        bail!(tr!(
             "git 执行失败（{}）: {}",
+            "git failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
     }
     Ok(out.stdout)
 }
@@ -150,9 +158,13 @@ pub fn capture_text(cmd: &mut Command) -> Result<String> {
 
 /// 执行并收集输出，不检查退出码。
 pub fn run(cmd: &mut Command) -> Result<Output> {
-    cmd.stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("无法执行 {}", cmd.get_program().to_string_lossy()))
+    cmd.stdin(Stdio::null()).output().with_context(|| {
+        tr!(
+            "无法执行 {}",
+            "cannot run {}",
+            cmd.get_program().to_string_lossy()
+        )
+    })
 }
 
 /// 只关心是否成功。
@@ -167,17 +179,23 @@ pub fn pipe(cmd: &mut Command, input: Vec<u8>, ok_codes: &[i32]) -> Result<Vec<u
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut stdin = child.stdin.take().context("无法打开子进程 stdin")?;
+    let mut stdin = child.stdin.take().with_context(|| {
+        pick(
+            "无法打开子进程 stdin",
+            "cannot open stdin of the child process",
+        )
+    })?;
     // 单独的线程写入，避免双方管道同时写满而互相等待。
     let writer = std::thread::spawn(move || stdin.write_all(&input));
     let out = child.wait_with_output()?;
     let _ = writer.join();
     if !out.status.code().is_some_and(|c| ok_codes.contains(&c)) {
-        bail!(
+        bail!(tr!(
             "git 执行失败（{}）: {}",
+            "git failed ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
-        );
+        ));
     }
     Ok(out.stdout)
 }

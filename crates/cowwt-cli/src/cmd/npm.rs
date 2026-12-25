@@ -9,6 +9,7 @@ use cowwt_core::config::home;
 use cowwt_core::fs::{canonical, unique_sibling, write_atomic};
 use cowwt_core::git::cmd::capture_text;
 use cowwt_core::ui;
+use cowwt_git_shim::tr;
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -83,10 +84,13 @@ impl Source {
             if got.split_whitespace().last() == Some(&self.version) {
                 Ok(())
             } else {
-                Err(io::Error::other(format!("新程序的版本不符: {got}")))
+                Err(io::Error::other(tr!(
+                    "新程序的版本不符: {got}",
+                    "the new program reports an unexpected version: {got}"
+                )))
             }
         })
-        .with_context(|| format!("无法写入 {}", target.display()))?;
+        .with_context(|| tr!("无法写入 {}", "cannot write {}", target.display()))?;
         let record = json!({ "entry": self.entry, "version": self.version });
         write_atomic(&home().join(RECORD), record.to_string().as_bytes())?;
         Ok(())
@@ -189,9 +193,8 @@ pub fn refresh() {
     };
     let result = source.copy().and_then(|()| Ok(relink_shim()?));
     match result {
-        Ok(()) => ui::detail(&format!("已更新到 npm 包中的版本 {}", source.version)),
-        Err(e) => ui::warn(&format!(
-            "未能更新到 npm 包中的版本 {}，继续使用当前版本: {e:#}",
+        Ok(()) => ui::detail(&tr!("已更新到 npm 包中的版本 {}", "updated to version {} from the npm package", source.version)),
+        Err(e) => ui::warn(&tr!("未能更新到 npm 包中的版本 {}，继续使用当前版本: {e:#}", "could not update to version {} from the npm package; still using the current version: {e:#}",
             source.version
         )),
     }
@@ -217,11 +220,10 @@ pub fn status() -> Option<String> {
     let record = Record::load()?;
     Some(match record.source() {
         Some(s) if s.version == record.version => {
-            format!("{}，随 npm 包自动更新", record.version)
+            tr!("{}，随 npm 包自动更新", "{}, updates with the npm package", record.version)
         }
-        Some(s) => format!("{}，npm 包中是 {}", record.version, s.version),
-        None => format!(
-            "{}，npm 包已不在 {}，接管继续使用独立副本。重新安装后运行 cowwt setup 可恢复自动更新，不再使用请运行 git cow uninstall",
+        Some(s) => tr!("{}，npm 包中是 {}", "{}, the npm package has {}", record.version, s.version),
+        None => tr!("{}，npm 包已不在 {}，接管继续使用独立副本。重新安装后运行 cowwt setup 可恢复自动更新，不再使用请运行 git cow uninstall", "{}, the npm package is no longer at {}. The separate copy keeps working. To resume updates, reinstall and run cowwt setup. To stop using cowwt, run git cow uninstall",
             record.version,
             record.entry.display()
         ),

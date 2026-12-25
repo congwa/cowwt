@@ -1,5 +1,6 @@
 //! 面向用户的提示。全部写到 stderr，stdout 必须与原生 git 保持一致。
 
+use cowwt_git_shim::tr;
 use std::io::IsTerminal;
 
 /// 设为 `1` 时不输出任何提示。
@@ -32,7 +33,7 @@ pub fn detail(msg: &str) {
 /// 需要用户知道的异常情况。
 pub fn warn(msg: &str) {
     if !flag(QUIET_ENV) {
-        eprintln!("cowwt: 警告: {msg}");
+        eprintln!("{}", tr!("cowwt: 警告: {msg}", "cowwt: warning: {msg}"));
     }
 }
 

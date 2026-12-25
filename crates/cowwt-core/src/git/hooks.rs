@@ -23,6 +23,7 @@ mod imp {
     use super::super::cmd::{self, capture_text, exit_code, Git};
     use super::{EVENT, HOOK_NAME, SKIP_ENV};
     use anyhow::{Context, Result};
+    use cowwt_git_shim::lang::pick;
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -82,7 +83,12 @@ mod imp {
                 sh.arg(cmd.get_program()).args(cmd.get_args());
                 spawn(sh, worktree)
             }
-            Err(e) => Err(e).context("无法执行 post-checkout hook"),
+            Err(e) => Err(e).with_context(|| {
+                pick(
+                    "无法执行 post-checkout hook",
+                    "cannot run the post-checkout hook",
+                )
+            }),
         }
     }
 

@@ -5,6 +5,8 @@ use super::donor::Donor;
 use super::index::{HashKind, Index};
 use crate::fs::{clone_file, pool, remove_any, unique_sibling, Stat};
 use anyhow::{Context, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -147,7 +149,7 @@ pub fn scan(
         .collect();
 
     let direct = std::fs::read(&donor.index)
-        .context("无法读取源索引")
+        .with_context(|| pick("无法读取源索引", "cannot read the source index"))
         .and_then(|bytes| Index::parse(bytes, hash))
         .and_then(|index| survey(donor, index, Stat::read(&donor.index)?.mtime, &tainted));
     if let Ok(done) = &direct {
@@ -343,7 +345,9 @@ pub fn place(scan: &mut DonorScan, src: &Path, dst: &Path, index_out: &Path) -> 
             match clone_file(&src.join(rel), &dst.join(rel)) {
                 // 源文件刚好被删除或改名，稍后由 git 检出。
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other.with_context(|| format!("克隆 {} 失败", rel.display())),
+                other => {
+                    other.with_context(|| tr!("克隆 {} 失败", "cannot clone {}", rel.display()))
+                }
             }
         })
     })?;

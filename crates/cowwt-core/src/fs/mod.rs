@@ -25,6 +25,7 @@ pub use extent::first_extent;
 pub use stat::{Kind, Stat};
 pub use tree::{clone_tree, copy_tree, scan_tree, TreeScan, TreeStats};
 
+use cowwt_git_shim::lang::pick;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -41,7 +42,7 @@ pub fn pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .num_threads(cpus.min(MAX_THREADS))
             .build()
-            .expect("创建线程池失败")
+            .expect("cannot create the thread pool")
     })
 }
 
@@ -64,7 +65,7 @@ pub fn mechanism() -> &'static str {
 
 /// `path` 所在卷的文件系统名称，仅用于展示。
 pub fn filesystem_name(path: &Path) -> String {
-    imp::filesystem_name(path).unwrap_or_else(|| "未知".into())
+    imp::filesystem_name(path).unwrap_or_else(|| pick("未知", "unknown").into())
 }
 
 /// 实测能否把 `sample` 克隆到 `dst_dir`。

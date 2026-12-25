@@ -2,6 +2,7 @@
 //!
 //! NTFS 没有块克隆能力，调用会直接失败并由上层走安全降级。
 
+use cowwt_git_shim::lang::pick;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -105,7 +106,10 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "只能克隆普通文件和链接",
+            pick(
+                "只能克隆普通文件和链接",
+                "only regular files and links can be cloned",
+            ),
         ));
     }
     let from = File::open(src)?;

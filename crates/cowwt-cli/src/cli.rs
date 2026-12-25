@@ -2,12 +2,12 @@
 
 use crate::cmd;
 use clap::{Args, Parser, Subcommand};
+use cowwt_git_shim::lang::pick;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// 解决 git worktree 越开越占磁盘的问题：用写时复制让工作区共享相同的数据。
 #[derive(Parser)]
-#[command(name = "cowwt", version, about, disable_help_subcommand = true)]
+#[command(name = "cowwt", version, about = pick("解决 git worktree 越开越占磁盘的问题：用写时复制让工作区共享相同的数据", "Stop git worktrees from eating your disk: worktrees share the same data through copy-on-write"), disable_help_subcommand = true)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -15,33 +15,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 安装并启用全局透明接管（可重复执行）
+    #[command(about = pick("安装并启用全局透明接管（可重复执行）", "Install cowwt and let it handle git worktree everywhere (safe to repeat)"))]
     Setup(SetupArgs),
-    /// 撤销 setup 的全部改动
+    #[command(about = pick("撤销 setup 的全部改动", "Undo everything setup changed"))]
     Uninstall,
-    /// 创建 worktree，参数与 `git worktree add` 相同；可省略路径
+    #[command(about = pick("创建 worktree，参数与 `git worktree add` 相同；可省略路径", "Create a worktree. Same arguments as `git worktree add`; the path is optional"))]
     Add(AddArgs),
-    /// 删除 worktree，参数与 `git worktree remove` 相同
+    #[command(about = pick("删除 worktree，参数与 `git worktree remove` 相同", "Remove a worktree. Same arguments as `git worktree remove`"))]
     Remove(RemoveArgs),
-    /// 清理失效的 worktree 记录与缓存挂载，参数与 `git worktree prune` 相同
+    #[command(about = pick("清理失效的 worktree 记录与缓存挂载，参数与 `git worktree prune` 相同", "Clean up stale worktree records and cache mounts. Same arguments as `git worktree prune`"))]
     Prune(RawArgs),
-    /// 让已有的 worktree 与主工作区共享相同内容，释放重复占用的空间
+    #[command(about = pick("让已有的 worktree 与主工作区共享相同内容，释放重复占用的空间", "Make existing worktrees share identical content with the main worktree to free up space"))]
     Compact(CompactArgs),
-    /// 管理热基线
+    #[command(about = pick("管理热基线", "Manage the warm baseline"))]
     Baseline {
         #[command(subcommand)]
         action: BaselineAction,
     },
-    /// 管理 Linux 上的叠加缓存挂载
+    #[command(about = pick("管理 Linux 上的叠加缓存挂载", "Manage overlay cache mounts on Linux"))]
     Overlay {
         #[command(subcommand)]
         action: OverlayAction,
     },
-    /// 显示各 worktree 的占用与共享情况
+    #[command(about = pick("显示各 worktree 的占用与共享情况", "Show the size of each worktree and how much of it is shared"))]
     Stats,
-    /// 检查环境与接管状态
+    #[command(about = pick("检查环境与接管状态", "Check the environment and whether cowwt is active"))]
     Doctor(DoctorArgs),
-    /// 供其他工具调用的 hook 入口
+    #[command(about = pick("供其他工具调用的 hook 入口", "Hook entry points for other tools"))]
     Hook {
         #[command(subcommand)]
         kind: HookKind,
@@ -50,33 +50,25 @@ enum Command {
 
 #[derive(Args)]
 pub struct SetupArgs {
-    /// 不接管 git，只启用 `git cow` 子命令
-    #[arg(long)]
+    #[arg(help = pick("不接管 git，只启用 `git cow` 子命令", "Do not take over git; only enable the `git cow` subcommand"), long)]
     pub no_shim: bool,
-    /// 不登记 git 的 post-checkout 兜底 hook
-    #[arg(long)]
+    #[arg(help = pick("不登记 git 的 post-checkout 兜底 hook", "Do not register the post-checkout fallback hook"), long)]
     pub no_git_hook: bool,
-    /// 额外把 Claude Code 的 worktree 创建交给 cowwt 的 hook
-    #[arg(long)]
+    #[arg(help = pick("额外把 Claude Code 的 worktree 创建交给 cowwt 的 hook", "Also let cowwt's hook handle worktree creation in Claude Code"), long)]
     pub claude_hook: bool,
-    /// 在指定仓库写入 .cursor/worktrees.json
-    #[arg(long, value_name = "仓库")]
+    #[arg(help = pick("在指定仓库写入 .cursor/worktrees.json", "Write .cursor/worktrees.json in this repository"), long, value_name = pick("仓库", "REPO"))]
     pub cursor: Option<PathBuf>,
-    /// Windows：同时调整系统级 PATH（需要管理员确认）
-    #[arg(long)]
+    #[arg(help = pick("Windows：同时调整系统级 PATH（需要管理员确认）", "Windows: also change the system PATH (asks for administrator approval)"), long)]
     pub system_path: bool,
-    /// 只显示将要做的改动
-    #[arg(long)]
+    #[arg(help = pick("只显示将要做的改动", "Only show what would change"), long)]
     pub dry_run: bool,
 }
 
 #[derive(Args)]
 struct AddArgs {
-    /// 只检出被跟踪的文件
-    #[arg(long, conflicts_with = "warm")]
+    #[arg(help = pick("只检出被跟踪的文件", "Check out tracked files only"), long, conflicts_with = "warm")]
     strict: bool,
-    /// 同时带入忽略的缓存
-    #[arg(long)]
+    #[arg(help = pick("同时带入忽略的缓存", "Bring ignored caches along"), long)]
     warm: bool,
     #[command(flatten)]
     raw: RawArgs,
@@ -84,11 +76,9 @@ struct AddArgs {
 
 #[derive(Args)]
 struct RemoveArgs {
-    /// 删除前把缓存移交给热基线
-    #[arg(long, conflicts_with = "no_warm")]
+    #[arg(help = pick("删除前把缓存移交给热基线", "Hand the caches over to the warm baseline before removing"), long, conflicts_with = "no_warm")]
     warm: bool,
-    /// 不更新热基线
-    #[arg(long)]
+    #[arg(help = pick("不更新热基线", "Do not update the warm baseline"), long)]
     no_warm: bool,
     #[command(flatten)]
     raw: RawArgs,
@@ -96,9 +86,7 @@ struct RemoveArgs {
 
 #[derive(Args)]
 struct RawArgs {
-    /// 传给 git 的参数
-    #[arg(
-        value_name = "GIT 参数",
+    #[arg(help = pick("传给 git 的参数", "Arguments passed to git"), value_name = pick("GIT 参数", "GIT_ARGS"),
         trailing_var_arg = true,
         allow_hyphen_values = true
     )]
@@ -107,55 +95,50 @@ struct RawArgs {
 
 #[derive(Args)]
 pub struct CompactArgs {
-    /// 处理仓库的全部 worktree
-    #[arg(long)]
+    #[arg(help = pick("处理仓库的全部 worktree", "Process every worktree of the repository"), long)]
     pub all: bool,
-    /// 只处理被跟踪的文件，跳过依赖与构建缓存
-    #[arg(long)]
+    #[arg(help = pick("只处理被跟踪的文件，跳过依赖与构建缓存", "Process tracked files only; skip dependencies and build caches"), long)]
     pub tracked_only: bool,
-    /// 要处理的 worktree，默认当前目录
+    #[arg(help = pick("要处理的 worktree，默认当前目录", "Worktree to process; defaults to the current directory"))]
     pub path: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
 pub enum BaselineAction {
-    /// 用最新的默认分支和现有缓存重建基线
+    #[command(about = pick("用最新的默认分支和现有缓存重建基线", "Rebuild the baseline from the latest default branch and existing caches"))]
     Refresh {
-        /// 指定缓存来源
-        #[arg(long, value_name = "WORKTREE")]
+        #[arg(help = pick("指定缓存来源", "Worktree to take the caches from"), long, value_name = "WORKTREE")]
         from: Option<PathBuf>,
-        /// 先从远端获取最新提交
-        #[arg(long)]
+        #[arg(help = pick("先从远端获取最新提交", "Fetch the latest commits from the remote first"), long)]
         fetch: bool,
     },
-    /// 显示当前基线
+    #[command(about = pick("显示当前基线", "Show the current baseline"))]
     Status,
-    /// 删除基线
+    #[command(about = pick("删除基线", "Delete the baseline"))]
     Clear,
 }
 
 #[derive(Subcommand)]
 pub enum OverlayAction {
-    /// 列出已登记的挂载
+    #[command(about = pick("列出已登记的挂载", "List registered mounts"))]
     List,
-    /// 重新挂载（例如重启之后）
+    #[command(about = pick("重新挂载（例如重启之后）", "Mount again, for example after a restart"))]
     Remount,
 }
 
 #[derive(Args)]
 pub struct DoctorArgs {
-    /// Windows：输出创建 Dev Drive 的步骤
-    #[arg(long)]
+    #[arg(help = pick("Windows：输出创建 Dev Drive 的步骤", "Windows: print the steps to create a Dev Drive"), long)]
     pub setup_devdrive: bool,
 }
 
 #[derive(Subcommand)]
 enum HookKind {
-    /// Claude Code 的 WorktreeCreate / WorktreeRemove
+    #[command(about = pick("Claude Code 的 WorktreeCreate / WorktreeRemove", "WorktreeCreate / WorktreeRemove for Claude Code"))]
     Claude,
-    /// Cursor 的 worktree 初始化脚本
+    #[command(about = pick("Cursor 的 worktree 初始化脚本", "Cursor worktree setup script"))]
     Cursor,
-    /// git 的 post-checkout
+    #[command(about = pick("git 的 post-checkout", "git post-checkout"))]
     PostCheckout {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,

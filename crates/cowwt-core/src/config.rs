@@ -2,6 +2,7 @@
 
 use crate::pattern::Pattern;
 use crate::ui;
+use cowwt_git_shim::tr;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -138,7 +139,11 @@ impl Config {
         };
         match toml::from_str::<FileConfig>(&text) {
             Ok(file) => self.apply(file),
-            Err(e) => ui::warn(&format!("忽略有误的配置 {}: {e}", path.display())),
+            Err(e) => ui::warn(&tr!(
+                "忽略有误的配置 {}: {e}",
+                "ignoring invalid configuration {}: {e}",
+                path.display()
+            )),
         }
     }
 

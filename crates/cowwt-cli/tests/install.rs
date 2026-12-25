@@ -329,3 +329,59 @@ fn npm_install_keeps_an_independent_copy() {
     ok(&sb.git(&repo, &["worktree", "add", "../b"]));
     assert_eq!(read(&sb.root.join("b/.env")), "S=1");
 }
+
+#[test]
+fn messages_follow_the_language_setting() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/p/i.js"), "x");
+    let run = |lang: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(EXE);
+        sb.env(&mut cmd, &repo);
+        cmd.env_remove("COWWT_LANG")
+            .env_remove("LC_ALL")
+            .env("COWWT_VERBOSE", "1")
+            .envs(lang.iter().copied());
+        let out = cmd.args(args).output().unwrap();
+        text(&out.stdout) + &text(&out.stderr)
+    };
+    let chinese = |s: &str| s.chars().any(|c| ('\u{3000}'..='\u{9fff}').contains(&c));
+
+    let english = [("LANG", "en_US.UTF-8")];
+    for args in [
+        &["--help"][..],
+        &["setup", "--help"],
+        &["add", "--help"],
+        &["remove", "--help"],
+        &["compact", "--help"],
+        &["baseline", "refresh", "--help"],
+        &["overlay", "--help"],
+        &["hook", "--help"],
+        &["doctor", "--help"],
+        &["setup", "--dry-run"],
+        &["doctor"],
+        &["add", "../wt"],
+        &["compact", "--all"],
+        &["compact", "/"],
+        &["baseline", "refresh"],
+        &["baseline", "status"],
+        &["baseline", "clear"],
+        &["overlay", "list"],
+        &["stats"],
+        &["remove", "../wt"],
+        &["hook", "claude"],
+    ] {
+        let out = run(&english, args);
+        assert!(!chinese(&out), "{args:?}: {out}");
+    }
+    // 专用变量优先于系统的语言环境。
+    for lang in [
+        &[("LANG", "zh_CN.UTF-8")][..],
+        &[("LANG", "en_US.UTF-8"), ("COWWT_LANG", "zh")],
+        &[("LANG", "zh_CN.UTF-8"), ("LC_ALL", "")],
+    ] {
+        assert!(chinese(&run(lang, &["doctor"])), "{lang:?}");
+    }
+    let forced = [("LANG", "zh_CN.UTF-8"), ("COWWT_LANG", "en")];
+    assert!(!chinese(&run(&forced, &["doctor"])));
+}

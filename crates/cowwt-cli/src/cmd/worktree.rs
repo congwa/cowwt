@@ -11,6 +11,8 @@ use cowwt_core::git::{Git, Repo};
 use cowwt_core::ops::add::{config_root, Outcome};
 use cowwt_core::ops::{self, stats as usage};
 use cowwt_core::ui::human_bytes;
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -27,8 +29,12 @@ fn finish(git: &Git, outcome: Outcome, verb: &str, args: &[OsString]) -> Result<
         Outcome::PassThrough => {
             let mut full: Vec<OsString> = vec!["worktree".into(), verb.into()];
             full.extend_from_slice(args);
-            let mut native =
-                cowwt_git_shim::handover_command(&full).context("在 PATH 中找不到真实的 git")?;
+            let mut native = cowwt_git_shim::handover_command(&full).with_context(|| {
+                pick(
+                    "在 PATH 中找不到真实的 git",
+                    "cannot find the real git in PATH",
+                )
+            })?;
             ops::add::hand_over(git, &mut native)
         }
     }
@@ -39,7 +45,14 @@ pub fn add(args: &[OsString], mode: Option<Mode>) -> Result<i32> {
     let mut args = args.to_vec();
     if AddArgs::parse(&args).is_none() {
         if let Some(path) = default_path(&args)? {
-            eprintln!("cowwt: 工作区位置 {}", path.display());
+            eprintln!(
+                "{}",
+                tr!(
+                    "cowwt: 工作区位置 {}",
+                    "cowwt: worktree location {}",
+                    path.display()
+                )
+            );
             args.push(path.into());
         }
     }
@@ -63,7 +76,12 @@ fn default_path(args: &[OsString]) -> Result<Option<PathBuf>> {
     let base = config_root(&repo).unwrap_or_else(|| repo.common_dir.clone());
     let name = base
         .file_name()
-        .context("无法确定仓库目录名")?
+        .with_context(|| {
+            pick(
+                "无法确定仓库目录名",
+                "cannot determine the repository directory name",
+            )
+        })?
         .to_string_lossy();
     let relative = cfg
         .worktree_dir
@@ -96,7 +114,9 @@ pub fn prune(args: &[OsString]) -> Result<i32> {
 pub fn compact(args: &CompactArgs) -> Result<i32> {
     let (repo, cfg) = open()?;
     let trees: Vec<_> = repo.worktrees()?.into_iter().filter(|w| !w.bare).collect();
-    let (reference, rest) = trees.split_first().context("仓库没有工作区")?;
+    let (reference, rest) = trees
+        .split_first()
+        .with_context(|| pick("仓库没有工作区", "the repository has no worktree"))?;
     let chosen: Vec<_> = if args.all {
         rest.iter().collect()
     } else {
@@ -109,9 +129,15 @@ pub fn compact(args: &CompactArgs) -> Result<i32> {
             .iter()
             .filter(|w| here.starts_with(canonical(&w.root)))
             .max_by_key(|w| w.root.as_os_str().len())
-            .with_context(|| format!("{} 不在该仓库的任何工作区内", here.display()))?;
+            .with_context(|| {
+                tr!(
+                    "{} 不在该仓库的任何工作区内",
+                    "{} is not inside any worktree of this repository",
+                    here.display()
+                )
+            })?;
         if hit.root == reference.root {
-            bail!("主工作区是共享的参照物，请指定其他工作区或使用 --all");
+            bail!(pick("主工作区是共享的参照物，请指定其他工作区或使用 --all", "the main worktree is the reference for sharing. Choose another worktree or use --all"));
         }
         vec![hit]
     };
@@ -120,11 +146,15 @@ pub fn compact(args: &CompactArgs) -> Result<i32> {
     for tree in chosen {
         match ops::compact::run(&repo, &cfg, tree, reference, !args.tracked_only) {
             Ok(r) => println!(
-                "{}: 新共享 {} 个文件（{}），原已共享 {} 个",
-                tree.root.display(),
-                r.linked,
-                human_bytes(r.saved),
-                r.already_shared
+                "{}",
+                tr!(
+                    "{}: 新共享 {} 个文件（{}），原已共享 {} 个",
+                    "{}: {} files newly shared ({}), {} already shared",
+                    tree.root.display(),
+                    r.linked,
+                    human_bytes(r.saved),
+                    r.already_shared
+                )
             ),
             Err(e) => {
                 failed = true;
@@ -140,7 +170,10 @@ pub fn baseline(action: BaselineAction) -> Result<i32> {
     match action {
         BaselineAction::Refresh { from, fetch } => {
             if fetch && !succeeds(repo.git_cmd().args(["fetch", "--quiet", "origin"])) {
-                bail!("无法从 origin 获取更新");
+                bail!(pick(
+                    "无法从 origin 获取更新",
+                    "cannot fetch updates from origin"
+                ));
             }
             cowwt_core::interrupt::install();
             let b = ops::baseline::refresh(&repo, &cfg, from.as_deref())?;
@@ -148,16 +181,22 @@ pub fn baseline(action: BaselineAction) -> Result<i32> {
         }
         BaselineAction::Status => match Baseline::current(&repo) {
             Some(b) => show_baseline(&repo, &b),
-            None => println!("尚未建立热基线，可运行 cowwt baseline refresh"),
+            None => println!(
+                "{}",
+                pick(
+                    "尚未建立热基线，可运行 cowwt baseline refresh",
+                    "No warm baseline yet. Run cowwt baseline refresh to create one"
+                )
+            ),
         },
         BaselineAction::Clear => {
             let existed = ops::baseline::clear(&repo)?;
             println!(
                 "{}",
                 if existed {
-                    "已删除热基线"
+                    pick("已删除热基线", "Warm baseline deleted")
                 } else {
-                    "没有热基线"
+                    pick("没有热基线", "No warm baseline")
                 }
             );
         }
@@ -166,15 +205,22 @@ pub fn baseline(action: BaselineAction) -> Result<i32> {
 }
 
 fn show_baseline(repo: &Repo, b: &Baseline) {
-    println!("提交: {}", b.commit);
-    println!("位置: {}", b.tree(repo).display());
+    println!("{}", tr!("提交: {}", "Commit: {}", b.commit));
     println!(
-        "缓存: {}",
-        if b.caches.is_empty() {
-            "无".into()
-        } else {
-            b.caches.join("、")
-        }
+        "{}",
+        tr!("位置: {}", "Location: {}", b.tree(repo).display())
+    );
+    println!(
+        "{}",
+        tr!(
+            "缓存: {}",
+            "Caches: {}",
+            if b.caches.is_empty() {
+                pick("无", "none").into()
+            } else {
+                b.caches.join(pick("、", ", "))
+            }
+        )
     );
 }
 
@@ -182,7 +228,10 @@ pub fn overlay(action: &OverlayAction) -> Result<i32> {
     let (repo, _) = open()?;
     let mounts = overlay::load(&repo.state_dir());
     if mounts.is_empty() {
-        println!("没有登记的缓存挂载");
+        println!(
+            "{}",
+            pick("没有登记的缓存挂载", "No registered cache mounts")
+        );
     }
     for m in &mounts {
         let mut active = m.is_mounted();
@@ -190,7 +239,11 @@ pub fn overlay(action: &OverlayAction) -> Result<i32> {
             m.mount()?;
             active = true;
         }
-        let state = if active { "已挂载" } else { "未挂载" };
+        let state = if active {
+            pick("已挂载", "mounted")
+        } else {
+            pick("未挂载", "not mounted")
+        };
         println!("{state}  {}", m.target.display());
     }
     Ok(0)
@@ -199,7 +252,13 @@ pub fn overlay(action: &OverlayAction) -> Result<i32> {
 pub fn stats() -> Result<i32> {
     let (repo, _) = open()?;
     if !usage::measurable() {
-        println!("当前平台无法查询数据块位置，只显示逻辑大小");
+        println!(
+            "{}",
+            pick(
+                "当前平台无法查询数据块位置，只显示逻辑大小",
+                "This platform cannot report block locations, so only logical sizes are shown"
+            )
+        );
     }
     let rows = usage::collect(&repo)?;
     let (mut logical, mut shared) = (0, 0);
@@ -207,18 +266,30 @@ pub fn stats() -> Result<i32> {
         logical += r.logical;
         shared += r.shared;
         println!(
-            "{:>10}  共享 {:>10}  {:>8} 个文件  {}{}",
-            human_bytes(r.logical),
-            human_bytes(r.shared),
-            r.files,
-            r.root.display(),
-            if r.baseline { "（热基线）" } else { "" }
+            "{}",
+            tr!(
+                "{:>10}  共享 {:>10}  {:>8} 个文件  {}{}",
+                "{:>10}  shared {:>10}  {:>8} files  {}{}",
+                human_bytes(r.logical),
+                human_bytes(r.shared),
+                r.files,
+                r.root.display(),
+                if r.baseline {
+                    pick("（热基线）", " (warm baseline)")
+                } else {
+                    ""
+                }
+            )
         );
     }
     println!(
-        "合计 {}，其中 {} 为共享（按文件首个数据块估算）",
-        human_bytes(logical),
-        human_bytes(shared)
+        "{}",
+        tr!(
+            "合计 {}，其中 {} 为共享（按文件首个数据块估算）",
+            "Total {}, of which {} is shared (estimated from the first block of each file)",
+            human_bytes(logical),
+            human_bytes(shared)
+        )
     );
     Ok(0)
 }

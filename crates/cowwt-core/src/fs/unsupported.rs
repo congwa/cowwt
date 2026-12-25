@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-pub const MECHANISM: &str = "无";
+pub const MECHANISM: &str = "none";
 
 pub fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())

@@ -6,6 +6,8 @@
 
 Every time you create a worktree, plain git writes a full new copy of your files. cowwt uses copy-on-write so that worktrees share the same data and only your changes take up space. In our test, that cut the extra disk use from about 157 MB to about 8 MB. Worktrees are also created faster, with dependencies and build caches already in place.
 
+![Comparison: creating 5 worktrees takes 822 MB and 7.1 seconds with plain git, or 42 MB and 2.3 seconds with cowwt](docs/media/demo.en.gif)
+
 Two commands to get started:
 
 ```bash
@@ -52,7 +54,7 @@ Open a new terminal and you are done. `cowwt setup --dry-run` previews the chang
 
 To upgrade later, run `npm install -g cowwt@latest`. You do not need to run `cowwt setup` again.
 
-The program's own messages are currently in Chinese only.
+From version 0.1.1, messages are shown in English unless your terminal or system language is Chinese. Version 0.1.0 shows Chinese only.
 
 ### Without Node.js
 
@@ -146,6 +148,7 @@ Content is brought along only if it matches `include` and is actually ignored by
 | `COWWT_BYPASS=1` | Bypass cowwt completely |
 | `COWWT_VERBOSE=1` | Print detailed progress |
 | `COWWT_QUIET=1` | Print no messages |
+| `COWWT_LANG` | Set to `zh` or `en` to choose the language of messages (0.1.1 or later) |
 | `COWWT_REAL_GIT` | Path to the real git |
 | `COWWT_HOME` | Path to the data directory |
 

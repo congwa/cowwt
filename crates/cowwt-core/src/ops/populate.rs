@@ -12,6 +12,8 @@ use crate::pattern::Match;
 use crate::relocate::{relocate, Cache, Move};
 use crate::ui;
 use anyhow::{ensure, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -28,9 +30,9 @@ pub struct CacheReport {
 impl CacheReport {
     pub fn summary(&self) -> String {
         if self.placed.is_empty() {
-            return "无缓存".into();
+            return pick("无缓存", "no caches").into();
         }
-        format!("缓存 {}", self.placed.join("、"))
+        tr!("缓存 {}", "caches: {}", self.placed.join(pick("、", ", ")))
     }
 }
 
@@ -167,7 +169,11 @@ pub fn place_caches(
             Err(e) => {
                 let _ = fs::remove_any(&dst);
                 crate::interrupt::check()?;
-                ui::warn(&format!("未能带入缓存 {}: {e:#}", slashed(&item.rel)));
+                ui::warn(&tr!(
+                    "未能带入缓存 {}: {e:#}",
+                    "could not bring along the cache {}: {e:#}",
+                    slashed(&item.rel)
+                ));
             }
         }
     }
@@ -184,7 +190,11 @@ fn place_one(job: &CacheJob, cfg: &Config, mv: &Move, item: &Unknown, dst: &Path
         return Ok(0);
     }
     if is_building(&src) {
-        ui::detail(&format!("{} 正在构建中，跳过", src.display()));
+        ui::detail(&tr!(
+            "{} 正在构建中，跳过",
+            "{} is being built, skipped",
+            src.display()
+        ));
         return Ok(0);
     }
     if let Some(parent) = dst.parent() {
@@ -218,13 +228,17 @@ fn place_one(job: &CacheJob, cfg: &Config, mv: &Move, item: &Unknown, dst: &Path
         &cfg.relocate,
     );
     match fixed {
-        Ok(n) => ui::detail(&format!("{}: 重定位 {n} 处", slashed(&item.rel))),
+        Ok(n) => ui::detail(&tr!(
+            "{}: 重定位 {n} 处",
+            "{}: {n} paths corrected",
+            slashed(&item.rel)
+        )),
         // 路径没改完的缓存可能反过来改动源目录，宁可不要。
         Err(e) => {
             if let Placement::Overlay { repo } = &job.placement {
                 release_overlays(repo, |m| m.target == dst)?;
             }
-            return Err(e.context("路径重定位失败"));
+            return Err(e.context(pick("路径重定位失败", "could not correct the paths")));
         }
     }
     // 空目录也算带入成功。
@@ -341,7 +355,10 @@ fn registry_file() -> PathBuf {
 /// 彻底移除某个仓库里的 cowwt 状态。只动 `.git/cowwt`，不碰任何 worktree。
 pub fn purge_state(git: &Git, common_dir: &Path) -> Result<()> {
     let repo = Repo::at(git, common_dir)?;
-    ensure!(repo.common_dir == common_dir, "仓库位置已变化");
+    ensure!(
+        repo.common_dir == common_dir,
+        pick("仓库位置已变化", "the repository has moved")
+    );
     release_overlays(&repo, |_| true)?;
     fs::remove_any(&repo.state_dir())?;
     Ok(())

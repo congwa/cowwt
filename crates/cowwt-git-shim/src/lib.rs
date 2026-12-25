@@ -3,6 +3,9 @@
 //! 每一次 `git` 调用都会经过这里，所以本 crate 不依赖任何第三方库，
 //! 热路径上只做参数扫描和少量 `stat`，随后立刻把控制权交给真实的 git。
 
+pub mod lang;
+
+use lang::pick;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -176,21 +179,41 @@ pub fn handover_command(args: &[OsString]) -> Option<Command> {
 /// 把当前进程替换成真实的 git；Windows 没有 exec，改为等待子进程并透传退出码。
 pub fn exec_real_git(args: &[OsString]) -> ! {
     let Some(mut cmd) = real_git(args) else {
-        eprintln!("cowwt: 在 PATH 中找不到真实的 git，请先安装 git");
+        eprintln!(
+            "{}",
+            pick(
+                "cowwt: 在 PATH 中找不到真实的 git，请先安装 git",
+                "cowwt: cannot find the real git in PATH. Install git first"
+            )
+        );
         std::process::exit(127);
     };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        eprintln!("cowwt: 无法执行 {}: {err}", program(&cmd));
+        eprintln!(
+            "{}",
+            tr!(
+                "cowwt: 无法执行 {}: {err}",
+                "cowwt: cannot run {}: {err}",
+                program(&cmd)
+            )
+        );
         std::process::exit(126);
     }
     #[cfg(not(unix))]
     match cmd.status() {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(err) => {
-            eprintln!("cowwt: 无法执行 {}: {err}", program(&cmd));
+            eprintln!(
+                "{}",
+                tr!(
+                    "cowwt: 无法执行 {}: {err}",
+                    "cowwt: cannot run {}: {err}",
+                    program(&cmd)
+                )
+            );
             std::process::exit(126);
         }
     }

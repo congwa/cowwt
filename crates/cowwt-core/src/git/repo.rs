@@ -5,6 +5,7 @@ use super::index::HashKind;
 use crate::fs::canonical;
 use crate::lock::FileLock;
 use anyhow::{Context, Result};
+use cowwt_git_shim::lang::pick;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -84,7 +85,9 @@ impl Repo {
             Some("sha256") => HashKind::Sha256,
             _ => HashKind::Sha1,
         };
-        let common = lines.next().context("无法定位 git 目录")?;
+        let common = lines
+            .next()
+            .with_context(|| pick("无法定位 git 目录", "cannot locate the git directory"))?;
         Ok(Self {
             git: git.clone(),
             common_dir: canonical(&base.join(common)),

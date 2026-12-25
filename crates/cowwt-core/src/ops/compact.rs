@@ -9,6 +9,8 @@ use crate::git::tracked::{self, DonorScan};
 use crate::git::{Repo, Worktree};
 use crate::pattern::Match;
 use anyhow::{ensure, Context, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -41,12 +43,25 @@ pub fn run(
     reference: &Worktree,
     caches: bool,
 ) -> Result<Report> {
-    let target = Donor::from_worktree(tree).context("该工作区没有可用的索引")?;
-    let source = Donor::from_worktree(reference).context("参考工作区没有可用的索引")?;
+    let target = Donor::from_worktree(tree).with_context(|| {
+        pick(
+            "该工作区没有可用的索引",
+            "this worktree has no usable index",
+        )
+    })?;
+    let source = Donor::from_worktree(reference).with_context(|| {
+        pick(
+            "参考工作区没有可用的索引",
+            "the reference worktree has no usable index",
+        )
+    })?;
     ensure!(
         source.shares_storage_with(&tree.root),
-        "{} 与参考工作区之间无法写时复制",
-        tree.root.display()
+        tr!(
+            "{} 与参考工作区之间无法写时复制",
+            "copy-on-write is not possible between {} and the reference worktree",
+            tree.root.display()
+        )
     );
     let scan = |d: &Donor| tracked::scan(&repo.git, d, repo.hash, &[], &repo.state_dir());
     let (theirs, ours) = (scan(&source)?, scan(&target)?);
@@ -59,7 +74,8 @@ pub fn run(
     pool().install(|| {
         pairs.par_iter().try_for_each(|(from, to)| -> Result<()> {
             crate::interrupt::check()?;
-            relink(from, to, &counters).with_context(|| format!("处理 {} 失败", to.display()))
+            relink(from, to, &counters)
+                .with_context(|| tr!("处理 {} 失败", "cannot process {}", to.display()))
         })
     })?;
     // 文件换了 inode，让 git 重新核对一次，之后的 status 才不会变慢。

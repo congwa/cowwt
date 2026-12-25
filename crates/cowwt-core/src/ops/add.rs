@@ -14,6 +14,8 @@ use crate::git::tracked::{self, DonorScan};
 use crate::git::{hooks, Git, Repo};
 use crate::{interrupt, ui};
 use anyhow::{Context, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,7 +80,10 @@ pub fn run(git: &Git, args: &[OsString], mode: Option<Mode>) -> Result<Outcome> 
     }
     // 工作区此时已经完整可用，hook 无法启动只影响退出码，不能再触发回滚或重试。
     let code = hooks::run_post_checkout(git, &dst, &done.commit).unwrap_or_else(|e| {
-        ui::warn(&format!("post-checkout hook 未能执行: {e:#}"));
+        ui::warn(&tr!(
+            "post-checkout hook 未能执行: {e:#}",
+            "could not run the post-checkout hook: {e:#}"
+        ));
         1
     });
     Ok(Outcome::Done(code))
@@ -102,9 +107,13 @@ pub fn hand_over(git: &Git, cmd: &mut Command) -> Result<i32> {
     if interrupt::requested() {
         return Ok(interrupt::EXIT_CODE);
     }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("无法执行 {}", cmd.get_program().to_string_lossy()))?;
+    let mut child = cmd.spawn().with_context(|| {
+        tr!(
+            "无法执行 {}",
+            "cannot run {}",
+            cmd.get_program().to_string_lossy()
+        )
+    })?;
     let started = Instant::now();
     let mut interrupted: Option<Instant> = None;
     loop {
@@ -152,14 +161,19 @@ impl Checkout {
     fn summary(&self, started: Instant) -> String {
         let secs = started.elapsed().as_secs_f64();
         match &self.source {
-            Some(src) if self.adopted > 0 => format!(
+            Some(src) if self.adopted > 0 => tr!(
                 "写时复制 {}/{} 个文件，{}，用时 {secs:.2}s（来源 {}）",
+                "{}/{} files copy-on-write, {}, {secs:.2}s (from {})",
                 self.adopted,
                 self.total,
                 self.caches.summary(),
                 src.display()
             ),
-            _ => format!("正常检出，{}，用时 {secs:.2}s", self.caches.summary()),
+            _ => tr!(
+                "正常检出，{}，用时 {secs:.2}s",
+                "normal checkout, {}, {secs:.2}s",
+                self.caches.summary()
+            ),
         }
     }
 }
@@ -180,7 +194,10 @@ fn checkout(repo: &Repo, cfg: &Config, args: &AddArgs, dst: &Path) -> Result<Che
             }
             Err(e) => {
                 interrupt::check()?;
-                ui::detail(&format!("源码克隆未成功，改为正常检出: {e:#}"));
+                ui::detail(&tr!(
+                    "源码克隆未成功，改为正常检出: {e:#}",
+                    "could not clone the source files, using a normal checkout: {e:#}"
+                ));
                 clear_worktree(dst)?;
             }
         }
@@ -209,7 +226,10 @@ fn checkout(repo: &Repo, cfg: &Config, args: &AddArgs, dst: &Path) -> Result<Che
         Ok(caches) => out.caches = caches,
         Err(e) => {
             interrupt::check()?;
-            ui::warn(&format!("未能带入缓存: {e:#}"));
+            ui::warn(&tr!(
+                "未能带入缓存: {e:#}",
+                "could not bring caches along: {e:#}"
+            ));
         }
     }
     Ok(out)
@@ -219,7 +239,8 @@ fn checkout(repo: &Repo, cfg: &Config, args: &AddArgs, dst: &Path) -> Result<Che
 fn place_source(repo: &Repo, sel: &Selected, dst: &Path) -> Result<(Option<DonorScan>, usize)> {
     let git = &repo.git;
     let mut scan = tracked::scan(git, &sel.donor, repo.hash, &sel.changed, &repo.state_dir())?;
-    let git_dir = resolve_git_dir(dst).context("新工作区缺少 .git")?;
+    let git_dir = resolve_git_dir(dst)
+        .with_context(|| pick("新工作区缺少 .git", "the new worktree has no .git"))?;
     // 这些情况下源文件不能代表目标应有的检出内容，仍可复用缓存，但源码交给 git。
     let special = git.overrides_checkout_config()
         || sel.donor.has_private_checkout_config()
@@ -323,7 +344,10 @@ impl<'a> Rollback<'a> {
     }
 
     fn run(&self, dst: &Path) {
-        ui::detail("回滚未完成的工作区");
+        ui::detail(pick(
+            "回滚未完成的工作区",
+            "rolling back the unfinished worktree",
+        ));
         // 注销工作区与删除分支都会遍历登记信息。
         let _registry = self.repo.registry_lock(true);
         let head = capture_text(self.repo.git.at(dst).args(["symbolic-ref", "-q", "HEAD"])).ok();

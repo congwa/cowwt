@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 1200px; height: 660px; background: #0c0c0d; color: #fff; font: 20px/1.4 system-ui, 'PingFang SC', sans-serif; }
+  main { display: grid; grid-template-columns: 1fr 1fr; height: 580px; }
+  section { padding: 36px 44px 0; }
+  section + section { border-left: 1px solid #3a3a3c; }
+  h2 { font: 800 30px/1.2 Display, 'PingFang SC', sans-serif; letter-spacing: -0.02em; }
+  .row { display: grid; grid-template-columns: 128px 1fr; align-items: center; height: 58px; font: 17px Mono, monospace; color: #cfcfd1; }
+  .rows { margin-top: 22px; }
+  .cells { display: grid; grid-template-columns: repeat(20, 1fr); gap: 4px; }
+  i { height: 32px; border: 1.5px solid transparent; border-radius: 3px; }
+  i.new { background: #fff; }
+  i.shared { border-color: #77777a; }
+  .sum { display: flex; align-items: baseline; justify-content: space-between; margin-top: 20px; }
+  .mb { font: 800 76px/1 Display, sans-serif; letter-spacing: -0.03em; }
+  .mb small { font-size: 32px; letter-spacing: 0; margin-left: 8px; }
+  .time { font: 26px Mono, monospace; color: #cfcfd1; }
+  .label { margin-top: 10px; color: #b9b9bb; }
+  footer { height: 80px; border-top: 1px solid #3a3a3c; display: flex; align-items: center; justify-content: space-between; padding: 0 44px; color: #b9b9bb; font-size: 18px; }
+  .key { display: inline-flex; align-items: center; gap: 8px; margin-right: 24px; }
+  .key i { width: 22px; height: 22px; }
+</style>
+<main></main>
+<footer></footer>
+<script>
+  // 实测值：2 万个文件的仓库，依次创建 5 个工作区。占用在独立的 APFS 卷上测得，用时在系统盘上测得。
+  const RUNS = [
+    { mb: [164.4, 164.4, 164.4, 164.4, 164.4], sec: [1.37, 1.36, 1.43, 1.46, 1.44], solid: 20 },
+    { mb: [7.9, 7.9, 9.8, 8.2, 7.9], sec: [0.40, 0.44, 0.48, 0.53, 0.48], solid: 1 },
+  ]
+  const TEXT = {
+    en: { heads: ['git worktree add', 'git worktree add, with cowwt'], label: 'extra disk space for 5 worktrees', written: 'written again', shared: 'shared', note: 'Measured with 20,000 files on an Apple M6 Mac, shown at real speed' },
+    zh: { heads: ['git worktree add', 'git worktree add，装了 cowwt'], label: '5 个工作区新增的磁盘占用', written: '重新写一份', shared: '共享已有数据', note: '2 万个文件，在 Apple M6 Mac 上实测，按原速展示' },
+  }
+  const COUNT = 20
+  let roots
+  function setup(lang) {
+    const t = TEXT[lang]
+    document.querySelector('main').innerHTML = RUNS.map((_, k) => `<section><h2>${t.heads[k]}</h2><div class="rows">${
+      [1, 2, 3, 4, 5].map((n) => `<div class="row"><span>../wt-${n}</span><div class="cells">${'<i></i>'.repeat(COUNT)}</div></div>`).join('')
+    }</div><div class="sum"><div class="mb"></div><div class="time"></div></div><div class="label">${t.label}</div></section>`).join('')
+    document.querySelector('footer').innerHTML = `<div><span class="key"><i class="new"></i>${t.written}</span><span class="key"><i class="shared"></i>${t.shared}</span></div><div>${t.note}</div>`
+    roots = [...document.querySelectorAll('section')]
+  }
+  function draw(time) {
+    RUNS.forEach((run, k) => {
+      let left = Math.max(0, time), mb = 0
+      const total = run.sec.reduce((a, b) => a + b)
+      const cells = [...roots[k].querySelectorAll('i')]
+      run.sec.forEach((sec, n) => {
+        const done = Math.min(1, left / sec)
+        left = Math.max(0, left - sec)
+        mb += run.mb[n] * done
+        for (let c = 0; c < COUNT; c++) cells[n * COUNT + c].className = c < Math.floor(done * COUNT + 1e-6) ? (c < run.solid ? 'new' : 'shared') : ''
+      })
+      roots[k].querySelector('.mb').innerHTML = `${Math.round(mb)}<small>MB</small>`
+      roots[k].querySelector('.time').textContent = `${Math.min(total, Math.max(0, time)).toFixed(1)} s`
+    })
+  }
+  const DURATION = Math.max(...RUNS.map((r) => r.sec.reduce((a, b) => a + b)))
+</script>

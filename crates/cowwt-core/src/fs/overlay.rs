@@ -5,6 +5,7 @@
 
 use crate::fs::write_atomic;
 use anyhow::{bail, Context, Result};
+use cowwt_git_shim::tr;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -46,7 +47,11 @@ impl Mount {
         let (upper, work) = (self.layer.join("upper"), self.layer.join("work"));
         for p in [&self.lower, &upper, &work] {
             if !option_safe(p) {
-                bail!("路径含有挂载选项分隔符，无法叠加: {}", p.display());
+                bail!(tr!(
+                    "路径含有挂载选项分隔符，无法叠加: {}",
+                    "the path contains a mount option separator and cannot be overlaid: {}",
+                    p.display()
+                ));
             }
         }
         for dir in [&upper, &work, &self.target] {
@@ -63,9 +68,13 @@ impl Mount {
             .arg(&self.target)
             .stdout(Stdio::null())
             .status()
-            .with_context(|| format!("无法执行 {PROGRAM}"))?;
+            .with_context(|| tr!("无法执行 {PROGRAM}", "cannot run {PROGRAM}"))?;
         if !status.success() {
-            bail!("{PROGRAM} 挂载失败: {}", self.target.display());
+            bail!(tr!(
+                "{PROGRAM} 挂载失败: {}",
+                "{PROGRAM} could not mount {}",
+                self.target.display()
+            ));
         }
         Ok(())
     }
@@ -99,10 +108,11 @@ impl Mount {
                 return Ok(());
             }
         }
-        bail!(
+        bail!(tr!(
             "无法卸载 {}，可能仍有进程在使用该目录",
+            "cannot unmount {}; a process may still be using it",
             self.target.display()
-        )
+        ))
     }
 }
 

@@ -36,6 +36,7 @@ Object.assign(env, {
   USERPROFILE: home,
   COWWT_HOME: data,
   GIT_CONFIG_NOSYSTEM: '1',
+  COWWT_LANG: 'zh',
   [pathKey]: [join(data, 'shims'), join(data, 'bin'), bin(prefix), env[pathKey]].join(delimiter),
 });
 writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n');

@@ -67,6 +67,7 @@ impl Sandbox {
             .env("COWWT_HOME", self.home.join(".cowwt"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("LC_ALL", "C")
+            .env("COWWT_LANG", "zh")
             // 进度提示是否出现取决于磁盘快慢，测试中统一关闭。
             .env("GIT_PROGRESS_DELAY", "1000")
             .env("PATH", self.path_with_shims())

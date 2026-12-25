@@ -13,6 +13,8 @@ use crate::git::repo::resolve_git_dir;
 use crate::git::{Git, Repo, Worktree};
 use crate::ui;
 use anyhow::{Context, Result};
+use cowwt_git_shim::lang::pick;
+use cowwt_git_shim::tr;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -82,16 +84,30 @@ fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>
     };
     if harvest {
         match baseline::refresh(repo, &cfg, Some(&tree.root)) {
-            Ok(b) => ui::note(&format!("已更新热基线（{}）", b.caches.join("、"))),
+            Ok(b) => ui::note(&tr!(
+                "已更新热基线（{}）",
+                "warm baseline updated ({})",
+                b.caches.join(pick("、", ", "))
+            )),
             Err(e) if warm == Some(true) => {
-                return Err(e.context("反哺热基线失败，工作区未删除"));
+                return Err(e.context(pick(
+                    "反哺热基线失败，工作区未删除",
+                    "could not update the warm baseline, so the worktree was not removed",
+                )));
             }
-            Err(e) => ui::detail(&format!("未更新热基线: {e:#}")),
+            Err(e) => ui::detail(&tr!(
+                "未更新热基线: {e:#}",
+                "warm baseline not updated: {e:#}"
+            )),
         }
     }
     let root = canonical(&tree.root);
-    release_overlays(repo, |m| canonical(&m.worktree) == root)
-        .context("缓存挂载仍在使用，工作区未删除")?;
+    release_overlays(repo, |m| canonical(&m.worktree) == root).with_context(|| {
+        pick(
+            "缓存挂载仍在使用，工作区未删除",
+            "cache mounts are still in use, so the worktree was not removed",
+        )
+    })?;
     Ok(())
 }
 
@@ -187,7 +203,10 @@ pub fn prune(git: &Git, args: &[OsString]) -> Result<Outcome> {
         if let Ok(repo) = Repo::from_user_context(git) {
             let freed = release_overlays(&repo, |m| !m.worktree.join(".git").exists())?;
             if freed > 0 {
-                ui::note(&format!("释放了 {freed} 处失效的缓存挂载"));
+                ui::note(&tr!(
+                    "释放了 {freed} 处失效的缓存挂载",
+                    "released {freed} stale cache mounts"
+                ));
             }
         }
     }
