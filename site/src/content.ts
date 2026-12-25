@@ -52,7 +52,7 @@ const zh = {
     rows: [
       ['macOS', 'APFS，整目录一次克隆', '正常检出，只拷贝 .env 之类的小文件'],
       ['Linux', 'Btrfs、开启 reflink 的 XFS、bcachefs', '同上，或用 fuse-overlayfs 共享缓存'],
-      ['Windows', 'ReFS、Dev Drive', 'NTFS 上正常检出，只拷贝小文件'],
+      ['Windows', 'ReFS、Dev Drive', '正常检出，只拷贝小文件'],
     ],
   },
   install: {
@@ -118,7 +118,7 @@ const en: Content = {
     rows: [
       ['macOS', 'APFS, a whole directory in one call', 'Normal checkout; copies only small files such as .env'],
       ['Linux', 'Btrfs, XFS with reflink, bcachefs', 'Same, or share caches through fuse-overlayfs'],
-      ['Windows', 'ReFS, Dev Drive', 'Normal checkout on NTFS; copies only small files'],
+      ['Windows', 'ReFS, Dev Drive', 'Normal checkout; copies only small files'],
     ],
   },
   install: {
