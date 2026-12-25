@@ -47,12 +47,12 @@ const zh = {
     note: '在一台 Apple 芯片 Mac 上，用 2 万个源码文件加 6 万个 node_modules 文件的合成仓库测得，磁盘占用为约数。接管之后，其他 git 命令每次大约多花 1.3 ms。',
   },
   platforms: {
-    title: ['能不能省，', '看文件系统。'],
-    head: ['系统', '支持写时复制的文件系统', '不支持时'],
+    title: ['能不能省，', '看磁盘格式。'],
+    head: ['系统', '能省空间的格式', '其他格式'],
     rows: [
-      ['macOS', 'APFS，整目录一次克隆', '正常检出，只拷贝 .env 之类的小文件'],
-      ['Linux', 'Btrfs、开启 reflink 的 XFS、bcachefs', '同上，或用 fuse-overlayfs 共享缓存'],
-      ['Windows', 'ReFS、Dev Drive', '正常检出，只拷贝小文件'],
+      ['macOS', 'APFS（默认格式）', '照常用，不省空间'],
+      ['Linux', 'Btrfs、bcachefs、XFS（开启 reflink）', '照常用，不省空间'],
+      ['Windows', 'Dev Drive、ReFS', '照常用，不省空间'],
     ],
   },
   install: {
@@ -114,11 +114,11 @@ const en: Content = {
   },
   platforms: {
     title: ['Savings depend on', 'your file system.'],
-    head: ['System', 'Copy-on-write file systems', 'Otherwise'],
+    head: ['System', 'Saves space on', 'Other file systems'],
     rows: [
-      ['macOS', 'APFS, a whole directory in one call', 'Normal checkout; copies only small files such as .env'],
-      ['Linux', 'Btrfs, XFS with reflink, bcachefs', 'Same, or share caches through fuse-overlayfs'],
-      ['Windows', 'ReFS, Dev Drive', 'Normal checkout; copies only small files'],
+      ['macOS', 'APFS (the default)', 'Works, no savings'],
+      ['Linux', 'Btrfs, bcachefs, XFS with reflink', 'Works, no savings'],
+      ['Windows', 'Dev Drive, ReFS', 'Works, no savings'],
     ],
   },
   install: {
