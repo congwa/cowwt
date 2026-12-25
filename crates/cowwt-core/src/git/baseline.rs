@@ -4,15 +4,22 @@
 //! 它不登记为 git worktree，因此不会出现在 `git worktree list` 里。
 
 use super::repo::Repo;
-use crate::fs::{remove_any, write_atomic};
+use crate::fs::write_atomic;
 use crate::lock::FileLock;
+use crate::txn;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// 当前的基线格式。旧格式没有核对过内容，还可能含有 `.env`，一律视为不存在。
+pub const FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Baseline {
+    #[serde(default)]
+    pub format: u32,
     pub generation: String,
     pub commit: String,
     /// 创建时间，Unix 秒。
@@ -25,7 +32,7 @@ impl Baseline {
     pub fn current(repo: &Repo) -> Option<Self> {
         let bytes = std::fs::read(state_file(repo)).ok()?;
         let me: Self = serde_json::from_slice(&bytes).ok()?;
-        me.tree(repo).is_dir().then_some(me)
+        (me.format == FORMAT && me.tree(repo).is_dir()).then_some(me)
     }
 
     pub fn dir(&self, repo: &Repo) -> PathBuf {
@@ -58,7 +65,7 @@ pub fn prune_generations(repo: &Repo, keep: Option<&str>, in_use: &[PathBuf]) {
         let kept = keep.is_some_and(|k| entry.file_name() == k)
             || in_use.iter().any(|p| p.starts_with(&path));
         if !kept {
-            let _ = remove_any(&path);
+            let _ = txn::discard_state(repo, &path);
         }
     }
 }
@@ -76,8 +83,9 @@ fn lock_file(repo: &Repo) -> PathBuf {
 }
 
 /// 作为克隆源读取基线期间持有，防止它被并发的刷新清理掉。
-pub fn read_lock(repo: &Repo) -> std::io::Result<FileLock> {
-    FileLock::shared(&lock_file(repo))
+/// 正在刷新时返回 `None`：刷新以后台优先级运行，不值得为它等待。
+pub fn read_lock(repo: &Repo) -> Option<FileLock> {
+    FileLock::within(&lock_file(repo), false, Duration::ZERO)
 }
 
 pub fn write_lock(repo: &Repo) -> std::io::Result<FileLock> {

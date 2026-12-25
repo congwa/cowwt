@@ -117,12 +117,20 @@ Explicit commands are available too. `cowwt` and `git cow` are equivalent:
 | `git cow add -b feat/pay` | Create a worktree; the path is optional |
 | `git cow add --strict …` / `--warm …` | Choose whether to bring caches along, for this run only |
 | `git cow remove --warm <path>` | Hand the caches over to the warm baseline before removing |
+| `git cow add --verify …` | Check the content of every file again after cloning |
 | `git cow compact --all` | Make existing worktrees share identical content with the main worktree |
+| `git cow recover list` / `restore` / `drop` | View, put back or delete files that cowwt kept |
 | `git cow baseline refresh` / `status` / `clear` | Manage the warm baseline |
 | `git cow stats` | Show the size of each worktree and how much of it is shared |
 | `git cow doctor` | Check the environment and explain why copy-on-write is not being used |
 
-`compact` replaces files, so run it when no program is reading or writing the target worktree.
+### Sharing after the fact
+
+`compact` runs at background priority by default and pauses while a worktree is being created. `--fast` uses normal priority, and `--dry-run` only shows how many files it would process and their size.
+
+You can run it while an editor or development server is open. Files in use are skipped and counted as "in use". On macOS, processes of other users and root are not visible, so stop them first if they are writing to the worktree (for example, a container running as root).
+
+If a program saves a file at the very moment it is processed, both versions are kept and the command exits with code 3. View them with `cowwt recover list` and put them back with `cowwt recover restore <id>`. If the original location already has a file, the kept one is placed next to it and nothing is overwritten.
 
 ### Warm baseline
 
@@ -141,7 +149,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 
 Content is brought along only if it matches `include` and is actually ignored by git. A `.worktreeinclude` file in the repository (`.gitignore` syntax) works too and is added to `include`.
 
-`.env` and `.env.local` are brought along by default. If you do not want secrets in every worktree, remove them from `include`.
+`.env` and `.env.local` are brought along by default, taken from the main worktree. Set `local_from = "current"` to take them from the worktree you run the command in. If you do not want secrets in every worktree, remove them from `include`.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -188,8 +196,10 @@ mise install
 ```
 
 ```bash
-cargo test --workspace
+cargo test --workspace --features cowwt-cli/checkpoints
 ```
+
+The `checkpoints` feature enables the pause points that the concurrency and crash tests need. Without it, those two test files are not compiled.
 
 Set `COWWT_TEST_DIR` to run the integration tests on a particular volume, such as Btrfs or a Dev Drive. For the design, see [docs/architecture.en.md](docs/architecture.en.md). For releases, see [docs/releasing.en.md](docs/releasing.en.md).
 

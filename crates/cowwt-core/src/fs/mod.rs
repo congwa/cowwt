@@ -1,8 +1,19 @@
 //! 跨平台写时复制引擎。
 //!
 //! 能力以真实探测为准：不根据文件系统名字猜测，而是试着克隆一个文件。
+//!
+//! 删除、改名与克隆的原语只在这一层以及 `txn`、`share` 内部使用，
+//! 其他模块由 clippy 的 `disallowed-methods` 挡住。
+#![allow(clippy::disallowed_methods)]
 
+pub mod bulk;
 mod extent;
+#[cfg(target_os = "macos")]
+pub mod holders;
+mod id;
+#[cfg(target_os = "macos")]
+pub mod meta;
+mod rename;
 mod stat;
 mod tree;
 
@@ -21,36 +32,53 @@ mod imp;
 
 pub mod overlay;
 
-pub use extent::first_extent;
+#[cfg(windows)]
+pub use imp::share_range;
+
+pub use extent::{extents, first_extent};
+pub use id::FileId;
+pub use rename::rename_new;
+#[cfg(target_os = "macos")]
+pub use rename::swap;
 pub use stat::{Kind, Stat};
-pub use tree::{clone_tree, copy_tree, scan_tree, TreeScan, TreeStats};
+pub(crate) use tree::copy_dir_attrs;
+pub use tree::{clone_tree, copy_tree, scan_tree, TreeScan};
 
 use cowwt_git_shim::lang::pick;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::SystemTime;
-
-/// 并发上限：克隆主要受元数据锁限制，线程再多只会互相等待。
-const MAX_THREADS: usize = 8;
-
-/// 克隆专用线程池。
-pub fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(cpus.min(MAX_THREADS))
-            .build()
-            .expect("cannot create the thread pool")
-    })
-}
 
 /// 以写时复制方式克隆单个文件或符号链接，保留 mtime 与权限。
 ///
 /// 目标必须不存在。文件系统不支持时返回错误，绝不静默退化为字节拷贝。
 pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     imp::clone_file(src, dst)
+}
+
+/// 从已打开的普通文件克隆，来源不会因为路径被替换而改变。
+pub fn clone_handle(src: &std::fs::File, dst: &Path) -> io::Result<()> {
+    imp::clone_handle(src, dst)
+}
+
+/// 打开普通文件读取；最后一级是链接时失败，不会读到别处。
+pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    {
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+    }
+    options.open(path)
 }
 
 /// 整个目录一次系统调用克隆。平台不支持时返回 `None`。
@@ -204,6 +232,14 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// 让已有的链接 `link` 改为指向 `target`。
+pub(crate) fn replace_link(link: &Path, target: &Path) -> io::Result<()> {
+    let fresh = unique_sibling(link);
+    make_link(link, target, &fresh)?;
+    remove_any(link)?;
+    std::fs::rename(&fresh, link)
+}
+
 /// 删除文件、链接或整个目录；不跟随链接，不存在视为成功。
 pub fn remove_any(path: &Path) -> io::Result<()> {
     let meta = match path.symlink_metadata() {
@@ -211,32 +247,36 @@ pub fn remove_any(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if meta.is_dir() {
-        return remove_tree(path);
-    }
-    std::fs::remove_file(path).or_else(|e| {
-        // Windows 的目录型链接要按目录删除。
-        if meta.file_type().is_symlink() {
-            std::fs::remove_dir(path)
-        } else {
-            Err(e)
+    let remove = || {
+        if meta.is_dir() {
+            return std::fs::remove_dir_all(path);
         }
-    })
-}
-
-/// 删除目录树；遇到只读目录（部分包管理器会这样设置）时放开权限重试。
-fn remove_tree(path: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(path) {
+        std::fs::remove_file(path).or_else(|e| {
+            // Windows 的目录型链接要按目录删除。
+            if meta.file_type().is_symlink() {
+                std::fs::remove_dir(path)
+            } else {
+                Err(e)
+            }
+        })
+    };
+    match remove() {
+        // 部分包管理器会把目录设为只读；文件也可能带有禁止删除的 ACL。
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            make_dirs_writable(path)?;
-            std::fs::remove_dir_all(path)
+            make_removable(path, &meta)?;
+            remove()
         }
         other => other,
     }
 }
 
-fn make_dirs_writable(dir: &Path) -> io::Result<()> {
-    let mut perm = std::fs::metadata(dir)?.permissions();
+fn make_removable(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    meta::clear_acl(path)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut perm = meta.permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -245,12 +285,10 @@ fn make_dirs_writable(dir: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     #[allow(clippy::permissions_set_readonly_false)]
     perm.set_readonly(false);
-    std::fs::set_permissions(dir, perm)?;
-    for entry in std::fs::read_dir(dir)? {
+    std::fs::set_permissions(path, perm)?;
+    for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            make_dirs_writable(&entry.path())?;
-        }
+        make_removable(&entry.path(), &entry.path().symlink_metadata()?)?;
     }
     Ok(())
 }

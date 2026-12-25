@@ -7,7 +7,8 @@ mod node_modules;
 mod venv;
 
 use crate::config::Relocate;
-use crate::fs::{canonical, make_link, remove_any, rewrite_preserving, TreeScan};
+use crate::fs::{canonical, replace_link, rewrite_preserving, TreeScan};
+use crate::txn;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -158,20 +159,23 @@ fn replace_path(text: &[u8], old: &[u8], new: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 一个刚克隆好的缓存目录。
+/// 一个刚克隆好、还在暂存区里的缓存目录。
+///
+/// 改写时它不在最终位置：读写文件用 `at`，写进文件的路径由 `mv` 按最终位置换算。
 pub struct Cache<'a> {
     /// 缓存在工作区里的相对路径。
     pub rel: &'a Path,
-    /// 新工作区里的缓存目录。
-    pub dst: &'a Path,
+    /// 缓存目录当前所在的位置。
+    pub at: &'a Path,
     pub scan: &'a TreeScan,
+    /// 从源工作区到新工作区最终位置的换算关系。
     pub mv: &'a Move,
 }
 
 impl Cache<'_> {
     /// 读取小型文本文件；二进制、过大或已消失的文件返回 `None`。
     fn text(&self, rel: &Path) -> Option<Vec<u8>> {
-        let path = self.dst.join(rel);
+        let path = self.at.join(rel);
         let meta = path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TEXT {
             return None;
@@ -185,8 +189,17 @@ impl Cache<'_> {
         let Some(new) = self.text(rel).and_then(|t| self.mv.rewrite(&t)) else {
             return Ok(false);
         };
-        rewrite_preserving(&self.dst.join(rel), &new)?;
+        self.write(rel, &new)?;
         Ok(true)
+    }
+
+    /// 写入新内容，保留修改时间与权限。
+    fn write(&self, rel: &Path, data: &[u8]) -> Result<()> {
+        Ok(rewrite_preserving(&self.at.join(rel), data)?)
+    }
+
+    fn remove(&self, rel: &Path) -> Result<()> {
+        txn::discard_staged(self.at, rel)
     }
 }
 
@@ -229,11 +242,7 @@ impl Relocator for Links {
             let Some(new) = cache.mv.retarget(target) else {
                 continue;
             };
-            let link = cache.dst.join(rel);
-            let fresh = crate::fs::unique_sibling(&link);
-            make_link(&link, &new, &fresh)?;
-            remove_any(&link)?;
-            std::fs::rename(&fresh, &link)?;
+            replace_link(&cache.at.join(rel), &new)?;
             changed += 1;
         }
         Ok(changed)

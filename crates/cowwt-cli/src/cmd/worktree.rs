@@ -2,13 +2,14 @@
 
 use crate::cli::{BaselineAction, CompactArgs, OverlayAction};
 use anyhow::{bail, Context, Result};
-use cowwt_core::config::{Config, Mode};
+use cowwt_core::config::Config;
 use cowwt_core::fs::{canonical, overlay};
 use cowwt_core::git::args::AddArgs;
 use cowwt_core::git::baseline::Baseline;
 use cowwt_core::git::cmd::succeeds;
 use cowwt_core::git::{Git, Repo};
-use cowwt_core::ops::add::{config_root, Outcome};
+use cowwt_core::ops::add::{config_root, Outcome, Overrides};
+use cowwt_core::ops::compact::{Options, Report};
 use cowwt_core::ops::{self, stats as usage};
 use cowwt_core::ui::human_bytes;
 use cowwt_git_shim::lang::pick;
@@ -16,7 +17,7 @@ use cowwt_git_shim::tr;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-fn open() -> Result<(Repo, Config)> {
+pub(super) fn open() -> Result<(Repo, Config)> {
     let git = Git::discover(&[])?;
     let repo = Repo::at(&git, &std::env::current_dir()?)?;
     let cfg = Config::load(config_root(&repo).as_deref());
@@ -25,7 +26,7 @@ fn open() -> Result<(Repo, Config)> {
 
 fn finish(git: &Git, outcome: Outcome, verb: &str, args: &[OsString]) -> Result<i32> {
     match outcome {
-        Outcome::Done(code) => Ok(code),
+        Outcome::Done(code) | Outcome::Failed(code) => Ok(code),
         Outcome::PassThrough => {
             let mut full: Vec<OsString> = vec!["worktree".into(), verb.into()];
             full.extend_from_slice(args);
@@ -40,7 +41,7 @@ fn finish(git: &Git, outcome: Outcome, verb: &str, args: &[OsString]) -> Result<
     }
 }
 
-pub fn add(args: &[OsString], mode: Option<Mode>) -> Result<i32> {
+pub fn add(args: &[OsString], overrides: Overrides) -> Result<i32> {
     let git = Git::discover(&[])?;
     let mut args = args.to_vec();
     if AddArgs::parse(&args).is_none() {
@@ -56,7 +57,7 @@ pub fn add(args: &[OsString], mode: Option<Mode>) -> Result<i32> {
             args.push(path.into());
         }
     }
-    let outcome = ops::add::run(&git, &args, mode)?;
+    let outcome = ops::add::run(&git, &args, overrides)?;
     finish(&git, outcome, "add", &args)
 }
 
@@ -142,27 +143,76 @@ pub fn compact(args: &CompactArgs) -> Result<i32> {
         vec![hit]
     };
     cowwt_core::interrupt::install();
-    let mut failed = false;
-    for tree in chosen {
-        match ops::compact::run(&repo, &cfg, tree, reference, !args.tracked_only) {
-            Ok(r) => println!(
-                "{}",
-                tr!(
-                    "{}: 新共享 {} 个文件（{}），原已共享 {} 个",
-                    "{}: {} files newly shared ({}), {} already shared",
-                    tree.root.display(),
-                    r.linked,
-                    human_bytes(r.saved),
-                    r.already_shared
-                )
-            ),
+    let options = Options {
+        caches: !args.tracked_only,
+        fast: args.fast,
+        dry_run: args.dry_run,
+    };
+    let (mut failed, mut conflicts) = (false, 0);
+    ops::compact::run(&repo, &cfg, reference, &chosen, options, |tree, result| {
+        let root = tree.root.display();
+        match result {
+            Ok(r) => {
+                println!("{root}: {}", describe(&r, args.dry_run));
+                for e in &r.errors {
+                    eprintln!("  {e}");
+                }
+                failed |= !r.errors.is_empty();
+                conflicts += r.conflicts;
+            }
             Err(e) => {
                 failed = true;
-                eprintln!("{}: {e:#}", tree.root.display());
+                eprintln!("{root}: {e:#}");
             }
         }
+    })?;
+    if conflicts > 0 {
+        eprintln!(
+            "{}",
+            tr!(
+                "{conflicts} 个文件在处理期间出现了两个版本：较新的留在原处，另一个已保留，运行 cowwt recover list 查看",
+                "{conflicts} files ended up with two versions while being processed. The newer one is in place and the other was kept; run cowwt recover list to see it"
+            )
+        );
     }
-    Ok(i32::from(failed))
+    Ok(match (failed, conflicts) {
+        (true, _) => 1,
+        (_, 0) => 0,
+        _ => EXIT_CONFLICTS,
+    })
+}
+
+/// 有文件进入保留区时的退出码。
+const EXIT_CONFLICTS: i32 = 3;
+
+fn describe(r: &Report, dry_run: bool) -> String {
+    let mut out = if dry_run {
+        let (files, bytes) = r.pending;
+        tr!(
+            "将比较 {files} 个文件（{}），已共享 {} 个",
+            "{files} files to compare ({}), {} already shared",
+            human_bytes(bytes),
+            r.already
+        )
+    } else {
+        tr!(
+            "新共享 {} 个文件（{}），原已共享 {} 个",
+            "{} files newly shared ({}), {} already shared",
+            r.shared,
+            human_bytes(r.saved),
+            r.already
+        )
+    };
+    let others = [
+        (r.different, pick("内容不同", "different")),
+        (r.busy, pick("使用中", "in use")),
+        (r.unsupported, pick("不支持", "unsupported")),
+        (r.conflicts, pick("冲突", "conflicts")),
+    ];
+    for (n, name) in others.into_iter().filter(|(n, _)| *n > 0) {
+        out += &tr!("，{name} {n} 个", ", {n} {name}");
+    }
+    out
 }
 
 pub fn baseline(action: BaselineAction) -> Result<i32> {

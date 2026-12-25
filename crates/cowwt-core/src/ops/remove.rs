@@ -5,13 +5,14 @@ use super::add::{config_root, filled_at, Outcome};
 use super::baseline;
 use super::populate::release_overlays;
 use crate::config::Config;
+use crate::evidence::store;
 use crate::fs::canonical;
 use crate::git::baseline::Baseline;
 use crate::git::cmd::{exit_code, run as run_cmd, succeeds};
 use crate::git::donor::{wanted, Donor};
 use crate::git::repo::resolve_git_dir;
 use crate::git::{Git, Repo, Worktree};
-use crate::ui;
+use crate::{txn, ui};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -22,6 +23,9 @@ use std::time::{Duration, SystemTime};
 /// `warm`：显式要求（或禁止）把缓存反哺给热基线；`None` 按配置和时机自动决定。
 pub fn run(git: &Git, args: &[OsString], warm: Option<bool>) -> Result<Outcome> {
     let repo = Repo::from_user_context(git).ok();
+    if let Some(repo) = &repo {
+        txn::tidy(repo);
+    }
     if let (Some(repo), Some((name, force))) = (&repo, parse(args)) {
         if let Some(tree) = resolve(repo, &git.effective_cwd()?, name) {
             before_removal(repo, &tree, force, warm)?;
@@ -36,6 +40,9 @@ pub fn run(git: &Git, args: &[OsString], warm: Option<bool>) -> Result<Outcome> 
         .args(["worktree", "remove"])
         .args(args)
         .status()?;
+    if let Some(repo) = &repo {
+        store::sweep(&repo.state_dir());
+    }
     Ok(Outcome::Done(exit_code(status)))
 }
 
@@ -201,6 +208,7 @@ pub fn prune(git: &Git, args: &[OsString]) -> Result<Outcome> {
     let dry_run = args.iter().any(|a| a == "-n" || a == "--dry-run");
     if status.success() && !dry_run {
         if let Ok(repo) = Repo::from_user_context(git) {
+            store::sweep(&repo.state_dir());
             let freed = release_overlays(&repo, |m| !m.worktree.join(".git").exists())?;
             if freed > 0 {
                 ui::note(&tr!(

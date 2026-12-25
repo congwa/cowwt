@@ -24,6 +24,16 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+pub fn clone_handle(src: &std::fs::File, dst: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let d = cstr(dst)?;
+    // SAFETY: 描述符有效，路径指针在调用期间指向 NUL 结尾字符串。
+    match unsafe { libc::fclonefileat(src.as_raw_fd(), libc::AT_FDCWD, d.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub fn clone_dir(src: &Path, dst: &Path) -> Option<io::Result<()>> {
     Some(clone_file(src, dst))
 }

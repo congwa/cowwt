@@ -26,6 +26,15 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.target }}
       - run: cargo +1.100.1 build --release --locked -p cowwt-cli --target ${{ matrix.target }}
+      - name: 确认不含测试用的暂停点
+        shell: bash
+        run: |
+          for file in target/${{ matrix.target }}/release/cowwt target/${{ matrix.target }}/release/cowwt.exe; do
+            if [ -f "$file" ] && grep -aq COWWT_CHECKPOINT "$file"; then
+              echo "$file 包含测试用的暂停点" >&2
+              exit 1
+            fi
+          done
       - name: 打包
         if: runner.os != 'Windows'
         run: |
@@ -47,11 +56,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          path: dist
           merge-multiple: true
-      - run: sha256sum cowwt-* > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" cowwt-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes
+      - name: 取出本版本的更新记录
+        run: awk -v head="## ${GITHUB_REF_NAME#v}" '$0 == head { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+      - run: cd dist && sha256sum cowwt-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/cowwt-* dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --notes-file notes.md --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
 

@@ -1,7 +1,10 @@
 //! 目录树级别的扫描与克隆。
 
-use super::{clone_dir_native, clone_file, copy_file, make_link, pool, remove_any, set_mtime};
-use rayon::prelude::*;
+use super::{
+    bulk, clone_dir_native, clone_file, copy_file, make_link, remove_any, set_mtime, FileId, Kind,
+};
+use crate::sched::{self, Channel};
+use anyhow::Result;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +13,10 @@ use std::path::{Path, PathBuf};
 pub struct TreeScan {
     pub dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
+    /// 与 `files` 一一对应。
+    pub ids: Vec<FileId>,
+    /// 与 `files` 一一对应的数据流标识，见 [`bulk::Found::stream`]。
+    pub streams: Vec<Option<u64>>,
     pub links: Vec<(PathBuf, PathBuf)>,
     /// 被排除规则命中的条目，以及 socket / FIFO 等特殊文件。
     pub skipped: Vec<PathBuf>,
@@ -17,19 +24,20 @@ pub struct TreeScan {
     pub skipped_dir: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TreeStats {
-    pub files: u64,
-}
-
 impl TreeScan {
-    fn absorb(mut self, other: Self) -> Self {
+    fn absorb(&mut self, other: Self) {
         self.dirs.extend(other.dirs);
         self.files.extend(other.files);
+        self.ids.extend(other.ids);
+        self.streams.extend(other.streams);
         self.links.extend(other.links);
         self.skipped.extend(other.skipped);
         self.skipped_dir |= other.skipped_dir;
-        self
+    }
+
+    /// 普通文件与链接的数量。
+    pub fn count(&self) -> u64 {
+        (self.files.len() + self.links.len()) as u64
     }
 }
 
@@ -41,64 +49,56 @@ fn ignore_missing(r: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// 并行扫描 `root`。`skip` 接收相对路径，返回 true 表示排除（目录则整棵排除）。
-pub fn scan_tree(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> io::Result<TreeScan> {
-    pool().install(|| scan_dir(root, Path::new(""), skip))
-}
-
-fn scan_dir(
-    root: &Path,
-    rel: &Path,
-    skip: &(dyn Fn(&Path) -> bool + Sync),
-) -> io::Result<TreeScan> {
-    let mut out = TreeScan::default();
-    let mut subdirs = Vec::new();
-    let entries = match std::fs::read_dir(root.join(rel)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty() => {
-            return Ok(out)
-        }
-        other => other?,
-    };
-    for entry in entries {
-        let entry = entry?;
-        let child = rel.join(entry.file_name());
-        let ft = entry.file_type()?;
-        if skip(&child) {
-            out.skipped_dir |= ft.is_dir();
-            out.skipped.push(child);
-        } else if ft.is_symlink() {
-            if let Ok(target) = std::fs::read_link(entry.path()) {
-                out.links.push((child, target));
+/// 扫描 `root`。`skip` 接收相对路径，返回 true 表示排除（目录则整棵排除）。
+pub fn scan_tree(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> Result<TreeScan> {
+    let parts = sched::walk(Channel::Read, vec![PathBuf::new()], |rel, more| {
+        let mut out = TreeScan::default();
+        let entries = match bulk::read_dir(&root.join(&rel)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty() => {
+                return Ok(out)
             }
-        } else if ft.is_dir() {
-            subdirs.push(child);
-        } else if ft.is_file() {
-            out.files.push(child);
-        } else {
-            out.skipped.push(child);
+            other => other?,
+        };
+        for entry in entries {
+            let child = rel.join(&entry.name);
+            let is_dir = entry.id.kind == Kind::Dir;
+            if skip(&child) {
+                out.skipped_dir |= is_dir;
+                out.skipped.push(child);
+                continue;
+            }
+            match entry.id.kind {
+                Kind::Symlink => {
+                    if let Ok(target) = std::fs::read_link(root.join(&child)) {
+                        out.links.push((child, target));
+                    }
+                }
+                Kind::Dir => {
+                    out.dirs.push(child.clone());
+                    more.push(child);
+                }
+                Kind::File { .. } => {
+                    out.files.push(child);
+                    out.ids.push(entry.id);
+                    out.streams.push(entry.stream);
+                }
+                Kind::Other => out.skipped.push(child),
+            }
         }
+        Ok(out)
+    })?;
+    let mut all = TreeScan::default();
+    for part in parts {
+        all.absorb(part);
     }
-    let nested = subdirs
-        .into_par_iter()
-        .map(|dir| {
-            let mut scan = TreeScan::default();
-            scan.dirs.push(dir.clone());
-            Ok(scan.absorb(scan_dir(root, &dir, skip)?))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    Ok(nested.into_iter().fold(out, TreeScan::absorb))
+    // 按字节排序时，父目录是子目录的前缀，总在前面。
+    all.dirs
+        .sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    Ok(all)
 }
 
-/// 以写时复制方式克隆整棵目录树。`dst` 必须不存在；失败时清理残留。
-pub fn clone_tree(src: &Path, dst: &Path, scan: &TreeScan) -> io::Result<TreeStats> {
-    let result = clone_tree_inner(src, dst, scan);
-    if result.is_err() {
-        let _ = remove_any(dst);
-    }
-    result
-}
-
-fn clone_tree_inner(src: &Path, dst: &Path, scan: &TreeScan) -> io::Result<TreeStats> {
+/// 以写时复制方式克隆整棵目录树。`dst` 必须不存在，且位于暂存区：失败时残留由调用方丢弃。
+pub fn clone_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
     // 被排除的目录可能很大（例如嵌套的 worktree），此时逐项克隆，不先复制再删除。
     if !scan.skipped_dir {
         if let Some(result) = clone_dir_native(src, dst) {
@@ -106,44 +106,30 @@ fn clone_tree_inner(src: &Path, dst: &Path, scan: &TreeScan) -> io::Result<TreeS
             for rel in &scan.skipped {
                 remove_any(&dst.join(rel))?;
             }
-            return Ok(stats(scan));
+            return Ok(());
         }
     }
-    materialize(src, dst, scan, clone_file)
+    materialize(src, dst, scan, Channel::Metadata, clone_file)
 }
 
-/// 普通字节拷贝整棵目录树，仅用于用户显式要求的场景。
-pub fn copy_tree(src: &Path, dst: &Path, scan: &TreeScan) -> io::Result<TreeStats> {
-    let result = materialize(src, dst, scan, copy_file);
-    if result.is_err() {
-        let _ = remove_any(dst);
-    }
-    result
-}
-
-fn stats(scan: &TreeScan) -> TreeStats {
-    TreeStats {
-        files: (scan.files.len() + scan.links.len()) as u64,
-    }
+/// 普通字节拷贝整棵目录树，仅用于用户显式要求的场景。对 `dst` 的要求同 [`clone_tree`]。
+pub fn copy_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
+    materialize(src, dst, scan, Channel::Read, copy_file)
 }
 
 fn materialize(
     src: &Path,
     dst: &Path,
     scan: &TreeScan,
+    channel: Channel,
     place: fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<TreeStats> {
+) -> Result<()> {
     std::fs::create_dir(dst)?;
     for rel in &scan.dirs {
         std::fs::create_dir(dst.join(rel))?;
     }
-    pool().install(|| {
-        scan.files.par_iter().try_for_each(|rel| {
-            if crate::interrupt::requested() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            ignore_missing(place(&src.join(rel), &dst.join(rel)))
-        })
+    sched::each(channel, scan.files.iter().collect(), |rel| {
+        Ok(ignore_missing(place(&src.join(rel), &dst.join(rel)))?)
     })?;
     for (rel, target) in &scan.links {
         ignore_missing(make_link(&src.join(rel), target, &dst.join(rel)))?;
@@ -158,7 +144,7 @@ fn materialize(
     {
         ignore_missing(copy_dir_attrs(&src.join(rel), &dst.join(rel)))?;
     }
-    Ok(stats(scan))
+    Ok(())
 }
 
 pub(crate) fn copy_dir_attrs(src: &Path, dst: &Path) -> io::Result<()> {

@@ -6,7 +6,7 @@ use cowwt_core::git::cmd::succeeds;
 use cowwt_core::git::hooks::SKIP_ENV;
 use cowwt_core::git::repo::resolve_git_dir;
 use cowwt_core::git::{Git, Repo};
-use cowwt_core::ops::add::{config_root, Outcome};
+use cowwt_core::ops::add::{config_root, Outcome, Overrides};
 use cowwt_core::ops::{add, fill, remove};
 use cowwt_core::ui;
 use cowwt_git_shim::lang::pick;
@@ -47,7 +47,7 @@ fn fill_here() {
         fill::run(&git, &std::env::current_dir()?)
     })();
     match result {
-        Ok(report) if !report.placed.is_empty() => ui::note(&report.summary()),
+        Ok(report) if !report.is_empty() => ui::note(&report.summary()),
         Ok(_) => {}
         Err(e) => ui::warn(&tr!(
             "未能带入缓存: {e:#}",
@@ -135,8 +135,15 @@ fn claude_create(cwd: &Path, name: &str) -> Result<PathBuf> {
         args.push(path.clone().into());
         args.push(base.into());
     }
-    let code = match add::run(&git, &args, None)? {
+    let failed = |code: i32| {
+        tr!(
+            "git worktree add 失败（退出码 {code}）",
+            "git worktree add failed (exit code {code})"
+        )
+    };
+    let code = match add::run(&git, &args, Overrides::default())? {
         Outcome::Done(code) => code,
+        Outcome::Failed(code) => bail!(failed(code)),
         Outcome::PassThrough => {
             let mut native = git.as_user();
             native.args(["worktree", "add"]).args(&args);
@@ -144,13 +151,7 @@ fn claude_create(cwd: &Path, name: &str) -> Result<PathBuf> {
         }
     };
     // hook 失败会让退出码非零，但只要工作区存在就仍然可用。
-    ensure!(
-        code == 0 || path.join(".git").exists(),
-        tr!(
-            "git worktree add 失败（退出码 {code}）",
-            "git worktree add failed (exit code {code})"
-        )
-    );
+    ensure!(code == 0 || path.join(".git").exists(), failed(code));
     Ok(path)
 }
 

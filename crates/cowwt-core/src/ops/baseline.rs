@@ -1,13 +1,21 @@
 //! 热基线的建立与反哺。
 
 use super::fill::worktree_roots;
-use super::populate::{overlays_in_use, place_caches, register_repo, CacheJob, Placement};
-use crate::config::{Config, Fallback};
-use crate::fs::{canonical, remove_any, unique_sibling};
-use crate::git::baseline::{generations, prune_generations, state_file, write_lock, Baseline};
+use super::populate::{
+    overlays_in_use, place_caches, register_repo, CacheJob, CacheReport, Dirs, Placement,
+};
+use crate::config::{Config, Fallback, Verify};
+use crate::evidence::Rules;
+use crate::fs::{canonical, unique_sibling};
+use crate::git::baseline::{
+    generations, prune_generations, state_file, write_lock, Baseline, FORMAT,
+};
 use crate::git::cmd::capture;
 use crate::git::donor::{self, Donor};
-use crate::git::{tracked, Repo};
+use crate::git::tracked::{self, Target};
+use crate::git::{Repo, Worktree};
+use crate::sched::{self, priority};
+use crate::txn::{self, Txn};
 use anyhow::{bail, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -15,10 +23,18 @@ use std::path::Path;
 use std::time::SystemTime;
 
 /// 用 `from`（缺省自动选择缓存最全的工作区）重建基线，源码固定在默认分支。
+/// 以后台优先级运行。
 pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
+    sched::set_jobs(cfg.jobs);
+    priority::background(|| refresh_now(repo, cfg, from))
+}
+
+fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
+    txn::tidy(repo);
+    let trees = repo.worktrees()?;
     let _lock = write_lock(repo)?;
     let seed = match from {
-        Some(path) => Some(worktree_donor(repo, path)?),
+        Some(path) => Some(worktree_donor(&trees, path)?),
         None => None,
     };
     let commit = repo
@@ -32,7 +48,7 @@ pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baselin
     let dir = unique_sibling(&generations(repo).join("gen"));
     let tree = dir.join("tree");
     std::fs::create_dir_all(&tree)?;
-    let result = build(repo, cfg, seed, &commit, &dir, &tree);
+    let result = build(repo, cfg, &trees, seed, &commit, &dir, &tree);
     match result {
         Ok(baseline) => {
             baseline.activate(repo, &overlays_in_use(repo))?;
@@ -40,15 +56,15 @@ pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baselin
             Ok(baseline)
         }
         Err(e) => {
-            let _ = remove_any(&dir);
+            let _ = txn::discard_state(repo, &dir);
             Err(e)
         }
     }
 }
 
-fn worktree_donor(repo: &Repo, path: &Path) -> Result<Donor> {
+fn worktree_donor(trees: &[Worktree], path: &Path) -> Result<Donor> {
     let wanted = canonical(path);
-    repo.worktrees()?
+    trees
         .iter()
         .filter_map(Donor::from_worktree)
         .find(|d| canonical(&d.root) == wanted)
@@ -64,6 +80,7 @@ fn worktree_donor(repo: &Repo, path: &Path) -> Result<Donor> {
 fn build(
     repo: &Repo,
     cfg: &Config,
+    trees: &[Worktree],
     seed: Option<Donor>,
     commit: &str,
     dir: &Path,
@@ -78,9 +95,9 @@ fn build(
     };
     let donor = match seed {
         Some(d) => Some(d),
-        None => donor::select(repo, commit, tree, &without_baseline, true, &[])
+        None => donor::select(repo, trees, commit, tree, &without_baseline, true)
             .map(|s| s.donor)
-            .or_else(|| largest_cache(repo, cfg)),
+            .or_else(|| largest_cache(trees, cfg)),
     };
     let donor = donor.with_context(|| {
         pick(
@@ -93,18 +110,36 @@ fn build(
         bail!(pick("该卷不支持写时复制，热基线会占用完整空间；如需在 Linux 上叠加共享，请设置 fallback = \"overlay\"", "this volume does not support copy-on-write, so a warm baseline would take up its full size. To share it through an overlay on Linux, set fallback = \"overlay\""));
     }
 
-    let changed = donor::changed_paths(repo, &donor.head, commit)
+    let changed = donor::changed_paths(repo, &[&donor.head], commit)
+        .pop()
+        .flatten()
         .with_context(|| pick("无法比较提交", "cannot compare the commits"))?;
     let mut scan = tracked::scan(git, &donor, repo.hash, &changed, &repo.state_dir())?;
+    let mut txn = Txn::beside(repo, tree)?;
     if can_clone && !donor.has_private_checkout_config() {
-        if let Err(e) = tracked::place(&mut scan, &donor.root, tree, &index) {
+        let placed = Rules::read(repo.git_cmd(), &repo.common_dir, &donor.root, scan.index())
+            .and_then(|rules| {
+                if rules.is_sparse() {
+                    return Ok(());
+                }
+                let target = Target {
+                    root: tree,
+                    git_dir: &repo.common_dir,
+                    index: &index,
+                    rules: &rules,
+                    verify_content: cfg.verify == Verify::Content,
+                };
+                let state = repo.state_dir();
+                tracked::place(git, &state, &mut scan, &donor.root, &mut txn, &target).map(drop)
+            });
+        if let Err(e) = placed {
             crate::interrupt::check()?;
             crate::ui::detail(&tr!(
                 "源码克隆未成功，改为正常检出: {e:#}",
                 "could not clone the source files, using a normal checkout: {e:#}"
             ));
-            remove_any(tree)?;
-            remove_any(&index)?;
+            txn::discard_state(repo, tree)?;
+            txn::discard_state(repo, &index)?;
             std::fs::create_dir(tree)?;
         }
     }
@@ -115,23 +150,29 @@ fn build(
         commit,
     ]))?;
 
-    let worktrees = worktree_roots(repo);
-    let report = place_caches(
-        &CacheJob {
-            src: &donor.root,
-            dst: tree,
-            unknown: scan.unknown(),
-            worktrees: &worktrees,
+    // 单个配置文件可能含有密钥，不长期留在隐藏目录里。
+    let mut report = CacheReport::default();
+    let job = CacheJob {
+        repo,
+        cfg,
+        dst: tree,
+        worktrees: &worktree_roots(trees),
+        dirs: Some(Dirs {
+            unknown: scan.unknown().to_vec(),
+            root: donor.root,
             placement: if can_clone {
                 Placement::Clone
             } else {
                 Placement::FullCopy
             },
-        },
-        cfg,
-        &mut git.detached(&repo.common_dir, tree, &index),
-    )?;
+        }),
+        local: None,
+    };
+    let mut check_ignore = git.detached(&repo.common_dir, tree, &index);
+    place_caches(&job, &mut txn, &mut check_ignore, &mut report)?;
+    txn.finish();
     Ok(Baseline {
+        format: FORMAT,
         generation: dir
             .file_name()
             .unwrap_or_default()
@@ -145,9 +186,8 @@ fn build(
     })
 }
 
-fn largest_cache(repo: &Repo, cfg: &Config) -> Option<Donor> {
-    repo.worktrees()
-        .ok()?
+fn largest_cache(trees: &[Worktree], cfg: &Config) -> Option<Donor> {
+    trees
         .iter()
         .filter_map(Donor::from_worktree)
         .max_by_key(|d| donor::cache_score(&d.root, cfg))
@@ -157,7 +197,7 @@ fn largest_cache(repo: &Repo, cfg: &Config) -> Option<Donor> {
 pub fn clear(repo: &Repo) -> Result<bool> {
     let _lock = write_lock(repo)?;
     let existed = Baseline::current(repo).is_some();
-    remove_any(&state_file(repo))?;
+    txn::discard_state(repo, &state_file(repo))?;
     prune_generations(repo, None, &overlays_in_use(repo));
     Ok(existed)
 }

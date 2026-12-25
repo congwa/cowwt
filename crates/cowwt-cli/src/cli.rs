@@ -27,6 +27,11 @@ enum Command {
     Prune(RawArgs),
     #[command(about = pick("让已有的 worktree 与主工作区共享相同内容，释放重复占用的空间", "Make existing worktrees share identical content with the main worktree to free up space"))]
     Compact(CompactArgs),
+    #[command(about = pick("查看或取回 cowwt 无法判断归属而保留的文件", "View or take back files that cowwt kept because it could not tell whose they were"))]
+    Recover {
+        #[command(subcommand)]
+        action: RecoverAction,
+    },
     #[command(about = pick("管理热基线", "Manage the warm baseline"))]
     Baseline {
         #[command(subcommand)]
@@ -70,6 +75,8 @@ struct AddArgs {
     strict: bool,
     #[arg(help = pick("同时带入忽略的缓存", "Bring ignored caches along"), long)]
     warm: bool,
+    #[arg(help = pick("克隆后再核对一次全部文件的内容", "Check the content of every file again after cloning"), long)]
+    verify: bool,
     #[command(flatten)]
     raw: RawArgs,
 }
@@ -99,6 +106,10 @@ pub struct CompactArgs {
     pub all: bool,
     #[arg(help = pick("只处理被跟踪的文件，跳过依赖与构建缓存", "Process tracked files only; skip dependencies and build caches"), long)]
     pub tracked_only: bool,
+    #[arg(help = pick("使用普通优先级，更快但会占用更多处理器", "Run at normal priority: faster, but takes more CPU from other programs"), long)]
+    pub fast: bool,
+    #[arg(help = pick("只显示将处理的文件数量与大小", "Only show how many files would be processed and their size"), long)]
+    pub dry_run: bool,
     #[arg(help = pick("要处理的 worktree，默认当前目录", "Worktree to process; defaults to the current directory"))]
     pub path: Option<PathBuf>,
 }
@@ -119,6 +130,24 @@ pub enum BaselineAction {
 }
 
 #[derive(Subcommand)]
+pub enum RecoverAction {
+    #[command(about = pick("列出保留的文件", "List the kept files"))]
+    List,
+    #[command(about = pick("放回原位置；原位置已有文件时放在它旁边，不覆盖", "Put the files back. If a file exists there now, the kept one is placed next to it"))]
+    Restore {
+        #[arg(help = pick("recover list 显示的编号", "The ID shown by recover list"))]
+        id: String,
+    },
+    #[command(about = pick("永久删除", "Delete permanently"))]
+    Drop {
+        #[arg(help = pick("recover list 显示的编号", "The ID shown by recover list"))]
+        id: String,
+        #[arg(help = pick("不询问，直接删除", "Delete without asking"), long, short)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum OverlayAction {
     #[command(about = pick("列出已登记的挂载", "List registered mounts"))]
     List,
@@ -130,6 +159,8 @@ pub enum OverlayAction {
 pub struct DoctorArgs {
     #[arg(help = pick("Windows：输出创建 Dev Drive 的步骤", "Windows: print the steps to create a Dev Drive"), long)]
     pub setup_devdrive: bool,
+    #[arg(help = pick("读取全部工作区，列出 git 认为没有改动、内容却不同的文件（只读）", "Read every worktree and list files that git considers unchanged although their content differs (read-only)"), long)]
+    pub verify_content: bool,
 }
 
 #[derive(Subcommand)]
@@ -159,13 +190,16 @@ pub fn run() -> i32 {
         Command::Setup(a) => cmd::setup::install(&a),
         Command::Uninstall => cmd::setup::uninstall(),
         Command::Add(a) => {
-            use cowwt_core::config::Mode;
-            let mode = match (a.strict, a.warm) {
-                (true, _) => Some(Mode::Strict),
-                (_, true) => Some(Mode::Warm),
-                _ => None,
+            use cowwt_core::config::{Mode, Verify};
+            let overrides = cowwt_core::ops::add::Overrides {
+                mode: match (a.strict, a.warm) {
+                    (true, _) => Some(Mode::Strict),
+                    (_, true) => Some(Mode::Warm),
+                    _ => None,
+                },
+                verify: a.verify.then_some(Verify::Content),
             };
-            cmd::worktree::add(&a.raw.args, mode)
+            cmd::worktree::add(&a.raw.args, overrides)
         }
         Command::Remove(a) => {
             let warm = (a.warm || a.no_warm).then_some(a.warm);
@@ -173,6 +207,7 @@ pub fn run() -> i32 {
         }
         Command::Prune(a) => cmd::worktree::prune(&a.args),
         Command::Compact(a) => cmd::worktree::compact(&a),
+        Command::Recover { action } => cmd::recover::run(&action),
         Command::Baseline { action } => cmd::worktree::baseline(action),
         Command::Overlay { action } => cmd::worktree::overlay(&action),
         Command::Stats => cmd::worktree::stats(),

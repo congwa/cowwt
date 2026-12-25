@@ -1,6 +1,7 @@
 //! git 索引的最小读写。
 //!
 //! 只做一件事：把已知内容正确的条目改成新文件的 stat，让 git 不必重新计算哈希。
+//! 用于新工作区时只保留缓存树扩展；用于已有工作区时在原字节上就地改写，扩展全部保留。
 //! 支持 v2 / v3 / v4 以及 SHA-1 / SHA-256。拆分索引与稀疏目录索引不在此处理，
 //! 由调用方先让 git 转换成完整索引。
 
@@ -9,7 +10,10 @@ use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use sha1::Digest;
+use std::io::Write;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const SIGNATURE: &[u8; 4] = b"DIRC";
 const HEADER_LEN: usize = 12;
@@ -32,6 +36,13 @@ pub enum HashKind {
 }
 
 impl HashKind {
+    /// 对象 ID：对“类型 长度\0内容”求摘要。
+    pub fn object_id(self, kind: &str, content: &[u8]) -> Vec<u8> {
+        let mut data = format!("{kind} {}\0", content.len()).into_bytes();
+        data.extend_from_slice(content);
+        self.digest(&data)
+    }
+
     fn len(self) -> usize {
         match self {
             Self::Sha1 => 20,
@@ -83,12 +94,9 @@ impl Entry {
             && (self.ino == 0 || self.ino == st.ino)
     }
 
-    /// 克隆结果是否仍对应该条目：克隆保留 mtime 与大小，不同则说明源文件中途被改过。
-    pub fn matches_clone(&self, st: &Stat) -> bool {
-        self.kind_matches(st.kind)
-            && self.size == st.size
-            && self.mtime.0 == st.mtime.0
-            && (self.mtime.1 == st.mtime.1 || self.mtime.1 == 0)
+    /// 普通的已合并条目，且磁盘上的类型与记录一致。
+    pub fn is_plain(&self, kind: Kind) -> bool {
+        self.plain && self.kind_matches(kind)
     }
 
     fn kind_matches(&self, kind: Kind) -> bool {
@@ -293,6 +301,18 @@ impl Index {
         }
     }
 
+    /// 就地改写后的完整文件内容：保留全部扩展，只重算结尾的校验和。
+    pub fn patched(&self) -> Vec<u8> {
+        let mut out = self.data.clone();
+        let body = out.len() - self.hash.len();
+        // `index.skipHash` 会把校验和写成全零，保持原样。
+        if out[body..].iter().any(|&b| b != 0) {
+            let digest = self.hash.digest(&out[..body]);
+            out[body..].copy_from_slice(&digest);
+        }
+        out
+    }
+
     fn put(&mut self, at: usize, value: u32) {
         self.data[at..at + 4].copy_from_slice(&value.to_be_bytes());
     }
@@ -310,6 +330,55 @@ impl Index {
     }
 }
 
+/// 按 git 的约定写入索引：独占创建 `<索引>.lock`，写完后改名。锁已存在时返回错误。
+///
+/// `mtime` 用于保留旧索引的写入时间：git 靠它判断哪些条目可能在写入索引的同一时刻
+/// 又被改动，改动它会让这些条目被误认为没有问题。
+#[allow(clippy::disallowed_methods)]
+pub fn replace_locked(
+    index: &Path,
+    make: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    mtime: Option<SystemTime>,
+) -> Result<bool> {
+    let mut name = index.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)
+        .with_context(|| {
+            pick(
+                "索引正在被其他 git 进程使用",
+                "the index is in use by another git process",
+            )
+        })?;
+    let result = (|| -> Result<bool> {
+        // 持锁之后才读取旧索引，否则可能覆盖别人刚写入的内容。
+        let Some(data) = make()? else {
+            return Ok(false);
+        };
+        file.write_all(&data)?;
+        if let Ok(meta) = index.metadata() {
+            file.set_permissions(meta.permissions())?;
+        }
+        if let Some(t) = mtime {
+            file.set_modified(t)?;
+        }
+        drop(file);
+        std::fs::rename(&lock, index)?;
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = std::fs::remove_file(&lock);
+    }
+    result
+}
+
+pub fn write_locked(index: &Path, data: &[u8]) -> Result<()> {
+    replace_locked(index, || Ok(Some(data.to_vec())), None).map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +388,41 @@ mod tests {
         assert_eq!(varint(&[0x05]).unwrap(), (5, 1));
         assert_eq!(varint(&[0x80, 0x00]).unwrap(), (128, 2));
         assert!(varint(&[0x80]).is_err());
+    }
+
+    #[test]
+    fn patching_keeps_extensions_and_a_skipped_checksum() {
+        let mut data = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+        data.extend([0; 24]);
+        data.extend(MODE_REGULAR.to_be_bytes());
+        data.extend([0; 12]);
+        data.extend([7; 20]);
+        data.extend(1u16.to_be_bytes());
+        data.extend(b"a\0");
+        data.extend(b"UNTR\0\0\0\x02xy");
+        let body = data.len();
+        for skip_hash in [false, true] {
+            let mut file = data.clone();
+            file.extend(if skip_hash { [0; 20] } else { [1; 20] });
+            let mut index = Index::parse(file, HashKind::Sha1).unwrap();
+            assert_eq!(index.entries[0].path, b"a");
+            let st = Stat {
+                ctime: (1, 2),
+                mtime: (3, 4),
+                dev: 5,
+                ino: 6,
+                uid: 7,
+                gid: 8,
+                size: 9,
+                kind: Kind::File { executable: false },
+            };
+            index.adopt(0, &st);
+            let out = index.patched();
+            assert_eq!(&out[body - 10..body], &data[body - 10..]);
+            assert_eq!(out[body..].iter().all(|&b| b == 0), skip_hash);
+            let back = Index::parse(out, HashKind::Sha1).unwrap();
+            assert!(back.entries[0].matches(&st, (10, 0)));
+        }
     }
 
     #[test]

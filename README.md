@@ -115,12 +115,20 @@ COWWT_BYPASS=1 git worktree add ../raw
 | `git cow add -b feat/pay` | 创建工作区，可省略路径 |
 | `git cow add --strict …` / `--warm …` | 单次指定是否带入缓存 |
 | `git cow remove --warm <路径>` | 删除前把缓存移交给热基线 |
+| `git cow add --verify …` | 克隆后再核对一次全部文件的内容 |
 | `git cow compact --all` | 让已有的工作区与主工作区共享相同内容 |
+| `git cow recover list` / `restore` / `drop` | 查看、放回或删除 cowwt 保留下来的文件 |
 | `git cow baseline refresh` / `status` / `clear` | 管理热基线 |
 | `git cow stats` | 查看各工作区的占用与共享情况 |
 | `git cow doctor` | 检查环境，说明为什么没有走写时复制 |
 
-`compact` 会替换文件，请在没有程序读写目标工作区时运行。
+### 事后共享
+
+`compact` 默认以后台优先级运行，有工作区正在创建时会暂停。`--fast` 用普通优先级，`--dry-run` 只显示将处理的数量与大小。
+
+编辑器或开发服务器开着时也可以运行，正在使用的文件会跳过并计入“使用中”。macOS 上看不到其他用户和 root 的进程，如果它们正在写入工作区（例如以 root 运行的容器），请先停下来。
+
+处理期间恰好有程序保存同一个文件时，两个版本都会保留，命令以退出码 3 结束。用 `cowwt recover list` 查看，`cowwt recover restore <编号>` 放回；原位置已有文件时放在旁边，不会覆盖。
 
 ### 热基线
 
@@ -139,7 +147,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 
 只有同时命中 `include`、并且确实被 git 忽略的内容才会被带入。仓库里的 `.worktreeinclude`（`.gitignore` 写法）同样有效，会追加到 `include`。
 
-默认会带入 `.env` 与 `.env.local`。如果不希望密钥出现在每个工作区里，请从 `include` 中去掉它们。
+默认会带入 `.env` 与 `.env.local`，它们取自主工作区；设置 `local_from = "current"` 则取自执行命令时所在的工作区。如果不希望密钥出现在每个工作区里，请从 `include` 中去掉它们。
 
 | 环境变量 | 作用 |
 | --- | --- |
@@ -186,8 +194,10 @@ mise install
 ```
 
 ```bash
-cargo test --workspace
+cargo test --workspace --features cowwt-cli/checkpoints
 ```
+
+`checkpoints` 特性启用并发与崩溃测试需要的暂停点，不加它时这两组测试不会编译。
 
 设置 `COWWT_TEST_DIR` 可以让集成测试在指定的卷上运行，例如 Btrfs 或 Dev Drive。设计说明见 [docs/architecture.md](docs/architecture.md)，发布流程见 [docs/releasing.md](docs/releasing.md)。
 

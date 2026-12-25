@@ -1,0 +1,10 @@
+# 删除、改名与克隆只允许在 `fs`、`txn`、`share`、`evidence` 内部使用。
+# 其他模块必须经过 `txn`：私有暂存、不覆盖安装、移出后再判定。
+disallowed-methods = [
+    { path = "std::fs::rename", reason = "用 txn 安装，不会覆盖别人的文件" },
+    { path = "std::fs::remove_file", reason = "用 txn 提供的删除接口" },
+    { path = "std::fs::remove_dir", reason = "用 txn 提供的删除接口" },
+    { path = "std::fs::remove_dir_all", reason = "用 txn 提供的删除接口" },
+    { path = "cowwt_core::fs::remove_any", reason = "用 txn 提供的删除接口" },
+    { path = "cowwt_core::fs::rename_new", reason = "用 txn 安装" },
+]

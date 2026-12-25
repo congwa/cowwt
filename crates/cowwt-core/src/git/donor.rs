@@ -1,15 +1,17 @@
 //! 选源：为新 worktree 挑选最合适的克隆来源。
 //!
-//! 源码和缓存始终来自同一个源。构建工具靠 mtime 判断新旧，
+//! 源码和目录型缓存始终来自同一个源。构建工具靠 mtime 判断新旧，
 //! 混用两个目录的文件会让它误以为旧产物仍然有效。
+//! `.env` 这类单个文件代表的是环境而不是构建产物，另行选源，见 [`local_root`]。
 
 use super::baseline::{self, Baseline};
-use super::cmd::{capture, Git};
+use super::cmd::{pipe, Git};
 use super::repo::{Repo, Worktree};
-use crate::config::Config;
+use crate::config::{Config, LocalFrom};
 use crate::fs::{can_clone, canonical};
 use crate::lock::FileLock;
 use crate::pattern::Match;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -17,8 +19,6 @@ use std::process::Command;
 const MAX_CANDIDATES: usize = 8;
 /// 探测缓存时向下查看的目录层数，覆盖常见的 monorepo 布局。
 const CACHE_PROBE_DEPTH: usize = 2;
-/// 目录型缓存远比单个配置文件有价值。
-const DIR_WEIGHT: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct Donor {
@@ -109,63 +109,52 @@ pub struct Selected {
     _lock: Option<FileLock>,
 }
 
-/// 为目标提交选源。`dst` 用来实测能否共享存储，`exclude` 中的目录不参与。
+/// 为目标提交选源。`dst` 用来实测能否共享存储，不会被选中；`trees` 是已经列出的工作区。
 pub fn select(
     repo: &Repo,
+    trees: &[Worktree],
     target: &str,
     dst: &Path,
     cfg: &Config,
     want_caches: bool,
-    exclude: &[PathBuf],
 ) -> Option<Selected> {
-    let excluded: Vec<PathBuf> = exclude
-        .iter()
-        .map(|p| p.as_path())
-        .chain([dst])
-        .map(canonical)
-        .collect();
     let mut lock = None;
     let mut candidates = Vec::new();
     if cfg.warm_baseline && Baseline::current(repo).is_some() {
-        lock = baseline::read_lock(repo).ok();
+        lock = baseline::read_lock(repo);
         // 加锁前后可能刚好切换了一代，重新读取。
         if let (Some(_), Some(b)) = (&lock, Baseline::current(repo)) {
             candidates.push(Donor::from_baseline(repo, &b));
         }
     }
-    let mut trees: Vec<Donor> = repo
-        .worktrees()
-        .ok()?
+    let excluded = canonical(dst);
+    let mut trees: Vec<Donor> = trees
         .iter()
         .filter_map(Donor::from_worktree)
-        .filter(|d| d.index.is_file() && !excluded.contains(&canonical(&d.root)))
+        .filter(|d| d.index.is_file() && canonical(&d.root) != excluded)
         .collect();
     // 稳定排序：与目标提交一致的在前，其余保持 git 的列出顺序（主工作区最先）。
     trees.sort_by_key(|d| d.head != target);
     candidates.extend(trees);
     candidates.truncate(MAX_CANDIDATES);
+    candidates.retain(|d| d.shares_storage_with(dst));
 
-    let mut best: Option<(usize, usize, Donor, Vec<Vec<u8>>)> = None;
-    for donor in candidates {
-        if !donor.shares_storage_with(dst) {
-            continue;
-        }
-        let Some(changed) = changed_paths(repo, &donor.head, target) else {
-            continue;
-        };
-        let caches = if want_caches {
-            cache_score(&donor.root, cfg)
-        } else {
-            0
-        };
-        let better = best.as_ref().is_none_or(|(c, n, ..)| {
-            (caches, std::cmp::Reverse(changed.len())) > (*c, std::cmp::Reverse(*n))
-        });
-        if better {
-            best = Some((caches, changed.len(), donor, changed));
-        }
-    }
-    let (_, _, donor, changed) = best?;
+    let heads: Vec<&str> = candidates.iter().map(|d| d.head.as_str()).collect();
+    let changed = changed_paths(repo, &heads, target);
+    let (_, _, donor, changed) = candidates
+        .into_iter()
+        .zip(changed)
+        .filter_map(|(donor, changed)| {
+            let changed = changed?;
+            let caches = if want_caches {
+                cache_score(&donor.root, cfg)
+            } else {
+                0
+            };
+            Some((caches, std::cmp::Reverse(changed.len()), donor, changed))
+        })
+        // 分数相同时取靠前的。
+        .reduce(|a, b| if (b.0, b.1) > (a.0, a.1) { b } else { a })?;
     Some(Selected {
         _lock: lock.filter(|_| donor.is_baseline()),
         donor,
@@ -173,30 +162,105 @@ pub fn select(
     })
 }
 
-/// 两个提交之间不同的路径；对象缺失（例如已被回收）时返回 `None`。
-pub fn changed_paths(repo: &Repo, from: &str, to: &str) -> Option<Vec<Vec<u8>>> {
-    if from == to {
-        return Some(Vec::new());
+/// 各个提交与 `target` 之间不同的路径；对象缺失（例如已被回收）的为 `None`。
+/// 无论有多少个提交，最多启动两个 git 进程。
+pub fn changed_paths(repo: &Repo, commits: &[&str], target: &str) -> Vec<Option<Vec<Vec<u8>>>> {
+    let mut known: HashMap<&str, Option<Vec<Vec<u8>>>> = HashMap::new();
+    known.insert(target, Some(Vec::new()));
+    let mut others: Vec<&str> = commits.iter().copied().filter(|c| *c != target).collect();
+    others.sort_unstable();
+    others.dedup();
+    if !others.is_empty() {
+        let lists = compare_trees(repo, &others, target).unwrap_or_default();
+        known.extend(lists.into_iter().map(|(c, list)| (c, Some(list))));
     }
-    let out = capture(repo.git_cmd().args([
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        "--no-renames",
-        from,
-        to,
-    ]))
-    .ok()?;
-    Some(
-        out.split(|&b| b == 0)
-            .filter(|p| !p.is_empty())
-            .map(<[u8]>::to_vec)
-            .collect(),
-    )
+    commits
+        .iter()
+        .map(|c| known.get(c).cloned().flatten())
+        .collect()
 }
 
-/// 粗略评估某个目录拥有多少可复用的缓存。
+type Changes<'a> = Vec<(&'a str, Vec<Vec<u8>>)>;
+
+fn compare_trees<'a>(
+    repo: &Repo,
+    commits: &[&'a str],
+    target: &str,
+) -> anyhow::Result<Changes<'a>> {
+    let input: String = commits
+        .iter()
+        .chain([&target])
+        .map(|c| format!("{c}^{{tree}}\n"))
+        .collect();
+    let out = pipe(
+        repo.git_cmd()
+            .args(["cat-file", "--batch-check=%(objectname)"]),
+        input.into_bytes(),
+        &[0],
+    )?;
+    let out = String::from_utf8_lossy(&out);
+    let trees: Vec<&str> = out.lines().collect();
+    let Some((goal, trees)) = trees.split_last().filter(|(g, _)| !g.contains(' ')) else {
+        return Ok(Vec::new());
+    };
+    // 缺失的对象输出为“名称 missing”。
+    let pairs: Vec<(&str, String)> = commits
+        .iter()
+        .zip(trees)
+        .filter(|(_, tree)| !tree.contains(' '))
+        .map(|(c, tree)| (*c, format!("{tree} {goal}\n")))
+        .collect();
+    let input: String = pairs.iter().map(|(_, line)| line.as_str()).collect();
+    let out = pipe(
+        repo.git_cmd().args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--stdin",
+        ]),
+        input.into_bytes(),
+        &[0],
+    )?;
+    // 每一对先原样输出查询行，随后是以 NUL 结尾的路径。
+    let mut rest = out.as_slice();
+    let mut lists = Vec::new();
+    for (i, (commit, line)) in pairs.iter().enumerate() {
+        rest = rest
+            .strip_prefix(line.as_bytes())
+            .ok_or_else(|| anyhow::anyhow!("unexpected output from git diff-tree"))?;
+        let next = pairs.get(i + 1).map(|(_, line)| line.as_bytes());
+        let mut list = Vec::new();
+        while !rest.is_empty() && !next.is_some_and(|n| rest.starts_with(n)) {
+            let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+            list.push(rest[..end].to_vec());
+            rest = rest.get(end + 1..).unwrap_or_default();
+        }
+        lists.push((*commit, list));
+    }
+    Ok(lists)
+}
+
+/// 单个文件形式的本地配置取自哪个工作区；没有合适的来源时不带入。
+pub fn local_root(repo: &Repo, trees: &[Worktree], cfg: &Config, dst: &Path) -> Option<PathBuf> {
+    let main = trees.first().filter(|w| !w.bare).map(|w| w.root.clone());
+    let current = || {
+        let here = canonical(&repo.git.effective_cwd().ok()?);
+        trees
+            .iter()
+            .filter(|w| !w.bare && here.starts_with(canonical(&w.root)))
+            .max_by_key(|w| w.root.as_os_str().len())
+            .map(|w| w.root.clone())
+    };
+    let root = match cfg.local_from {
+        LocalFrom::Main => main.or_else(current),
+        LocalFrom::Current => current().or(main),
+    }?;
+    (canonical(&root) != canonical(dst)).then_some(root)
+}
+
+/// 粗略评估某个工作区拥有多少可复用的缓存目录。
 pub fn cache_score(root: &Path, cfg: &Config) -> usize {
     fn visit(dir: &Path, rel: &str, depth: usize, cfg: &Config) -> usize {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -211,9 +275,12 @@ pub fn cache_score(root: &Path, cfg: &Config) -> usize {
                 format!("{rel}/{name}")
             };
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if !is_dir {
+                continue;
+            }
             if wanted(&child, cfg) {
-                score += if is_dir { DIR_WEIGHT } else { 1 };
-            } else if is_dir && depth > 0 && !name.starts_with('.') {
+                score += 1;
+            } else if depth > 0 && !name.starts_with('.') {
                 score += visit(&entry.path(), &child, depth - 1, cfg);
             }
         }

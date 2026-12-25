@@ -96,6 +96,36 @@ impl Sandbox {
         cmd.args(args).output().unwrap()
     }
 
+    /// 启动命令，在名为 `point` 的暂停点停住后返回。`program` 为 `git` 时经过 shim。
+    pub fn pause_at(&self, dir: &Path, program: &str, args: &[&str], point: &str) -> Paused {
+        let points = tempfile::tempdir_in(&self.root).unwrap();
+        std::fs::write(points.path().join(format!("{point}.hold")), "").unwrap();
+        let exe = match program {
+            "git" => self.shims().join(GIT),
+            _ => EXE.into(),
+        };
+        let mut cmd = Command::new(exe);
+        self.env(&mut cmd, dir);
+        let child = cmd
+            .args(args)
+            .env("COWWT_CHECKPOINT_DIR", points.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        Paused {
+            child,
+            point: point.into(),
+            points,
+        }
+        .wait()
+    }
+
+    /// cowwt 在仓库里的状态目录。
+    pub fn state(&self, repo: &Path) -> PathBuf {
+        repo.join(".git/cowwt")
+    }
+
     /// 新建带初始提交的仓库。
     pub fn repo(&self, name: &str) -> PathBuf {
         let dir = self.root.join(name);
@@ -155,6 +185,95 @@ impl Sandbox {
         write(&f, &"x".repeat(65536));
         cowwt_core::fs::can_clone(&f, &self.root)
     }
+}
+
+/// 停在暂停点的 cowwt。
+pub struct Paused {
+    child: std::process::Child,
+    point: String,
+    points: tempfile::TempDir,
+}
+
+impl Paused {
+    fn hold(&self) -> PathBuf {
+        self.points.path().join(format!("{}.hold", self.point))
+    }
+
+    fn wait(mut self) -> Self {
+        let reached = self.points.path().join(format!("{}.reached", self.point));
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !reached.exists() {
+            if self.child.try_wait().unwrap().is_some() {
+                let out = self.child.wait_with_output().unwrap();
+                panic!(
+                    "没有经过 {}:\n{}{}",
+                    self.point,
+                    text(&out.stdout),
+                    text(&out.stderr)
+                );
+            }
+            assert!(std::time::Instant::now() < limit, "没有到达 {}", self.point);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self
+    }
+
+    /// 继续执行，直到停在 `next`。
+    pub fn until(mut self, next: &str) -> Self {
+        std::fs::write(self.points.path().join(format!("{next}.hold")), "").unwrap();
+        std::fs::remove_file(self.hold()).unwrap();
+        self.point = next.into();
+        self.wait()
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn resume(self) -> Output {
+        std::fs::remove_file(self.hold()).unwrap();
+        self.child.wait_with_output().unwrap()
+    }
+
+    /// 强制终止（Unix 上为 `SIGKILL`），没有任何收尾机会。
+    pub fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+/// 改动文件的方式。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Edit {
+    /// 写新文件再改名，多数编辑器如此。
+    Replace,
+    /// 打开原文件写入。
+    InPlace,
+}
+
+/// 改成同样长度的新内容，并把 mtime 恢复原样：只看大小与 mtime 发现不了。
+pub fn sneak(path: &Path, how: Edit) -> String {
+    let mtime = path.metadata().unwrap().modified().unwrap();
+    let new = "X".repeat(path.metadata().unwrap().len() as usize);
+    let target = match how {
+        Edit::Replace => path.with_extension("saving"),
+        Edit::InPlace => path.to_path_buf(),
+    };
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&target)
+            .unwrap();
+        f.write_all(new.as_bytes()).unwrap();
+        f.set_modified(mtime).unwrap();
+    }
+    if how == Edit::Replace {
+        std::fs::rename(&target, path).unwrap();
+    }
+    new
 }
 
 /// 让索引写入时间与文件 mtime 拉开距离，避免落入“同一时刻可能被改动”的保守判断。
