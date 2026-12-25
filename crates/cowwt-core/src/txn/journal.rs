@@ -25,6 +25,11 @@ pub struct Header {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Event {
     Begin(Header),
+    /// 新工作区在 `.git/worktrees/` 下的登记及其标记。
+    Claimed {
+        dir: PathBuf,
+        token: String,
+    },
     /// 目标目录已经完整可用。
     Usable,
     /// 目标目录即将移入暂存区等待判定。
@@ -116,6 +121,13 @@ impl Abandoned {
         })?
     }
 
+    pub fn claimed(&self) -> Option<(&Path, &str)> {
+        self.events.iter().find_map(|e| match e {
+            Event::Claimed { dir, token } => Some((dir.as_path(), token.as_str())),
+            _ => None,
+        })
+    }
+
     /// 目标是新建的工作区，而且没有完成。
     pub fn unusable(&self) -> bool {
         !self
@@ -139,8 +151,11 @@ pub fn any(state_dir: &Path) -> bool {
     }
 }
 
-pub fn abandoned(state_dir: &Path) -> Vec<Abandoned> {
-    let mut out = Vec::new();
+/// 所属进程已经不在的日志，以及其中读不出内容的那些。
+///
+/// 日志是找到暂存区的唯一线索，读不懂也不能删除。
+pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<PathBuf>) {
+    let (mut out, mut broken) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(dir(state_dir))
         .into_iter()
         .flatten()
@@ -161,13 +176,17 @@ pub fn abandoned(state_dir: &Path) -> Vec<Abandoned> {
             continue;
         };
         // 加锁之前别的进程可能刚好处理完并删除了它。
-        let Some(text) = lock.read_to_string().ok().filter(|_| path.exists()) else {
+        if !path.exists() {
+            continue;
+        }
+        let Ok(text) = lock.read_to_string() else {
+            broken.push(path);
             continue;
         };
         // 最后一行可能只写了一半，说明对应的动作还没有开始。
         let mut events = text.lines().map_while(|l| serde_json::from_str(l).ok());
         let Some(Event::Begin(header)) = events.next() else {
-            let _ = std::fs::remove_file(&path);
+            broken.push(path);
             continue;
         };
         out.push(Abandoned {
@@ -178,5 +197,5 @@ pub fn abandoned(state_dir: &Path) -> Vec<Abandoned> {
             _lock: lock,
         });
     }
-    out
+    (out, broken)
 }

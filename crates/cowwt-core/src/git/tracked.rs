@@ -3,11 +3,11 @@
 use super::cmd::Git;
 use super::donor::Donor;
 use super::index::{HashKind, Index};
+use crate::checkpoint;
 use crate::evidence::{self, Item, Rules, Verdict, Workspace};
 use crate::fs::{bulk, clone_file, open_nofollow, unique_sibling, FileId, Kind, Stat};
 use crate::sched::{self, Channel};
-use crate::txn::{discard_staged, Installed, Txn};
-use crate::{checkpoint, ui};
+use crate::txn::discard_staged;
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -349,132 +349,120 @@ fn visit<'a>(
     Ok((out, below))
 }
 
-/// 目标工作区的情况，决定怎样核对与放置。
+/// 检出用的私有目录，以及决定怎样核对的信息。
 pub struct Target<'a> {
-    pub root: &'a Path,
-    /// 该工作区私有的 git 目录。
+    /// 已经存在的空目录，别人不知道它，之后由 git 补齐其余文件。
+    pub tree: &'a Path,
+    /// 目标工作区私有的 git 目录。
     pub git_dir: &'a Path,
     /// 要写入的索引文件。
     pub index: &'a Path,
+    /// 尚不存在的临时目录。
+    pub scratch: PathBuf,
     pub rules: &'a Rules,
     /// 克隆之后再全量核对一次内容。
     pub verify_content: bool,
 }
 
-/// 把有证据的文件放进目标工作区并生成对应的索引；返回实际采纳的条目。
+/// 把有证据的文件克隆进私有目录并生成对应的索引；返回采纳的文件数。
 pub fn place(
     git: &Git,
     state_dir: &Path,
     scan: &mut DonorScan,
     donor: &Path,
-    txn: &mut Txn,
     target: &Target,
-) -> Result<Vec<(PathBuf, FileId)>> {
-    let tree = txn.stage().join("tree");
-    std::fs::create_dir(&tree)?;
+) -> Result<usize> {
+    let tree = target.tree;
     let workspace = Workspace::new(
         git,
         target.git_dir,
-        txn.stage().join("attributes"),
+        target.scratch.clone(),
         &scan.index,
+        target.rules,
     );
     let trusted = vouched(scan, state_dir, donor, target.rules, &workspace)?;
     if trusted.is_empty() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     checkpoint::reach("add.scanned");
-    clone_into(scan, &trusted, donor, &tree)?;
+    clone_into(scan, &trusted, donor, tree)?;
     checkpoint::reach("add.cloned");
 
     let trusted = still_the_same(scan, trusted, donor)?;
-    let mut staged = inspect(scan, &trusted, &tree)?;
+    let mut staged = inspect(scan, &trusted, tree)?;
     if target.verify_content {
         let items = staged.iter().map(|(p, id)| scan.item(p, *id)).collect();
-        let verdicts = evidence::check(&tree, target.rules, &workspace, items)?;
+        let verdicts = evidence::check(tree, target.rules, &workspace, items)?;
         let mut verdicts = verdicts.into_iter();
         staged.retain(|_| verdicts.next() == Some(Verdict::Same));
     }
     let staged: HashMap<usize, FileId> = staged.iter().map(|(p, id)| (p.entry, *id)).collect();
-    // 没通过的不进入工作区，由 git 从头写出。
+    // 没通过的不留下，由 git 从头写出。
     let rejected: Vec<PathBuf> = scan
         .present()
         .filter(|(_, p)| !staged.contains_key(&p.entry))
         .map(|(f, p)| f.rel.join(&p.name))
         .collect();
     sched::each(Channel::Metadata, rejected, |rel| {
-        discard_staged(&tree, &rel)
+        discard_staged(tree, &rel)
     })?;
 
-    // 改名会更新顶层文件自身的 ctime，因此记下内容摘要用于安装后核对。
-    let mut top = HashMap::new();
-    for (_, p) in scan.present().filter(|(f, _)| f.rel.as_os_str().is_empty()) {
-        if staged.contains_key(&p.entry) {
-            top.insert(p.entry, digest(&tree.join(&p.name))?);
-        }
-    }
-    checkpoint::reach("add.installing");
-    let mut occupied = HashSet::new();
-    for entry in std::fs::read_dir(&tree)? {
-        let name = entry?.file_name();
-        if txn.install(&tree.join(&name), &target.root.join(&name))? == Installed::Occupied {
-            ui::detail(&tr!(
-                "{} 已存在，交给 git 处理",
-                "{} already exists, leaving it to git",
-                name.to_string_lossy()
-            ));
-            occupied.insert(name);
-        }
-    }
-    checkpoint::reach("add.installed");
-
-    let folders: Vec<&Folder> = scan
-        .folders
-        .iter()
-        .filter(|f| {
-            let first = f.rel.components().next();
-            !first.is_some_and(|c| occupied.contains(c.as_os_str()))
-        })
-        .collect();
-    let adopted = sched::map(Channel::Read, folders, |f| {
-        let at = target.root.join(&f.rel);
-        let now = identities(&at)?;
-        let mut out = Vec::new();
-        for p in &f.present {
-            let (Some(before), Some(now)) = (staged.get(&p.entry), now.get(&p.name)) else {
-                continue;
-            };
-            let kept = match top.get(&p.entry) {
-                None => before == now,
-                Some(content) => {
-                    let path = at.join(&p.name);
-                    !occupied.contains(&p.name)
-                        && before.same_object(now)
-                        && before.same_except_ctime(now)
-                        && digest(&path).is_ok_and(|d| d == *content)
-                        && FileId::read(&path).is_ok_and(|again| again == *now)
-                }
-            };
-            if kept {
-                out.push((p.entry, f.rel.join(&p.name), *now));
-            }
-        }
-        Ok(out)
-    })?;
-    let adopted: Vec<_> = adopted.into_iter().flatten().collect();
-
-    let mut slots = vec![None; scan.index.entries.len()];
-    for (entry, _, id) in &adopted {
-        slots[*entry] = Some(Stat::from(id));
-    }
-    for (i, slot) in slots.iter().enumerate() {
-        match slot {
-            Some(st) => scan.index.adopt(i, st),
+    for i in 0..scan.index.entries.len() {
+        match staged.get(&i) {
+            Some(id) => scan.index.adopt(i, &Stat::from(id)),
             None => scan.index.invalidate(i),
         }
     }
-    checkpoint::reach("add.indexing");
     super::index::write_locked(target.index, &scan.index.serialize())?;
-    Ok(adopted.into_iter().map(|(_, rel, id)| (rel, id)).collect())
+    Ok(staged.len())
+}
+
+/// 内容装入 `root` 之后更新索引：改过名的文件登记新的状态，已被别人改动的条目作废，
+/// 让 git 重新比较内容。`renamed` 是装入之前的身份与内容摘要。
+pub fn reconcile(
+    index: &mut Index,
+    root: &Path,
+    renamed: &HashMap<PathBuf, (FileId, u128)>,
+) -> Result<()> {
+    let tree = Dir::build(index);
+    let seed = vec![(PathBuf::new(), &tree)];
+    let updates = sched::walk(Channel::Read, seed, |(rel, dir): (PathBuf, &Dir), more| {
+        let mut out = Vec::new();
+        // 读不了的目录保持原有记录，git 自会检查。
+        for (name, now) in identities(&root.join(&rel)).unwrap_or_default() {
+            if now.kind == Kind::Dir {
+                more.extend(dir.dirs.get(&name).map(|sub| (rel.join(&name), sub)));
+                continue;
+            }
+            let Some(&i) = dir.files.get(&name) else {
+                continue;
+            };
+            let entry = &index.entries[i];
+            if !entry.is_plain(now.kind) || entry.records(&Stat::from(&now)) {
+                continue;
+            }
+            let path = root.join(&rel).join(&name);
+            // 摘要前后身份都没变，登记的状态才对应核对过的内容。
+            let same = renamed
+                .get(&rel.join(&name))
+                .is_some_and(|(before, content)| {
+                    entry.records(&Stat::from(before))
+                        && before.same_object(&now)
+                        && before.same_except_ctime(&now)
+                        && digest(&path).is_ok_and(|d| d == *content)
+                        && FileId::read(&path).is_ok_and(|again| again == now)
+                });
+            out.push((i, same.then(|| Stat::from(&now))));
+        }
+        Ok(out)
+    })?;
+    for (i, st) in updates.into_iter().flatten() {
+        match st {
+            Some(st) => index.adopt(i, &st),
+            None => index.invalidate(i),
+        }
+    }
+    Ok(())
 }
 
 /// 内容有证据、且在目标提交中按同样方式检出的条目。
@@ -517,7 +505,7 @@ fn clone_into(scan: &DonorScan, trusted: &HashSet<usize>, donor: &Path, tree: &P
         .iter()
         .map(|f| MERGE_DIRS && f.exact && f.present.iter().all(|p| trusted.contains(&p.entry)))
         .collect();
-    // 根目录要逐项安装到已经存在的目标里，不能整个克隆。
+    // 根目录已经存在，不能整个克隆。
     if let Some(&root) = at.get(Path::new("")) {
         whole[root] = false;
     }
@@ -622,7 +610,7 @@ fn inspect<'a>(
 }
 
 /// 文件内容或链接目标的摘要。
-fn digest(path: &Path) -> Result<u128> {
+pub fn digest(path: &Path) -> Result<u128> {
     use std::io::Read;
     if path.symlink_metadata()?.file_type().is_symlink() {
         let target = std::fs::read_link(path)?;

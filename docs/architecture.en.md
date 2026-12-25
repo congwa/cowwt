@@ -25,39 +25,40 @@ Pick a source: same volume, most complete caches, smallest diff to the target co
   ▼
 Check: find the source files whose content equals the target commit
   ▼
-Clone into a staging area next to the target, then confirm the source has not changed
+Clone into a private directory next to the target, then confirm the source has not changed
   ▼
-Install without overwriting; write index entries only for confirmed files
-  ▼
-git reset --hard                            Fill in the differences; output matches plain git
+Run git reset --hard in that directory      Fill in the differences; output matches plain git
   ▼
 Prepare caches: allowlist ∩ content the target worktree really ignores
                 → relocate absolute paths in the staging area
   ▼
-Once all are ready, install them together   From here on the worktree is complete
-without overwriting                         and is no longer rolled back
+Confirm the target was not moved,           Everything can be undone before this point;
+replaced or used                            nothing is rolled back after it
+  ▼
+Install source files, write the index and install caches, never overwriting
   ▼
 post-checkout hook                          Arguments, environment and exit code match plain git
 ```
 
-If cloning the source files fails, only the staging area is discarded and `git reset --hard` checks everything out from scratch.
+If cloning the source files fails, the private directory is emptied and `git reset --hard` checks everything out from scratch. If the parent directory is not writable and no private directory can be created, git checks out directly into the target, as plain git does.
 
-When the worktree is registered, a random marker is left in `.git/worktrees/<name>`; it is removed once creation succeeds. Others may reuse the path or the name, so rolling back trusts only this marker.
+**Only the directory this run created is written to.** Others may reuse the path or the name while a worktree is being created. If the target is nested in the main worktree and gets moved away, looking upwards from the old path even finds the main repository. So the target directory is opened right after registration, and a random marker is left in `.git/worktrees/<name>` until creation ends. From then on, writes go through the open directory and git commands are given the registration directory explicitly; nothing is looked up by path again. If the directory is moved or replaced, or someone has already staged or committed in it, writing stops and everything is left in place.
 
-If the checkout fails or an interrupt signal arrives, the directory is moved to the staging area, the marker is checked, and then each file is judged:
+During installation, directories with the same name are merged; files with the same name are left as they are and reported. Changes made after installation are never overwritten, and `git status` shows them.
+
+If the checkout fails or an interrupt arrives before installation starts, the target should contain only `.git` and the registration should have no index. Rolling back relies on that:
 
 | Situation | Action |
 | --- | --- |
-| The marker does not match: someone else has created a worktree at this path | Put it back and touch nothing |
-| Content that this run did not write, or files edited after the checkout finished | Put it back, keep the registration and list the files |
-| The checkout stopped halfway and a file is empty or has only its first part | It may be unfinished or edited: move it to the kept files, clean up the rest |
-| Anything else | Delete it and unregister it by its marker |
+| The marker does not match: the path now holds someone else's worktree | Touch nothing |
+| The directory has any file, or someone staged, committed or switched branches in it | Keep the directory, registration and index, and list the evidence |
+| Anything else | Delete the directory and unregister it by its marker |
 
 The branch is restored only if it still points to the commit this run wrote. If the target directory already existed, the same empty directory is left behind.
 
-The worktree is complete when caches start to be installed. An interrupt after that point does not roll back: the worktree is kept, the hook is skipped and the exit code is 130.
+If an interrupt arrives after installation has started, installation finishes and the worktree is kept; the hook is skipped and the exit code is 130.
 
-If the process is killed, its journal stays in `.git/cowwt/journal`. The next worktree command finishes the cleanup from it.
+If the process is killed, its journal stays in `.git/cowwt/journal`. The next worktree command finishes the cleanup from it. If the staging area cannot be read because of permissions or I/O errors, nothing is cleaned up and no permissions are changed: the journal is kept and reported until the problem is fixed.
 
 ## Sharing after the fact
 
@@ -69,7 +70,7 @@ If the process is killed, its journal stays in `.git/cowwt/journal`. The next wo
 | Windows ReFS | Opens the target exclusively, compares, then shares in place with block cloning; skips files other programs have open |
 | macOS | Prepares a replacement in the staging area and swaps it with the original, then checks who still has the old file open; swaps back if it is in use or has changed |
 
-Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt recover` to view them or put them back; cowwt never deletes them on its own. If a directory in there cannot be read, putting files back moves nothing; fix the permissions and try again.
+Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt recover` to view them or put them back; cowwt never deletes them on its own. If a directory in there cannot be read, or the original location is unknown, putting files back moves nothing; fix the problem and try again.
 
 On macOS, the git index must be updated for files that were swapped. Before that, the new content is checked once more, and cowwt waits until the second of its last change has passed: common builds of git compare times by the second, so updating too early would hide edits made within that second.
 

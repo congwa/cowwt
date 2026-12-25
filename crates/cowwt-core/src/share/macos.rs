@@ -12,7 +12,8 @@ use crate::git::Repo;
 use crate::sched::{self, Channel};
 use crate::txn::{recovered, Txn};
 use crate::{checkpoint, interrupt};
-use anyhow::Result;
+use anyhow::{Context, Result};
+use cowwt_git_shim::tr;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -156,9 +157,17 @@ fn settle(
     // 第一轮：无人持有且毫无变化的旧文件可以删除，其余换回。
     let first = sched::map(Channel::Metadata, batch.iter().collect(), |s| {
         let (staged, path) = (stage.join(s.slot.to_string()), root.join(&s.rel));
-        let Ok(now) = FileId::read(&staged) else {
+        let now = match FileId::read(&staged) {
+            Ok(now) => now,
             // 收尾时重复执行：这一个上次已经处理完。
-            return Ok(Some((Outcome::Busy, None)));
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some((Outcome::Busy, None)));
+            }
+            // 看不到不等于没有：它可能是唯一的一份内容，留到能读取时再判断。
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| tr!("无法读取 {}", "cannot read {}", staged.display()))
+            }
         };
         if now.same_object(&s.clone) {
             // 没有换成，或者已经换回，留给第二轮判定替换品能否删除。
@@ -292,8 +301,12 @@ pub fn settle_abandoned(
     batch: &[Swap],
 ) -> Result<usize> {
     // 重启后同一个卷的设备号可能不同。
-    let Ok(dev) = FileId::read(stage).map(|id| id.dev) else {
-        return Ok(0);
+    let dev = match FileId::read(stage) {
+        Ok(id) => id.dev,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(e).with_context(|| tr!("无法读取 {}", "cannot read {}", stage.display()))
+        }
     };
     let mut batch = batch.to_vec();
     for s in &mut batch {

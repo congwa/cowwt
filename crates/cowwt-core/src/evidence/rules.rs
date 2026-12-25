@@ -6,6 +6,7 @@ use crate::git::cmd::{capture, pipe};
 use crate::git::index::Index;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xxhash_rust::xxh3::Xxh3;
@@ -47,6 +48,23 @@ pub struct Rules {
     has_attributes: bool,
     /// LFS 可能只取回部分文件。
     partial_lfs: bool,
+    /// 用户级属性文件，已换算成绝对路径。
+    attributes_file: PathBuf,
+    /// 该属性文件就在工作区里面，内容取决于检出进行到哪一步。
+    inside: bool,
+}
+
+/// `path` 是否落在 `base` 里面，只看文字，不访问磁盘。
+fn is_inside(path: &Path, base: &Path) -> bool {
+    let mut parts = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => drop(parts.pop()),
+            std::path::Component::CurDir => {}
+            other => parts.push(other),
+        }
+    }
+    parts.starts_with(base)
 }
 
 fn truthy(value: &str) -> bool {
@@ -83,7 +101,15 @@ fn default_attributes_file(config: &HashMap<String, String>) -> PathBuf {
 
 impl Rules {
     /// `cmd` 必须处在目标工作区的上下文里，这样条件包含与私有配置都会计入。
-    pub fn read(mut cmd: Command, common_dir: &Path, root: &Path, index: &Index) -> Result<Self> {
+    /// `target` 是目标工作区的绝对路径：git 检出时在那里解析属性文件的相对路径。
+    /// `root` 是已有内容所在的目录。
+    pub fn read(
+        mut cmd: Command,
+        common_dir: &Path,
+        target: &Path,
+        root: &Path,
+        index: &Index,
+    ) -> Result<Self> {
         // 一次取回全部配置以及属性文件的位置，省去多个子进程。
         let out = capture(cmd.args(["var", "-l"]))?;
         let mut h = Xxh3::new();
@@ -105,7 +131,12 @@ impl Rules {
                 }
             }
         }
-        files.push(global.unwrap_or_else(|| default_attributes_file(&config)));
+        let global = global.unwrap_or_else(|| default_attributes_file(&config));
+        // 空值表示不使用任何文件。
+        let blank = global.as_os_str().is_empty();
+        let inside = !blank && global.is_relative() && is_inside(&target.join(&global), target);
+        let attributes_file = if blank { global } else { target.join(global) };
+        files.push(attributes_file.clone());
 
         let mut has_attributes = false;
         for file in &files {
@@ -149,7 +180,21 @@ impl Rules {
             drivers,
             has_attributes,
             partial_lfs,
+            attributes_file,
+            inside,
         })
+    }
+
+    /// 源文件是否无法代表检出结果，只能由 git 从头检出。
+    pub fn needs_checkout(&self) -> bool {
+        self.is_sparse() || self.inside
+    }
+
+    /// 在别的目录里执行 git 时，让它仍使用同一份用户级属性文件的 `-c` 选项。
+    pub fn attributes_option(&self) -> OsString {
+        let mut option = OsString::from("core.attributesFile=");
+        option.push(&self.attributes_file);
+        option
     }
 
     pub fn digest(&self) -> u128 {
@@ -292,6 +337,22 @@ mod tests {
             drivers,
             has_attributes: true,
             partial_lfs: false,
+            attributes_file: PathBuf::new(),
+            inside: false,
+        }
+    }
+
+    #[test]
+    fn paths_leading_out_of_the_worktree() {
+        let base = Path::new("/r/wt");
+        for (rel, want) in [
+            ("attrs", true),
+            ("a/../attrs", true),
+            ("../wt/attrs", true),
+            ("../attrs", false),
+            ("../wt2/attrs", false),
+        ] {
+            assert_eq!(is_inside(&base.join(rel), base), want, "{rel}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! 未收尾的事务与保留区。
 
 use crate::evidence::{self, Rules, Verdict, Workspace};
-use crate::fs::unique_sibling;
+use crate::fs::{canonical, unique_sibling};
 use crate::git::donor::Donor;
 use crate::git::tracked::{self, local_path};
 use crate::git::{Repo, Worktree};
@@ -29,11 +29,12 @@ pub fn silently_changed(repo: &Repo, tree: &Worktree) -> Result<Vec<PathBuf>> {
     let rules = Rules::read(
         repo.git.at(&tree.root),
         &repo.common_dir,
+        &canonical(&tree.root),
         &tree.root,
         scan.index(),
     )?;
     let scratch = unique_sibling(&state.join("audit"));
-    let workspace = Workspace::new(&repo.git, &git_dir, scratch.clone(), scan.index());
+    let workspace = Workspace::new(&repo.git, &git_dir, scratch.clone(), scan.index(), &rules);
     let items = scan.believed_clean();
     let paths: Vec<PathBuf> = items.iter().map(|i| local_path(&i.path)).collect();
     let verdicts = evidence::check(&tree.root, &rules, &workspace, items);

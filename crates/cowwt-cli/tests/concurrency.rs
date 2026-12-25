@@ -236,9 +236,12 @@ fn files_created_by_others_during_checkout_survive() {
     sneak(&wt.join("a.txt"), Edit::InPlace);
     ok(&run.resume());
     assert_eq!(read(&wt.join("src/m1/theirs.txt")), "theirs\n");
-    // 被跟踪的路径由 git reset 收口，与原生检出覆盖同名文件的结果一致。
-    assert_ne!(read(&wt.join("src/m2/f2.txt")), edited);
-    assert_matches_commit(&sb, &wt);
+    // 装入之后的改动属于用户，不会再被覆盖。
+    assert_eq!(read(&wt.join("src/m2/f2.txt")), edited);
+    assert_eq!(
+        sb.status(&wt),
+        " M a.txt\n M src/m2/f2.txt\n?? src/m1/theirs.txt\n"
+    );
 }
 
 #[test]
@@ -377,7 +380,7 @@ fn an_interrupted_creation_keeps_files_of_others() {
     let wt = sb.root.join("wt");
     for theirs in [false, true] {
         let args = ["worktree", "add", "-b", "doomed", "../wt"];
-        let run = sb.pause_at(&repo, "git", &args, "add.installed");
+        let run = sb.pause_at(&repo, "git", &args, "add.installing");
         if theirs {
             write(&wt.join("src/m1/mine.txt"), "keep\n");
         }
@@ -393,6 +396,15 @@ fn an_interrupted_creation_keeps_files_of_others() {
         }
         assert!(leftovers(&sb.root).is_empty());
     }
+
+    // 源码已经装入：创建视为完成，不再撤回。
+    let args = ["worktree", "add", "-b", "late", "../late"];
+    let run = sb.pause_at(&repo, "git", &args, "add.installed");
+    unsafe { libc::kill(run.id() as i32, libc::SIGINT) };
+    let out = run.resume();
+    assert_eq!(out.status.code(), Some(130), "{}", log(&out));
+    assert_eq!(sb.status(&sb.root.join("late")), "");
+    assert_matches_commit(&sb, &sb.root.join("late"));
 }
 
 #[cfg(unix)]

@@ -17,7 +17,17 @@ pub fn run(action: &RecoverAction) -> Result<i32> {
     match action {
         RecoverAction::List => {
             let kept = recover::list(&repo);
-            if kept.is_empty() {
+            // 没能收尾的操作里可能还有内容，不能说什么都没有。
+            let unfinished = recover::abandoned(&repo);
+            if unfinished > 0 {
+                println!(
+                    "{}",
+                    tr!(
+                        "还有 {unfinished} 个中断的操作没能收尾，其中可能有尚未列出的文件",
+                        "{unfinished} interrupted operations could not be finished and may hold files that are not listed"
+                    )
+                );
+            } else if kept.is_empty() {
                 println!("{}", pick("没有保留的文件", "No kept files"));
             }
             for k in &kept {
@@ -45,7 +55,17 @@ pub fn run(action: &RecoverAction) -> Result<i32> {
 }
 
 fn show(k: &Kept) {
-    println!("{}  {}", k.id, k.root.display());
+    match &k.root {
+        Some(root) => println!("{}  {}", k.id, root.display()),
+        None => println!(
+            "{}  {}",
+            k.id,
+            pick(
+                "原位置未知（info.json 无法读取或内容无效）",
+                "original location unknown (info.json is unreadable or invalid)"
+            )
+        ),
+    }
     for file in k.files.iter().take(LISTED) {
         println!("    {}", file.display());
     }

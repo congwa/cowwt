@@ -102,15 +102,18 @@ fn a_moved_worktree_stays_registered() {
     write(&sb.root.join("moved/save"), "mine\n");
     interrupt(&run);
     assert_eq!(run.resume().status.code(), Some(130));
-    assert_eq!(sb.status(&sb.root.join("moved")), "?? save\n");
+    let moved = sb.root.join("moved");
+    assert_eq!(read(&moved.join("save")), "mine\n");
+    ok(&sb.native(&moved, &["reset", "-q", "--hard"]));
+    assert_eq!(sb.status(&moved), "?? save\n");
     assert_eq!(registered(&sb, &repo), 2);
     assert!(has_branch(&sb, &repo, "doomed"));
     assert_tidy(&sb, &repo);
 }
 
-/// 检出完成之后的任何改动都是用户的，包括清空和截短。
+/// 目标里出现的任何文件都是用户的，包括空文件和与源码开头相同的文件。
 #[test]
-fn edits_after_checkout_are_never_taken_for_half_written_files() {
+fn files_in_the_target_are_never_taken_for_half_written_ones() {
     let sb = Sandbox::new();
     let repo = sb.repo("repo");
     let wt = sb.root.join("wt");
@@ -138,9 +141,9 @@ fn edits_after_checkout_are_never_taken_for_half_written_files() {
     assert_eq!(registered(&sb, &repo), 1);
 }
 
-/// 检出中途停止时，短了一截的文件分不清是 git 写的还是用户改的：清理，但留下副本。
+/// 检出失败时，目标里的文件只可能是别人写的，原地保留。
 #[test]
-fn ambiguous_files_are_kept_aside() {
+fn files_written_during_a_failed_checkout_stay_in_place() {
     let sb = Sandbox::new();
     let repo = sb.repo("repo");
     let wt = sb.root.join("wt");
@@ -155,17 +158,11 @@ fn ambiguous_files_are_kept_aside() {
     ok(&sb.native(&repo, &["config", "filter.bad.required", "true"]));
     let out = sb.git(&repo, &["worktree", "add", "-b", "doomed", "../wt"]);
     assert_eq!(out.status.code(), Some(128), "{}", log(&out));
-    assert!(!wt.exists());
-    assert_eq!(registered(&sb, &repo), 1);
-    let listed = text(&ok(&sb.cowwt(&repo, &["recover", "list"])).stdout);
-    assert!(
-        listed.contains("f1.txt") && listed.contains("f2.txt"),
-        "{listed}"
-    );
-    let id = listed.split_whitespace().next().unwrap();
-    ok(&sb.cowwt(&repo, &["recover", "restore", id]));
+    let said = text(&out.stderr);
+    assert!(said.contains("f1.txt") && said.contains("f2.txt"), "{said}");
     assert_eq!(read(&wt.join("src/m1/f1.txt")), "");
     assert_eq!(read(&wt.join("src/m2/f2.txt")), "file 2\n");
+    assert_eq!(registered(&sb, &repo), 2);
     assert_tidy(&sb, &repo);
 }
 
@@ -226,7 +223,7 @@ fn an_empty_target_directory_can_be_used_again() {
     assert!(!git_dir.join("cowwt-owner").exists(), "成功后不留标记");
 }
 
-/// 注销到一半被终止：标记相符的由下一个命令删掉，不属于自己的放回去。
+/// 注销到一半被终止：已经确认的由下一个命令删掉，还没有结论的放回去。
 #[test]
 fn half_removed_registrations_are_settled() {
     let sb = Sandbox::new();
@@ -235,11 +232,12 @@ fn half_removed_registrations_are_settled() {
         let at = format!("../{name}");
         ok(&sb.native(&repo, &["worktree", "add", "--detach", &at]));
         let from = repo.join(".git/worktrees").join(name);
-        let parked = sb.state(&repo).join("unregistered/token");
+        let holder = match name {
+            "mine" => "unregistered/token.doomed",
+            _ => "unregistered/token",
+        };
+        let parked = sb.state(&repo).join(holder);
         std::fs::create_dir_all(&parked).unwrap();
-        if name == "mine" {
-            write(&from.join("cowwt-owner"), "token");
-        }
         std::fs::rename(&from, parked.join(name)).unwrap();
     }
     ok(&sb.cowwt(&repo, &["recover", "list"]));
@@ -286,6 +284,48 @@ fn unreadable_directories_are_not_lost_by_recovery() {
     ok(&sb.cowwt(&repo, &["recover", "restore", &id]));
     assert_eq!(read(&wt.join("docs/myfile")), "mine\n");
     assert!(!recovered(&sb, &repo).join(&id).exists());
+}
+
+/// 不知道文件原来在哪里时，一个都不能动。
+#[test]
+fn restoring_needs_a_known_location() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let wt = sb.root.join("wt");
+    let dir = recovered(&sb, &repo).join("lost");
+    let info = dir.join("info.json");
+    let valid = format!("{{\"root\":{wt:?},\"keptAt\":1}}");
+    write(&dir.join("files/src/save.txt"), "keep\n");
+    let before = snapshot(&repo);
+    let set =
+        |mode| std::fs::set_permissions(&info, std::fs::Permissions::from_mode(mode)).unwrap();
+    for broken in [
+        "denied",
+        "{",
+        "{\"root\":\"\",\"keptAt\":1}",
+        "{\"root\":\"wt\",\"keptAt\":1}",
+    ] {
+        write(&info, if broken == "denied" { &valid } else { broken });
+        if broken == "denied" {
+            set(0o000);
+        }
+        let listed = text(&ok(&sb.cowwt(&repo, &["recover", "list"])).stdout);
+        assert!(listed.contains("原位置未知"), "{listed}");
+        assert!(listed.contains("save.txt"), "{listed}");
+        let out = sb.cowwt(&repo, &["recover", "restore", "lost"]);
+        assert!(!out.status.success(), "{broken}: {}", log(&out));
+        assert_eq!(read(&dir.join("files/src/save.txt")), "keep\n");
+        assert!(info.exists() && snapshot(&repo) == before, "{broken}");
+        set(0o644);
+    }
+    write(&info, &valid);
+    ok(&sb.cowwt(&repo, &["recover", "restore", "lost"]));
+    assert_eq!(read(&wt.join("src/save.txt")), "keep\n");
+    assert!(!dir.exists());
 }
 
 /// 去重途中，暂存区里可能是唯一一份新内容。

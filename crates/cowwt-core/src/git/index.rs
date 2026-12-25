@@ -81,6 +81,11 @@ impl Entry {
     ///
     /// 与 git 的判断一致，并额外要求 mtime 早于索引写入时间，排除“同一时刻被改动”的可能。
     pub fn matches(&self, st: &Stat, index_mtime: (u32, u32)) -> bool {
+        self.mtime < index_mtime && self.records(st)
+    }
+
+    /// 记录的正是这个文件此刻的状态。
+    pub fn records(&self, st: &Stat) -> bool {
         let same_time = |a: (u32, u32), b: (u32, u32)| {
             // 部分 git 构建不记录纳秒。
             a.0 == b.0 && (a.1 == b.1 || a.1 == 0)
@@ -88,7 +93,6 @@ impl Entry {
         self.plain
             && self.kind_matches(st.kind)
             && self.size == st.size
-            && self.mtime < index_mtime
             && same_time(self.mtime, st.mtime)
             && same_time(self.ctime, st.ctime)
             && (self.ino == 0 || self.ino == st.ino)

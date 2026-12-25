@@ -6,6 +6,7 @@
 //! 其他模块由 clippy 的 `disallowed-methods` 挡住。
 #![allow(clippy::disallowed_methods)]
 
+mod anchor;
 pub mod bulk;
 mod extent;
 #[cfg(target_os = "macos")]
@@ -35,6 +36,7 @@ pub mod overlay;
 #[cfg(windows)]
 pub use imp::share_range;
 
+pub use anchor::Anchor;
 pub use extent::{extents, first_extent};
 pub use id::FileId;
 pub use rename::rename_new;

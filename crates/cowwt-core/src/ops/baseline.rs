@@ -2,11 +2,12 @@
 
 use super::fill::worktree_roots;
 use super::populate::{
-    overlays_in_use, place_caches, register_repo, CacheJob, CacheReport, Dirs, Placement,
+    install_caches, overlays_in_use, prepare_caches, register_repo, CacheJob, CacheReport, Dirs,
+    Placement,
 };
 use crate::config::{Config, Fallback, Verify};
 use crate::evidence::Rules;
-use crate::fs::{canonical, unique_sibling};
+use crate::fs::{canonical, unique_sibling, Anchor};
 use crate::git::baseline::{
     generations, prune_generations, state_file, write_lock, Baseline, FORMAT,
 };
@@ -112,24 +113,27 @@ fn build(
     }
 
     let mut scan = tracked::scan(git, &donor, repo.hash, Some(commit), &repo.state_dir())?;
-    let mut txn = Txn::beside(repo, tree)?;
-    if can_clone && !donor.has_private_checkout_config() {
-        let placed = Rules::read(repo.git_cmd(), &repo.common_dir, &donor.root, scan.index())
-            .and_then(|rules| {
-                if rules.is_sparse() {
-                    return Ok(());
-                }
-                let target = Target {
-                    root: tree,
-                    git_dir: &repo.common_dir,
-                    index: &index,
-                    rules: &rules,
-                    verify_content: cfg.verify == Verify::Content,
-                };
-                let state = repo.state_dir();
-                tracked::place(git, &state, &mut scan, &donor.root, &mut txn, &target).map(drop)
-            });
-        if let Err(e) = placed {
+    let txn = Txn::beside(repo, tree)?;
+    // 基线不是工作区，属性文件的相对路径以来源工作区为准。
+    let home = canonical(&donor.root);
+    let rules = Rules::read(
+        repo.git_cmd(),
+        &repo.common_dir,
+        &home,
+        &donor.root,
+        scan.index(),
+    )?;
+    if can_clone && !donor.has_private_checkout_config() && !rules.needs_checkout() {
+        let target = Target {
+            tree,
+            git_dir: &repo.common_dir,
+            index: &index,
+            scratch: txn.stage().join("attributes"),
+            rules: &rules,
+            verify_content: cfg.verify == Verify::Content,
+        };
+        let state = repo.state_dir();
+        if let Err(e) = tracked::place(git, &state, &mut scan, &donor.root, &target) {
             crate::interrupt::check()?;
             crate::ui::detail(&tr!(
                 "源码克隆未成功，改为正常检出: {e:#}",
@@ -140,12 +144,9 @@ fn build(
             std::fs::create_dir(tree)?;
         }
     }
-    capture(git.detached(&repo.common_dir, tree, &index).args([
-        "read-tree",
-        "--reset",
-        "-u",
-        commit,
-    ]))?;
+    let mut checkout = git.detached(&repo.common_dir, tree, &index);
+    checkout.arg("-c").arg(rules.attributes_option());
+    capture(checkout.args(["read-tree", "--reset", "-u", commit]))?;
 
     // 单个配置文件可能含有密钥，不长期留在隐藏目录里。
     let mut report = CacheReport::default();
@@ -153,6 +154,7 @@ fn build(
         repo,
         cfg,
         dst: tree,
+        present: tree,
         worktrees: &worktree_roots(trees),
         dirs: Some(Dirs {
             unknown: scan.unknown().to_vec(),
@@ -166,7 +168,9 @@ fn build(
         local: None,
     };
     let mut check_ignore = git.detached(&repo.common_dir, tree, &index);
-    place_caches(&job, &mut txn, &mut check_ignore, &mut report)?;
+    let ready = prepare_caches(&job, txn.stage(), &mut check_ignore)?;
+    crate::interrupt::check()?;
+    install_caches(&job, ready, &Anchor::open(tree)?, &mut report)?;
     txn.finish();
     Ok(Baseline {
         format: FORMAT,

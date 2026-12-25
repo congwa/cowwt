@@ -48,6 +48,7 @@ fn killed_while_creating() {
         "add.caching",
         "add.cache-cloned",
         "add.cache-installing",
+        "add.cache-installed",
     ]
     .into_iter()
     .enumerate()
@@ -60,7 +61,11 @@ fn killed_while_creating() {
         let next = format!("../next{i}");
         let out = sb.git(&repo, &["worktree", "add", "--detach", &next]);
         let said = text(&ok(&out).stderr);
-        let usable = point.starts_with("add.cach");
+        let usable = point.starts_with("add.cache-install");
+        let git_dir = repo.join(format!(".git/worktrees/wt{i}"));
+        for left in ["index.lock", "cowwt-index", "cowwt-owner"] {
+            assert!(!git_dir.join(left).exists(), "{point}: {left}");
+        }
         assert_eq!(said.contains("被强制终止"), !usable, "{point}: {said}");
         assert_tidy(&sb, &repo, point);
         assert_eq!(sb.status(&sb.root.join(&next[3..])), "", "{point}");
@@ -145,6 +150,102 @@ fn killed_while_compacting() {
         assert!(said.contains("新共享 0 个文件"), "{point}: {said}");
         assert!(said.contains("原已共享 39 个"), "{point}: {said}");
     }
+}
+
+#[cfg(unix)]
+fn allow(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// 暂存区里可能是唯一的一份内容。读不到它时什么都不能删，修好权限之后还能取回。
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unreadable_stage_is_never_discarded() {
+    use std::io::Write;
+    let sb = Sandbox::new();
+    if !sb.supports_cow() || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let repo = sb.repo("repo");
+    ok(&sb.native(&repo, &["worktree", "add", "--detach", "../wt"]));
+    settle();
+    let wt = sb.root.join("wt");
+    let path = wt.join("src/m1/f1.txt");
+    let mut old = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let args = ["compact", "--fast", wt.to_str().unwrap()];
+    let run = sb.pause_at(&repo, "cowwt", &args, "compact.swapped");
+    old.write_all(b"the only copy\n").unwrap();
+    drop(old);
+    run.kill();
+    let txn = sb.state(&repo).join("txn");
+    let stage = txn.join(&strangers(&txn, &[])[0]);
+    allow(&stage, 0o000);
+    for _ in 0..2 {
+        let out = ok(&sb.cowwt(&repo, &["recover", "list"])).clone();
+        let said = text(&out.stdout) + &text(&out.stderr);
+        assert!(said.contains("没能收尾"), "{said}");
+        assert!(!said.contains("没有保留的文件"), "{said}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = stage.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0, "不能自行放宽权限");
+    }
+    let out = sb.cowwt(&sb.root, &["uninstall"]);
+    assert_eq!(out.status.code(), Some(1));
+    allow(&stage, 0o755);
+    ok(&sb.cowwt(&repo, &["recover", "list"]));
+    assert!(read(&path).ends_with("the only copy\n"));
+    assert_tidy(&sb, &repo, "unreadable stage");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_quarantine_is_never_discarded() {
+    let sb = Sandbox::new();
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let repo = sb.repo("repo");
+    let wt = sb.root.join("wt");
+    let args = ["worktree", "add", "--detach", "../wt"];
+    let run = sb.pause_at(&repo, "git", &args, "add.caching");
+    write(&wt.join("mine.txt"), "keep\n");
+    unsafe { libc::kill(run.id() as i32, libc::SIGINT) };
+    run.until("rollback.quarantined").kill();
+    let name = strangers(&sb.root, &[])
+        .into_iter()
+        .find(|n| n.starts_with(".cowwt-") && !n.ends_with("-tree"))
+        .unwrap();
+    let stage = sb.root.join(name);
+    allow(&stage, 0o000);
+    let out = ok(&sb.cowwt(&repo, &["recover", "list"])).clone();
+    let said = text(&out.stdout) + &text(&out.stderr);
+    assert!(said.contains("没能收尾"), "{said}");
+    allow(&stage, 0o755);
+    ok(&sb.cowwt(&repo, &["recover", "list"]));
+    assert_eq!(read(&wt.join("mine.txt")), "keep\n");
+    assert_tidy(&sb, &repo, "unreadable quarantine");
+}
+
+/// 日志是找到暂存区的唯一线索，读不懂也不能删除。
+#[test]
+fn a_damaged_journal_is_reported_and_kept() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    ok(&sb.git(&repo, &["worktree", "add", "--detach", "../wt"]));
+    let journal = sb.state(&repo).join("journal/dead");
+    write(&journal, "{\"Beg");
+    let out = ok(&sb.cowwt(&repo, &["recover", "list"])).clone();
+    assert!(text(&out.stderr).contains(".cowwt-dead"));
+    assert_eq!(read(&journal), "{\"Beg");
+    assert_eq!(
+        sb.cowwt(&sb.root, &["uninstall"]).status.code(),
+        Some(1),
+        "还有没收尾的操作"
+    );
 }
 
 /// 交换之后被终止，期间用户又改动了文件：两种改动都不能丢。

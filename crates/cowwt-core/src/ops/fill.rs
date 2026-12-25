@@ -1,13 +1,16 @@
 //! 只补齐缓存：用于已经由原生 git 检出好的工作区（post-checkout 兜底、编辑器的初始化脚本）。
 
 use super::add::{config_root, mark_filled};
-use super::populate::{place_caches, sources, CacheJob, CacheReport};
+use super::populate::{install_caches, prepare_caches, sources, CacheJob, CacheReport};
 use crate::config::{Config, Mode};
-use crate::fs::canonical;
+use crate::fs::{canonical, Anchor};
+use crate::git::repo::resolve_git_dir;
 use crate::git::{donor, tracked, Git, Repo, Worktree};
 use crate::sched::{self, quota};
 use crate::txn::{self, Txn};
-use anyhow::Result;
+use crate::{interrupt, ui};
+use anyhow::{Context, Result};
+use cowwt_git_shim::lang::pick;
 use std::path::{Path, PathBuf};
 
 pub fn worktree_roots(trees: &[Worktree]) -> Vec<PathBuf> {
@@ -24,6 +27,9 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         return Ok(report);
     }
     let dst = canonical(worktree);
+    // 之后只认这个目录与它的登记，不再按路径重新查找。
+    let target = Anchor::open(&dst)?;
+    let git_dir = canonical(&resolve_git_dir(&dst).context("no .git in the worktree")?);
     let trees = repo.worktrees()?;
     let is_main = |i: usize| i == 0 && !trees[0].bare;
     let Some(head) = trees
@@ -55,12 +61,23 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         repo: &repo,
         cfg: &cfg,
         dst: &dst,
+        present: &dst,
         worktrees: &worktree_roots(&trees),
         dirs,
         local,
     };
-    place_caches(&job, &mut txn, &mut git.at(&dst), &mut report)?;
+    let mut check_ignore = git.detached(&git_dir, &dst, &git_dir.join("index"));
+    let ready = prepare_caches(&job, txn.stage(), &mut check_ignore)?;
+    interrupt::check()?;
+    let complete = install_caches(&job, ready, &target, &mut report)?;
     txn.finish();
-    mark_filled(&dst);
+    if complete {
+        mark_filled(&git_dir);
+    } else {
+        ui::warn(pick(
+            "工作区在此期间被移走，没有带入其余缓存",
+            "the worktree was moved in the meantime, so the remaining caches were not brought along",
+        ));
+    }
     Ok(report)
 }

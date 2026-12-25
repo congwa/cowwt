@@ -3,7 +3,7 @@
 //! 每一项都先在暂存区里做完（克隆、确认源没有变化、改正路径），再不覆盖地装到最终位置。
 
 use crate::config::{Config, Fallback};
-use crate::fs::{self, overlay, scan_tree, unique_sibling, write_atomic, FileId, TreeScan};
+use crate::fs::{self, overlay, scan_tree, unique_sibling, write_atomic, Anchor, FileId, TreeScan};
 use crate::git::baseline::Baseline;
 use crate::git::cmd::pipe;
 use crate::git::donor::{local_root, wanted, Donor};
@@ -12,7 +12,7 @@ use crate::git::{Git, Repo, Worktree};
 use crate::lock::{self, FileLock};
 use crate::pattern::Match;
 use crate::relocate::{relocate, Cache, Move};
-use crate::txn::{self, Installed, Txn};
+use crate::txn::{self, Installed};
 use crate::{checkpoint, interrupt, ui};
 use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
@@ -34,8 +34,6 @@ pub struct CacheReport {
     pub local: Vec<String>,
     pub local_root: Option<PathBuf>,
     pub files: u64,
-    /// 已经开始向目标装入。此时工作区已经完整，不能再回滚。
-    pub committed: bool,
 }
 
 impl CacheReport {
@@ -207,6 +205,8 @@ pub struct CacheJob<'a> {
     pub repo: &'a Repo,
     pub cfg: &'a Config,
     pub dst: &'a Path,
+    /// 源码所在的目录，与其中已有内容重名的缓存不带入。
+    pub present: &'a Path,
     /// 需要避开的其他 worktree 根目录。
     pub worktrees: &'a [PathBuf],
     pub dirs: Option<Dirs>,
@@ -214,7 +214,7 @@ pub struct CacheJob<'a> {
 }
 
 /// 已在暂存区里准备好、可以直接装入的一项。
-struct Ready {
+pub struct Ready {
     rel: PathBuf,
     count: u64,
     how: How,
@@ -227,16 +227,12 @@ enum How {
     Mount(TreeScan),
 }
 
-/// 把命中白名单的忽略内容带到目标工作区。单项失败只影响该项。
-///
-/// 全部准备好之后才一起装入，中途取消时目标里还没有任何缓存。装入从 `report.committed`
-/// 开始，只剩改名，不再响应中断：别的程序随时可能改动已经装入的内容，从此不能再撤回。
-pub fn place_caches(
+/// 在暂存区里备好命中白名单的忽略内容，不触碰目标工作区。单项失败只影响该项。
+pub fn prepare_caches(
     job: &CacheJob,
-    txn: &mut Txn,
+    stage: &Path,
     check_ignore: &mut Command,
-    report: &mut CacheReport,
-) -> Result<()> {
+) -> Result<Vec<Ready>> {
     let mut items = Vec::new();
     if let Some(d) = &job.dirs {
         let found = candidates(&d.root, &d.unknown, job.cfg);
@@ -250,11 +246,11 @@ pub fn place_caches(
     let mut ready = Vec::new();
     for (n, item) in keep_ignored(check_ignore, items)?.into_iter().enumerate() {
         interrupt::check()?;
-        if job.dst.join(&item.rel).symlink_metadata().is_ok() {
+        if job.present.join(&item.rel).symlink_metadata().is_ok() {
             occupied(&item.rel);
             continue;
         }
-        let staged = txn.stage().join(format!("cache-{n}"));
+        let staged = stage.join(format!("cache-{n}"));
         let done = if item.is_dir {
             prepare_dir(job, &item.rel, staged)
         } else {
@@ -265,17 +261,27 @@ pub fn place_caches(
             Err(e) => failed(&item.rel, &e)?,
         }
     }
+    Ok(ready)
+}
 
-    interrupt::check()?;
+/// 把备好的内容装入目标目录。只剩改名，不响应中断：别的程序随时可能改动已经装入的内容，
+/// 不能再撤回。缓存里写的是目标原来的路径，目录一旦不在那里就停下，返回 `false`。
+pub fn install_caches(
+    job: &CacheJob,
+    ready: Vec<Ready>,
+    target: &Anchor,
+    report: &mut CacheReport,
+) -> Result<bool> {
     let _shield = interrupt::shield();
-    report.committed = true;
     for item in ready {
         checkpoint::reach("add.cache-installing");
+        if !target.in_place() {
+            return Ok(false);
+        }
         let name = slashed(&item.rel);
-        let dst = job.dst.join(&item.rel);
         let is_file = matches!(&item.how, How::Install(at) if !at.is_dir() || at.is_symlink());
         let installed = match item.how {
-            How::Install(staged) => txn.install(&staged, &dst),
+            How::Install(staged) => txn::install_at(target, &staged, &item.rel),
             How::Mount(scan) => mount_dir(job, &item.rel, &scan),
         };
         match installed {
@@ -293,7 +299,7 @@ pub fn place_caches(
         }
         checkpoint::reach("add.cache-installed");
     }
-    Ok(())
+    Ok(target.in_place())
 }
 
 fn occupied(rel: &Path) {

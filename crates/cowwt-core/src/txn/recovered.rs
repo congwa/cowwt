@@ -25,7 +25,8 @@ struct Info {
 #[derive(Debug)]
 pub struct Kept {
     pub id: String,
-    pub root: PathBuf,
+    /// 文件原来所在的工作区；记录读不出来时为 `None`，此时不能放回。
+    pub root: Option<PathBuf>,
     pub kept_at: u64,
     /// 相对 `root` 的路径。
     pub files: Vec<PathBuf>,
@@ -139,7 +140,11 @@ pub fn list(repo: &Repo) -> Vec<Kept> {
         files.sort();
         out.push(Kept {
             id: entry.file_name().to_string_lossy().into_owned(),
-            root: info.as_ref().map(|i| i.root.clone()).unwrap_or_default(),
+            // 相对路径会让文件落进当前目录，与读不出来一样处理。
+            root: info
+                .as_ref()
+                .map(|i| i.root.clone())
+                .filter(|r| r.is_absolute()),
             kept_at: info.map_or(0, |i| i.kept_at),
             files,
             unreadable,
@@ -170,11 +175,19 @@ pub fn restore(repo: &Repo, id: &str) -> Result<Vec<PathBuf>> {
             at.display()
         ));
     }
+    let root = kept.root.with_context(|| {
+        tr!(
+            "无法从 {} 得知这些文件原来的位置，没有放回任何文件；修正它之后再试，或直接从 {} 中取回",
+            "cannot tell from {} where these files belong, so nothing was restored; fix it and try again, or take them from {}",
+            dir.join(INFO).display(),
+            dir.join(FILES).display()
+        )
+    })?;
     let mut out = Vec::new();
     for rel in &kept.files {
         let from = dir.join(FILES).join(rel);
-        let mut to = kept.root.join(rel);
-        std::fs::create_dir_all(to.parent().unwrap_or(&kept.root))?;
+        let mut to = root.join(rel);
+        std::fs::create_dir_all(to.parent().unwrap_or(&root))?;
         if to.symlink_metadata().is_ok() {
             let name = to.file_name().unwrap_or_default().to_string_lossy();
             to = to.with_file_name(format!("{name}.recovered-{id}"));

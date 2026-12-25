@@ -453,3 +453,45 @@ fn symlinks_disabled() {
     ok(&sb.native(&repo, &["config", "core.symlinks", "false"]));
     check(&[], "config");
 }
+
+/// git 在目标工作区里解析属性文件的相对路径。
+#[test]
+fn relative_attributes_file() {
+    for rule in ["*.txt eol=crlf\n", "*.txt working-tree-encoding=UTF-16\n"] {
+        for place in ["../attrs", "../deep/../attrs", "attrs", "/attrs"] {
+            let sb = Sandbox::new();
+            let repo = sb.repo("repo");
+            std::fs::create_dir(sb.root.join("deep")).unwrap();
+            let value = match place {
+                "/attrs" => sb.root.join("attrs").display().to_string(),
+                _ => place.to_owned(),
+            };
+            write(&sb.root.join("attrs"), rule);
+            if place == "attrs" {
+                write(&repo.join("attrs"), rule);
+                sb.commit(&repo, "attrs");
+            }
+            ok(&sb.native(&repo, &["config", "core.attributesFile", &value]));
+            ok(&sb.native(&repo, &["worktree", "add", "--detach", "../native"]));
+            let want = snapshot(&sb.root.join("native"));
+            // 第二轮时，前一轮留下的核对记录与热基线都已经存在。
+            for (i, verify) in [false, true, false, true].into_iter().enumerate() {
+                let path = format!("../fast{i}");
+                let mut args = vec!["add", "--detach", &path];
+                if verify {
+                    args.insert(1, "--verify");
+                }
+                ok(&sb.cowwt(&repo, &args));
+                let wt = sb.root.join(format!("fast{i}"));
+                assert!(
+                    snapshot(&wt) == want,
+                    "{rule:?} {place} verify {verify} 第 {i} 次"
+                );
+                if i == 1 && sb.supports_cow() {
+                    // 源头换成按这份规则检出的工作区。
+                    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+                }
+            }
+        }
+    }
+}

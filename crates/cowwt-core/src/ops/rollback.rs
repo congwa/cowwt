@@ -1,25 +1,20 @@
 //! 创建失败或中断时撤销一切，同时保证不删除别人放进来的内容。
 //!
-//! 先把目录移出原位置，再判断里面有没有不属于本次操作的内容；有就原样放回。
+//! 只在向目标装入内容之前使用：此时目标里只应有 git 写下的 `.git`，登记里也没有索引。
+//! 出现任何别的东西都说明有人已经在使用这个工作区，整个保留。
 
-use super::populate::CacheReport;
-use crate::evidence::{self, Class, Item, Rules, Verdict, Workspace};
-use crate::fs::{copy_dir_attrs, scan_tree, FileId};
-use crate::git::cmd::{capture, pipe};
-use crate::git::index::Index;
-use crate::git::tracked::local_path;
+use crate::fs::{canonical, copy_dir_attrs};
 use crate::git::{Repo, Worktree};
 use crate::txn::refs::{Before, Undone};
 use crate::txn::registration::Registration;
-use crate::txn::{self, recovered, Txn};
+use crate::txn::{self, Txn};
 use crate::{checkpoint, interrupt, ui};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// 提示中最多逐个列出的文件数。
+/// 提示中最多逐个列出的条目数。
 const LISTED: usize = 20;
 
 pub struct Rollback<'a> {
@@ -32,130 +27,157 @@ pub struct Rollback<'a> {
     pub keep_dir: bool,
 }
 
-/// 本次操作装进目标目录的内容。
+/// 说明有人用过这个工作区的内容。
 #[derive(Default)]
-pub struct Manifest {
-    pub adopted: HashMap<PathBuf, FileId>,
-    /// git 已经成功写完全部文件，此后不会再有写到一半的。
-    pub checked_out: bool,
-    pub caches: CacheReport,
+struct Foreign {
+    /// 相对工作区的路径。
+    files: Vec<PathBuf>,
+    /// 相对该工作区 git 目录的路径。
+    git: Vec<PathBuf>,
 }
 
-/// 目录中不能确定属于本次操作的内容，路径相对目录本身。
-#[derive(Default)]
-struct Strange {
-    /// 确定不是本次操作写入的，整个目录都要保留。
-    foreign: Vec<PathBuf>,
-    /// 可能是 git 写到一半的，也可能是用户清空或截短的。
-    doubtful: Vec<PathBuf>,
+impl Foreign {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.git.is_empty()
+    }
 }
 
 impl Rollback<'_> {
-    /// `mine` 是本次创建的登记；没能取得时无法证明归属，什么都不动。
-    pub fn run(
-        self,
-        created: &Worktree,
-        mine: Option<&Registration>,
-        txn: Option<Txn>,
-        manifest: &Manifest,
-    ) {
+    /// 返回是否已经恢复原状。
+    pub fn run(self, created: &Worktree, mine: &Registration, txn: Option<Txn>) -> bool {
         let _shield = interrupt::shield();
         ui::detail(pick(
             "回滚未完成的工作区",
             "rolling back the unfinished worktree",
         ));
-        if let Err(e) = self.undo(created, mine, txn, manifest) {
+        self.undo(created, mine, txn).unwrap_or_else(|e| {
             ui::warn(&tr!(
                 "未能清理 {0}，已保留: {e:#}",
                 "could not clean up {0}, so it was kept: {e:#}",
                 created.root.display()
             ));
-        }
+            false
+        })
     }
 
-    fn undo(
-        &self,
-        created: &Worktree,
-        mine: Option<&Registration>,
-        txn: Option<Txn>,
-        manifest: &Manifest,
-    ) -> Result<()> {
+    fn undo(&self, created: &Worktree, mine: &Registration, txn: Option<Txn>) -> Result<bool> {
         let dst = &created.root;
-        let mine = mine.with_context(|| {
-            pick(
-                "无法确认它是不是本次创建的",
-                "cannot tell whether this command created it",
-            )
-        })?;
         let mut txn = match txn {
             Some(txn) => txn,
             None => Txn::beside(self.repo, dst)?,
         };
-        let commit = created.head.as_deref().unwrap_or_default();
-        // 目录已被别人删除时，只需要注销登记。
-        if let Some(old) = txn.quarantine(dst)? {
-            checkpoint::reach("rollback.quarantined");
-            // 原来的工作区可能已被删除，路径上是别人新建的。
-            if !mine.owns(&old, dst) {
-                let at = txn::put_back(self.repo, txn.id(), &old, dst)?;
+        let not_ours = |at: &Path| {
+            ui::warn(&tr!(
+                "{} 已不是本次创建的工作区，保持现状",
+                "{} is no longer the worktree this command created, so it was left as it is",
+                at.display()
+            ));
+        };
+        // 已经换成别人的，就连片刻也不要移动它。
+        if txn::exists(dst)? && !mine.owns(dst, dst) {
+            not_ours(dst);
+            txn.finish();
+            self.undo_branch(created)?;
+            return Ok(false);
+        }
+        let Some(old) = txn.quarantine(dst)? else {
+            // 目录已被别人删除或移走。登记还在原处时一并注销。
+            let gone = !mine.is_ours();
+            let used = self.unregister(mine, || Ok(()))?;
+            txn.finish();
+            if gone || !used.is_empty() {
                 ui::warn(&tr!(
-                    "{} 已不是本次创建的工作区，保持现状",
-                    "{} is no longer the worktree this command created, so it was left as it is",
-                    at.display()
+                    "{} 在创建期间被移走或删除，保持现状",
+                    "{} was moved or removed in the meantime, so it was left as it is",
+                    dst.display()
                 ));
-                return Ok(());
             }
-            // 判断不了就当作有外部内容，放回原处。
-            let strange = strange_files(self.repo, commit, &old, txn.stage(), manifest);
-            if !matches!(&strange, Ok(s) if s.foreign.is_empty()) {
-                let at = txn::put_back(self.repo, txn.id(), &old, dst)?;
-                if at != *dst {
-                    // 原位置已被别人占用，登记指向的不再是这个目录。
-                    self.unregister(mine);
-                }
-                report_kept(&at, &strange?.foreign);
-                return Ok(());
+            return Ok(used.is_empty() && self.undo_branch(created)? && !gone);
+        };
+        // 核对与移动之间，路径上也可能刚好换成别人新建的。
+        let ours = mine.owns(&old, dst);
+        checkpoint::reach("rollback.quarantined");
+        if !ours {
+            let at = txn::put_back(self.repo, txn.id(), &old, dst)?;
+            not_ours(&at);
+            return Ok(false);
+        }
+        let empty = txn.stage().join("empty");
+        let found = contents(&old).and_then(|files| {
+            if !files.is_empty() {
+                return Ok(Foreign {
+                    files,
+                    git: Vec::new(),
+                });
             }
-            let doubtful = strange?.doubtful;
-            for rel in &doubtful {
-                recovered::keep(self.repo, txn.id(), dst, rel, &old.join(rel))?;
-            }
-            if !doubtful.is_empty() {
-                report_doubtful(&doubtful);
-            }
-            let empty = txn.stage().join("empty");
             if self.keep_dir {
                 std::fs::create_dir(&empty)?;
                 copy_dir_attrs(&old, &empty)?;
             }
-            txn.delete_quarantined()?;
-            self.unregister(mine);
-            if self.keep_dir {
-                // 已被别人占用时不需要恢复。
-                txn.install(&empty, dst)?;
-            }
-        } else {
-            self.unregister(mine);
+            Ok(Foreign {
+                files,
+                git: self.unregister(mine, || txn.delete_quarantined())?,
+            })
+        });
+        // 判断不了就当作有别人的内容，放回原处。
+        if !matches!(&found, Ok(f) if f.is_empty()) {
+            let at = txn::put_back(self.repo, txn.id(), &old, dst)?;
+            report_kept(&at, &found?);
+            return Ok(false);
+        }
+        if self.keep_dir {
+            // 已被别人占用时不需要恢复。
+            txn.restore(&empty, dst)?;
         }
         txn.finish();
-        self.undo_branch(created, commit)
+        self.undo_branch(created)
     }
 
-    /// 注销工作区与删除分支都会遍历登记信息，因此要持有登记锁。
-    fn unregister(&self, mine: &Registration) {
+    /// 没有人用过这个工作区时执行 `delete` 并注销它，否则返回说明有人用过的内容。
+    ///
+    /// 登记已经不是本次的时，只执行 `delete`。注销与删除分支都会遍历登记信息，因此要持有登记锁。
+    fn unregister(
+        &self,
+        mine: &Registration,
+        delete: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<PathBuf>> {
         let _registry = self.repo.registry_lock(true);
-        if let Err(e) = mine.remove(self.repo) {
-            ui::warn(&tr!(
-                "未能注销工作区，可稍后运行 git worktree prune: {e:#}",
-                "could not unregister the worktree; run git worktree prune later: {e:#}"
-            ));
+        if !mine.is_ours() {
+            delete()?;
+            return Ok(Vec::new());
+        }
+        let used = mine.used(self.repo)?;
+        if !used.is_empty() {
+            return Ok(used);
+        }
+        let Some(parked) = mine.park(self.repo)? else {
+            delete()?;
+            return Ok(Vec::new());
+        };
+        // 核对与移出之间仍可能有人写入，移出之后再确认一次。
+        let done = parked.changes(self.repo).and_then(|used| {
+            if used.is_empty() {
+                delete()?;
+            }
+            Ok(used)
+        });
+        match done {
+            Ok(used) if used.is_empty() => {
+                parked.delete()?;
+                Ok(used)
+            }
+            other => {
+                parked.put_back(self.repo)?;
+                other
+            }
         }
     }
 
-    fn undo_branch(&self, created: &Worktree, commit: &str) -> Result<()> {
+    fn undo_branch(&self, created: &Worktree) -> Result<bool> {
         let (Some(before), Some(branch)) = (&self.branch, &created.branch) else {
-            return Ok(());
+            return Ok(true);
         };
+        let commit = created.head.as_deref().unwrap_or_default();
         if before.undo(self.repo, branch, commit, self.reset_branch)? == Undone::Kept {
             ui::warn(&tr!(
                 "分支 {} 已被其他进程更新或使用，保持现状",
@@ -163,8 +185,34 @@ impl Rollback<'_> {
                 before.branch()
             ));
         }
+        Ok(true)
+    }
+}
+
+/// 工作区里除了 `.git` 以外的全部内容，目录只在为空时列出。
+fn contents(root: &Path) -> Result<Vec<PathBuf>> {
+    fn visit(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let before = out.len();
+        for entry in std::fs::read_dir(root.join(rel))? {
+            let entry = entry?;
+            let child = rel.join(entry.file_name());
+            if child == Path::new(".git") {
+                continue;
+            }
+            // 读不了的目录也要列出来。
+            if !entry.file_type()?.is_dir() || visit(root, &child, out).is_err() {
+                out.push(child);
+            }
+        }
+        if out.len() == before && !rel.as_os_str().is_empty() {
+            out.push(rel.to_path_buf());
+        }
         Ok(())
     }
+    let mut out = Vec::new();
+    visit(root, Path::new(""), &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 fn listing(files: &[PathBuf]) -> String {
@@ -183,138 +231,20 @@ fn listing(files: &[PathBuf]) -> String {
     list
 }
 
-fn report_kept(at: &Path, foreign: &[PathBuf]) {
-    ui::warn(&tr!(
-        "创建失败，但目录中有不属于本次操作的内容，已保留 {}：{}",
-        "creation failed, but the directory has content that cowwt did not put there, so {} was kept:{}",
-        at.display(),
-        listing(foreign)
-    ));
-}
-
-fn report_doubtful(files: &[PathBuf]) {
-    ui::warn(&tr!(
-        "检出中途停止，以下文件可能只写了一半，也可能刚被改过，已移入保留区，可用 cowwt recover list 查看：{}",
-        "checkout stopped halfway. These files may be half-written or may have just been edited, so they were kept; run cowwt recover list to see them:{}",
-        listing(files)
-    ));
-}
-
-fn strange_files(
-    repo: &Repo,
-    commit: &str,
-    root: &Path,
-    scratch: &Path,
-    manifest: &Manifest,
-) -> Result<Strange> {
-    let index_file = scratch.join("target-index");
-    let mut read_tree = repo.git_cmd();
-    read_tree.env("GIT_INDEX_FILE", &index_file);
-    capture(read_tree.args(["read-tree", commit]))?;
-    let index = Index::parse(std::fs::read(&index_file)?, repo.hash)?;
-    let tracked: HashMap<PathBuf, usize> = index
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (local_path(&e.path), i))
-        .collect();
-
-    let scan = scan_tree(root, &|rel| rel == Path::new(".git"))?;
-    let mut out = Strange::default();
-    let mut unknown = Vec::new();
-    let links = scan.links.into_iter().map(|(rel, _)| {
-        let id = FileId::read(&root.join(&rel));
-        (rel, id.ok())
-    });
-    let files = scan.files.into_iter().zip(scan.ids.into_iter().map(Some));
-    for (rel, id) in files.chain(links) {
-        let ours = id.is_some() && manifest.adopted.get(&rel) == id.as_ref();
-        match (ours, tracked.get(&rel), id) {
-            (true, ..) => {}
-            (false, Some(&i), Some(id)) => unknown.push((
-                rel,
-                Item {
-                    path: index.entries[i].path.clone(),
-                    oid: index.oid(i).to_vec(),
-                    id,
-                },
-            )),
-            _ => out.foreign.push(rel),
-        }
+fn report_kept(at: &Path, found: &Foreign) {
+    let at = canonical(at);
+    let at = at.display();
+    if found.files.is_empty() {
+        ui::warn(&tr!(
+            "没有创建完成，但有人在 {at} 中暂存、提交或做过其他 git 操作，已保留它和它的索引：{}",
+            "creation did not finish, but someone staged, committed or ran other git operations in {at}, so it was kept along with its index:{}",
+            listing(&found.git)
+        ));
+    } else {
+        ui::warn(&tr!(
+            "没有创建完成，但目录中有不属于本次操作的内容，已保留 {at}：{}",
+            "creation did not finish, but the directory has content that cowwt did not put there, so {at} was kept:{}",
+            listing(&found.files)
+        ));
     }
-    compare_with_checkout(repo, root, scratch, &index, &index_file, unknown, &mut out)?;
-    if manifest.checked_out {
-        out.foreign.append(&mut out.doubtful);
-    }
-
-    // 别人建立的空目录同样要保留。
-    let mut expected: HashSet<&Path> = HashSet::new();
-    for path in tracked.keys() {
-        expected.extend(path.ancestors());
-    }
-    let strange: Vec<PathBuf> = scan
-        .dirs
-        .into_iter()
-        .filter(|d| !expected.contains(d.as_path()))
-        .filter(|d| !out.foreign.iter().any(|f| f.starts_with(d)))
-        .collect();
-    out.foreign.extend(strange);
-    out.foreign.sort();
-    Ok(out)
-}
-
-/// 核对被跟踪路径上的文件。只有完整等于检出结果的才算本次写入的。
-fn compare_with_checkout(
-    repo: &Repo,
-    root: &Path,
-    scratch: &Path,
-    index: &Index,
-    index_file: &Path,
-    list: Vec<(PathBuf, Item)>,
-    out: &mut Strange,
-) -> Result<()> {
-    if list.is_empty() {
-        return Ok(());
-    }
-    let git = &repo.git;
-    let rules = Rules::read(repo.git_cmd(), &repo.common_dir, root, index)?;
-    let workspace = Workspace::new(git, &repo.common_dir, scratch.join("rules"), index);
-    let (paths, items): (Vec<PathBuf>, Vec<Item>) = list.into_iter().unzip();
-    let verdicts = evidence::check(root, &rules, &workspace, items.clone())?;
-    for ((rel, item), verdict) in paths.into_iter().zip(items).zip(verdicts) {
-        if verdict == Verdict::Same {
-            continue;
-        }
-        // git 先建立空文件再写入内容。
-        if item.id.size == 0 {
-            out.doubtful.push(rel);
-            continue;
-        }
-        let class = rules.classify(&workspace, &[&item.path])?[0];
-        let oid = evidence::hex(&item.oid);
-        match class {
-            Class::Raw | Class::Converted => {
-                let mine = std::fs::read(root.join(&rel))?;
-                let mut cmd = workspace.git()?;
-                cmd.args(["cat-file", "--filters", "--path"]);
-                match capture(cmd.arg(local_path(&item.path)).arg(&oid)) {
-                    Ok(full) if full == mine => {}
-                    Ok(full) if full.starts_with(&mine) => out.doubtful.push(rel),
-                    _ => out.foreign.push(rel),
-                }
-            }
-            // 不再执行一次检出过滤器：它可能很慢或需要联网。反向转换只读取本地内容。
-            Class::Lfs | Class::Custom => {
-                let mut cmd = git.detached(&repo.common_dir, root, index_file);
-                let mut input = item.path.clone();
-                input.push(b'\n');
-                let clean = pipe(cmd.args(["hash-object", "--stdin-paths"]), input, &[0])
-                    .is_ok_and(|got| got.trim_ascii_end() == oid.as_bytes());
-                if !clean {
-                    out.foreign.push(rel);
-                }
-            }
-        }
-    }
-    Ok(())
 }

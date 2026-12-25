@@ -1,5 +1,9 @@
 //! 不覆盖的改名与原子交换。
 
+#[cfg(unix)]
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -8,6 +12,49 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     match imp::exclusive(from, to) {
         Err(e) if unsupported(&e) => fallback(from, to),
         other => other,
+    }
+}
+
+/// 把 `from` 移到打开着的目录 `dir` 里，名为 `name`；已存在时返回 `AlreadyExists`。
+#[cfg(unix)]
+pub fn rename_into(from: &Path, dir: &File, name: &OsStr) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let from_c = CString::new(from.as_os_str().as_bytes())?;
+    let name = CString::new(name.as_bytes())?;
+    let fd = dir.as_raw_fd();
+    match imp::exclusive_at(&from_c, fd, &name) {
+        Err(e) if unsupported(&e) => {}
+        other => return other,
+    }
+    let check = |rc: libc::c_int| match rc {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
+    // SAFETY: 描述符有效，名字均以 NUL 结尾，stat 缓冲区由系统写入。
+    unsafe {
+        if !from.symlink_metadata()?.is_dir() {
+            check(libc::linkat(
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                fd,
+                name.as_ptr(),
+                0,
+            ))?;
+            return std::fs::remove_file(from);
+        }
+        let mut st: libc::stat = std::mem::zeroed();
+        let found = libc::fstatat(fd, name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW);
+        if found == 0 {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        check(libc::renameat(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            fd,
+            name.as_ptr(),
+        ))
     }
 }
 
@@ -44,7 +91,7 @@ fn fallback(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
 
     pub fn rename(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
@@ -60,26 +107,47 @@ mod imp {
     pub fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
         rename(from, to, libc::RENAME_EXCL)
     }
+
+    pub fn exclusive_at(from: &CStr, dir: libc::c_int, name: &CStr) -> io::Result<()> {
+        // SAFETY: 描述符有效，两个指针都指向 NUL 结尾字符串。
+        let rc = unsafe {
+            libc::renameatx_np(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                dir,
+                name.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        match rc {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
 
     pub fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
-        const RENAME_NOREPLACE: libc::c_uint = 1;
         let from = CString::new(from.as_os_str().as_bytes())?;
         let to = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: 两个指针都指向在调用期间有效的 NUL 结尾字符串。
+        exclusive_at(&from, libc::AT_FDCWD, &to)
+    }
+
+    pub fn exclusive_at(from: &CStr, dir: libc::c_int, name: &CStr) -> io::Result<()> {
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        // SAFETY: 描述符有效，两个指针都指向在调用期间有效的 NUL 结尾字符串。
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
+                dir,
+                name.as_ptr(),
                 RENAME_NOREPLACE,
             )
         };
@@ -123,6 +191,11 @@ mod imp {
     use super::*;
 
     pub fn exclusive(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    #[cfg(unix)]
+    pub fn exclusive_at(_: &std::ffi::CStr, _: i32, _: &std::ffi::CStr) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }

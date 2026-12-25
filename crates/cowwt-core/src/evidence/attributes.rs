@@ -3,12 +3,13 @@
 //! 属性取自索引而不是磁盘：磁盘上的可能被改过，而新工作区检出时依据的是提交里的内容。
 #![allow(clippy::disallowed_methods)]
 
-use super::rules::ATTRIBUTES;
+use super::rules::{Rules, ATTRIBUTES};
 use crate::git::cmd::pipe;
 use crate::git::index::Index;
 use crate::git::tracked::local_path;
 use crate::git::Git;
 use anyhow::{Context, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
@@ -23,17 +24,26 @@ pub struct Workspace<'a> {
     git_dir: PathBuf,
     dir: PathBuf,
     index: &'a Index,
+    /// 该目录不是真正的工作区，用户级属性文件的相对路径要另外指明。
+    option: OsString,
     ready: Mutex<bool>,
 }
 
 impl<'a> Workspace<'a> {
     /// `git_dir` 是目标工作区的 git 目录，`dir` 是尚不存在的私有目录，属性取自 `index`。
-    pub fn new(git: &'a Git, git_dir: &Path, dir: PathBuf, index: &'a Index) -> Self {
+    pub fn new(
+        git: &'a Git,
+        git_dir: &Path,
+        dir: PathBuf,
+        index: &'a Index,
+        rules: &Rules,
+    ) -> Self {
         Self {
             git,
             git_dir: git_dir.to_path_buf(),
             dir,
             index,
+            option: rules.attributes_option(),
             ready: Mutex::new(false),
         }
     }
@@ -51,7 +61,9 @@ impl<'a> Workspace<'a> {
     fn command(&self) -> Command {
         // 指向不存在的索引：属性已经写成文件，不需要再读别处。
         let index = self.dir.with_extension("no-index");
-        self.git.detached(&self.git_dir, &self.dir, &index)
+        let mut cmd = self.git.detached(&self.git_dir, &self.dir, &index);
+        cmd.arg("-c").arg(&self.option);
+        cmd
     }
 
     /// 写出索引中的全部属性文件。

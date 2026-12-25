@@ -5,12 +5,14 @@
 #![allow(clippy::disallowed_methods)]
 
 mod active;
+mod install;
 mod journal;
 pub mod recovered;
 pub mod refs;
 pub mod registration;
 
 pub use active::{enter, Active};
+pub use install::{install_at, merge, Merged};
 pub use journal::Header;
 
 use crate::fs::{remove_any, rename_new, unique_sibling, FileId};
@@ -19,6 +21,7 @@ use anyhow::{ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use journal::{Event, Journal};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// 暂存区里存放被移出的用户目录的位置。
@@ -50,6 +53,28 @@ fn new_id() -> String {
     name.trim_start_matches(".cowwt-")
         .trim_end_matches("-x")
         .to_owned()
+}
+
+/// 路径上有没有东西。只有系统明确回答“不存在”才算没有：没有权限或读取出错时，
+/// 那里可能正是唯一的一份内容。
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// 检出源码用的目录。与目标处在同一级，过滤器和属性文件里的相对路径才会指向同样的位置。
+fn tree_beside(stage: &Path) -> PathBuf {
+    let mut name = stage.file_name().unwrap_or_default().to_owned();
+    name.push("-tree");
+    stage.with_file_name(name)
+}
+
+/// 删除暂存区。调用方必须已经确认其中没有悬而未决的内容。
+fn remove_stage(stage: &Path) -> io::Result<()> {
+    remove_any(&tree_beside(stage)).and(remove_any(stage))
 }
 
 fn device(path: &Path) -> Option<u64> {
@@ -108,7 +133,27 @@ impl Txn {
         &self.stage
     }
 
-    /// 目标已经由 git 收口，此后被终止也不需要提醒用户检查。
+    /// 记下新工作区的登记：被强制终止时，据此放开占用着的索引。
+    pub fn claims(&mut self, mine: &registration::Registration) -> Result<()> {
+        let (dir, token) = mine.identity();
+        self.journal.append(&Event::Claimed { dir, token })
+    }
+
+    /// 建立检出源码用的空目录。
+    pub fn tree(&self) -> Result<PathBuf> {
+        let tree = tree_beside(&self.stage);
+        std::fs::create_dir(&tree)?;
+        Ok(tree)
+    }
+
+    /// 清空检出目录，从头再来。
+    pub fn reset_tree(&self) -> Result<()> {
+        let tree = tree_beside(&self.stage);
+        remove_any(&tree)?;
+        Ok(std::fs::create_dir(&tree)?)
+    }
+
+    /// 目标已经完整，此后被终止也不需要提醒用户检查。
     pub fn mark_usable(&mut self) -> Result<()> {
         self.journal.append(&Event::Usable)
     }
@@ -130,11 +175,8 @@ impl Txn {
         Ok(())
     }
 
-    /// 把暂存区里准备好的内容装到 `to`。已被占用时不覆盖。
-    pub fn install(&mut self, staged: &Path, to: &Path) -> Result<Installed> {
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// 把暂存区里的 `staged` 改名为 `to`。已被占用时不覆盖。
+    pub fn restore(&mut self, staged: &Path, to: &Path) -> Result<Installed> {
         match rename_new(staged, to) {
             Ok(()) => Ok(Installed::Yes),
             Err(_) if to.symlink_metadata().is_ok() => Ok(Installed::Occupied),
@@ -149,7 +191,7 @@ impl Txn {
         self.journal.append(&Event::Quarantined)?;
         match rename_new(target, &to) {
             Ok(()) => Ok(Some(to)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -169,8 +211,9 @@ impl Drop for Txn {
     fn drop(&mut self) {
         // 还有内容没得出结论时什么都不删，留给下次收尾；暂存区还在就不能删日志，
         // 否则它会变成无主的垃圾。
-        let undecided = self.pending || self.stage.join(QUARANTINE).symlink_metadata().is_ok();
-        if undecided || remove_any(&self.stage).is_err() {
+        // 看不清隔离区里有没有内容时，同样按有处理。
+        let undecided = self.pending || exists(&self.stage.join(QUARANTINE)).unwrap_or(true);
+        if undecided || remove_stage(&self.stage).is_err() {
             self.journal.keep();
         }
     }
@@ -205,7 +248,8 @@ pub fn put_back(repo: &Repo, id: &str, quarantined: &Path, target: &Path) -> Res
 
 /// 尚未收尾的事务数量，不含仍在运行的。
 pub fn abandoned(repo: &Repo) -> usize {
-    journal::abandoned(&repo.state_dir()).len()
+    let (dead, broken) = journal::abandoned(&repo.state_dir());
+    dead.len() + broken.len()
 }
 
 /// 收尾被强制终止的事务，返回需要告诉用户的事项。
@@ -221,17 +265,25 @@ pub fn recover_abandoned(repo: &Repo) -> Vec<String> {
 }
 
 fn settle_all(repo: &Repo) -> Vec<String> {
-    registration::settle_abandoned(repo);
-    let mut notes = Vec::new();
-    for dead in journal::abandoned(&repo.state_dir()) {
+    let mut notes = registration::settle_abandoned(repo);
+    let (dead, broken) = journal::abandoned(&repo.state_dir());
+    for path in broken {
+        notes.push(tr!(
+            "无法读取操作日志 {0}，没有收尾；相应的内容可能还在名为 .cowwt-{1} 的目录里",
+            "cannot read the journal {0}, so that operation was not finished; its files may still be in a directory named .cowwt-{1}",
+            path.display(),
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    for dead in dead {
         match settle(repo, &dead) {
             Ok(found) => {
                 notes.extend(found);
                 dead.delete();
             }
             Err(e) => notes.push(tr!(
-                "未能收尾上次中断的操作（{}）: {e:#}",
-                "could not finish the interrupted operation ({}): {e:#}",
+                "未能收尾上次中断的操作，内容仍保留在 {}: {e:#}",
+                "could not finish the interrupted operation; its files are still in {}: {e:#}",
                 dead.header.stage.display()
             )),
         }
@@ -243,7 +295,7 @@ fn settle(repo: &Repo, dead: &journal::Abandoned) -> Result<Vec<String>> {
     let mut notes = Vec::new();
     let Header { stage, target } = &dead.header;
     let quarantined = stage.join(QUARANTINE);
-    if quarantined.symlink_metadata().is_ok() {
+    if exists(&quarantined)? {
         let at = put_back(repo, &dead.id, &quarantined, target)?;
         notes.push(tr!(
             "上次的回滚被终止，内容保留在 {}",
@@ -261,7 +313,10 @@ fn settle(repo: &Repo, dead: &journal::Abandoned) -> Result<Vec<String>> {
             ));
         }
     }
-    remove_any(stage)?;
+    if let Some((dir, token)) = dead.claimed() {
+        registration::abandon(dir, token);
+    }
+    remove_stage(stage)?;
     if dead.unusable() && target.join(".git").exists() {
         notes.push(tr!(
             "创建 {0} 时被强制终止，它可能缺少文件；可在其中运行 git reset --hard 补齐，或用 git worktree remove 删除",
@@ -286,7 +341,9 @@ pub fn purge(repo: &Repo, before: impl FnOnce() -> Result<()>) -> Result<()> {
         crate::ui::warn(&note);
     }
     ensure!(
-        !journal::any(&state) && is_empty(&state.join(COMPACT_STAGES)),
+        !journal::any(&state)
+            && is_empty(&state.join(COMPACT_STAGES))
+            && is_empty(&registration::parking(repo)),
         pick(
             "还有没能收尾的操作，没有清理",
             "some operations could not be finished, so nothing was cleaned up"
@@ -315,7 +372,7 @@ pub fn purge(repo: &Repo, before: impl FnOnce() -> Result<()>) -> Result<()> {
 fn is_empty(dir: &Path) -> bool {
     match std::fs::read_dir(dir) {
         Ok(mut entries) => entries.next().is_none(),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
     }
 }
 
