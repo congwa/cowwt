@@ -1,7 +1,7 @@
 /** 页面文案。标题写成短句数组，每个短句不会在中间换行。 */
 
 export const REPO = 'https://github.com/congwa/cowwt'
-export const INSTALL = [`cargo install --git ${REPO} cowwt-cli`, 'cowwt setup']
+export const INSTALL = ['npm install -g cowwt', 'cowwt setup']
 
 /** 首屏标题，两种语言相同 */
 export const HEADLINE = ['Copy-on-Write', 'Worktree']
@@ -13,7 +13,7 @@ const zh = {
   hero: {
     lead: '解决 worktree 越开越占磁盘的问题。',
     body: 'cowwt 用写时复制让工作区共享相同的数据，只有改动的部分才占空间。实测新增占用从约 157 MB 降到约 8 MB。',
-    install: '安装 cowwt',
+    install: '用 npm 安装',
     how: '看它怎么做到',
   },
   acts: [
@@ -59,6 +59,8 @@ const zh = {
     copy: '复制',
     copied: '已复制',
     notes: [
+      '需要 Node.js 18 或更高版本，启用后重新打开终端生效。没有 Node.js，可以按 GitHub 上的说明安装。',
+      '以后用 `npm install -g cowwt@latest` 升级，不用重新启用。',
       '只接管 worktree 的 `add`、`remove`、`prune`，其余命令原样交给 git。',
       '想用回原生行为，在命令前加 `COWWT_BYPASS=1`。',
       '不想用了，`cowwt uninstall` 完整撤销，工作区不受影响。',
@@ -76,7 +78,7 @@ const en: Content = {
   hero: {
     lead: 'Stop worktrees from eating your disk.',
     body: 'cowwt uses copy-on-write so that worktrees share the same data and only your changes take up space. In our test, extra disk use fell from about 157 MB to about 8 MB.',
-    install: 'Install cowwt',
+    install: 'Install with npm',
     how: 'See how it works',
   },
   acts: [
@@ -122,6 +124,8 @@ const en: Content = {
     copy: 'Copy',
     copied: 'Copied',
     notes: [
+      'Requires Node.js 18 or later. Open a new terminal after setup. No Node.js? See GitHub for other ways to install.',
+      'Upgrade with `npm install -g cowwt@latest`. No need to run setup again.',
       'Only worktree `add`, `remove` and `prune` are handled. Everything else goes straight to git.',
       'For native behavior, put `COWWT_BYPASS=1` in front of a command.',
       'Changed your mind? `cowwt uninstall` reverts everything and leaves your worktrees alone.',

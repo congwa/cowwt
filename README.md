@@ -6,7 +6,14 @@
 
 原生 git 每创建一个工作区，就重新写一份完整的文件。cowwt 用写时复制（Copy-on-Write）让工作区共享相同的数据，只有改动的部分才占空间。实测新增占用从约 157 MB 降到约 8 MB，创建也更快，依赖和构建缓存一起就位。
 
-装一次、运行一次 `cowwt setup`，之后照常使用 `git worktree` 和各种 AI 编程工具，不需要改变任何习惯。
+两条命令装好：
+
+```bash
+npm install -g cowwt
+cowwt setup
+```
+
+之后照常使用 `git worktree` 和各种 AI 编程工具，不需要改变任何习惯。
 
 ## 它解决什么
 
@@ -34,13 +41,20 @@ cowwt 让新工作区引用已有工作区的数据块，再让 git 自己核对
 
 ## 安装
 
-用 npm 安装（需要 Node.js 18 或更高版本）：
+推荐用 npm 安装（需要 Node.js 18 或更高版本），支持 macOS、Linux 和 Windows：
 
 ```bash
 npm install -g cowwt
+cowwt setup
 ```
 
-不用 npm 时，macOS 和 Linux：
+重新打开终端即可。`cowwt setup --dry-run` 可以先预览改动，`cowwt doctor` 随时检查状态。
+
+以后运行 `npm install -g cowwt@latest` 即可升级，不需要重新运行 `cowwt setup`。
+
+### 没有 Node.js
+
+macOS 和 Linux：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.sh | sh
@@ -52,21 +66,13 @@ Windows（PowerShell）：
 irm https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.ps1 | iex
 ```
 
-也可以从源码安装（需要 Rust 1.89 或更高版本）：
+也可以在仓库目录里从源码安装（需要 Rust 1.89 或更高版本）：
 
 ```bash
 cargo install --path crates/cowwt-cli
 ```
 
-然后启用：
-
-```bash
-cowwt setup
-```
-
-重新打开终端即可。`cowwt setup --dry-run` 可以先预览改动，`cowwt doctor` 随时检查状态。
-
-通过 npm 安装的，以后运行 `npm install -g cowwt@latest` 即可升级，不需要重新运行 `cowwt setup`。
+装好后同样运行 `cowwt setup` 启用。
 
 ## setup 做了什么
 

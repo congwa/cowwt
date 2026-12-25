@@ -6,7 +6,14 @@
 
 Every time you create a worktree, plain git writes a full new copy of your files. cowwt uses copy-on-write so that worktrees share the same data and only your changes take up space. In our test, that cut the extra disk use from about 157 MB to about 8 MB. Worktrees are also created faster, with dependencies and build caches already in place.
 
-Install it once and run `cowwt setup` once. After that, keep using `git worktree` and your AI coding tools exactly as before.
+Two commands to get started:
+
+```bash
+npm install -g cowwt
+cowwt setup
+```
+
+After that, keep using `git worktree` and your AI coding tools exactly as before.
 
 ## What it solves
 
@@ -34,13 +41,22 @@ Once cowwt has taken over, every other git command takes about 1.3 ms longer.
 
 ## Installation
 
-With npm (requires Node.js 18 or later):
+We recommend npm (requires Node.js 18 or later). It works on macOS, Linux, and Windows:
 
 ```bash
 npm install -g cowwt
+cowwt setup
 ```
 
-Without npm, on macOS and Linux:
+Open a new terminal and you are done. `cowwt setup --dry-run` previews the changes first, and `cowwt doctor` checks the status at any time.
+
+To upgrade later, run `npm install -g cowwt@latest`. You do not need to run `cowwt setup` again.
+
+The program's own messages are currently in Chinese only.
+
+### Without Node.js
+
+On macOS and Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.sh | sh
@@ -52,23 +68,13 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/congwa/cowwt/main/scripts/install.ps1 | iex
 ```
 
-Or from source (requires Rust 1.89 or later):
+Or from source, inside a clone of this repository (requires Rust 1.89 or later):
 
 ```bash
 cargo install --path crates/cowwt-cli
 ```
 
-Then enable it:
-
-```bash
-cowwt setup
-```
-
-Open a new terminal and you are done. `cowwt setup --dry-run` previews the changes first, and `cowwt doctor` checks the status at any time.
-
-If you installed with npm, upgrade with `npm install -g cowwt@latest`. You do not need to run `cowwt setup` again.
-
-The program's own messages are currently in Chinese only.
+Then run `cowwt setup` to enable it, as above.
 
 ## What setup does
 
