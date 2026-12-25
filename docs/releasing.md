@@ -40,7 +40,7 @@ scripts/release.sh 0.1.1
 
 用户执行 `npm install -g cowwt@latest` 后，下次使用 `git worktree add / remove / prune` 或 `cowwt` 时自动换成新版本，不需要重新运行 `cowwt setup`。
 
-npm 发布中途失败时，等几分钟再重新运行失败的任务，已经发布的包会跳过。主包 `cowwt` 最后发布，并且会等五个平台包都能下载之后才发。GitHub 没有空闲机器时，任务排队约 15 分钟就会被取消。[rerun.yml](../.github/workflows/rerun.yml) 会自动重跑，最多 12 次，合计可等待约三小时；测试或编译真正失败时不会重跑。
+npm 发布中途失败时，等几分钟再重新运行失败的任务，已经发布的包会跳过。主包 `cowwt` 最后发布，并且会等五个平台包都能下载之后才发。GitHub 没有空闲机器时，任务排队约 15 分钟就会被取消。[rerun.yml](../.github/workflows/rerun.yml) 会自动重跑，最多 19 次，连同第一次合计可等待约 5 小时；测试或编译真正失败时不会重跑。
 
 带有 `-` 的预发布版本使用 `next` 标签，不影响默认安装的版本。
 
