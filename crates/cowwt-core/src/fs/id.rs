@@ -23,7 +23,8 @@ pub struct FileId {
     pub ctime: i64,
     /// 创建时间；平台不提供时为 0。
     pub created: i64,
-    /// 权限位，不含文件类型。
+    /// 权限位，不含文件类型，也不含 setuid 与 setgid：以 nosuid 挂载的卷上，
+    /// 批量查询看不到这两位，单独查询却看得到。改动它们仍会更新 `ctime`。
     pub mode: u32,
     /// 非普通文件恒为 1。
     pub nlink: u32,
@@ -32,7 +33,7 @@ pub struct FileId {
     pub flags: u32,
 }
 
-const PERMISSION_BITS: u32 = 0o7777;
+pub(super) const PERMISSION_BITS: u32 = 0o1777;
 
 impl FileId {
     /// 不跟随链接。

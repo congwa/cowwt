@@ -4,15 +4,19 @@
 //! 之后的命令据此认出遗留的事务并收尾，见 [`recover_abandoned`]。
 #![allow(clippy::disallowed_methods)]
 
+mod active;
 mod journal;
 pub mod recovered;
 pub mod refs;
+pub mod registration;
 
+pub use active::{enter, Active};
 pub use journal::Header;
 
 use crate::fs::{remove_any, rename_new, unique_sibling, FileId};
 use crate::git::Repo;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use journal::{Event, Journal};
 use std::path::{Path, PathBuf};
@@ -35,6 +39,8 @@ pub struct Txn {
     journal: Journal,
     /// 有一批交换还没有结论，暂存区里可能是唯一一份旧内容。
     pending: bool,
+    /// 最后释放：暂存区和日志处理完之前，不能让别人清理状态目录。
+    _active: Active,
 }
 
 fn new_id() -> String {
@@ -73,6 +79,7 @@ impl Txn {
     }
 
     fn begin(repo: &Repo, id: String, stage: PathBuf, target: &Path) -> Result<Self> {
+        let active = enter(repo)?;
         // 先有日志再有目录，任何时刻被终止都不会留下无主的暂存区。
         let journal = Journal::create(
             &repo.state_dir(),
@@ -89,6 +96,7 @@ impl Txn {
             stage,
             journal,
             pending: false,
+            _active: active,
         })
     }
 
@@ -135,11 +143,15 @@ impl Txn {
     }
 
     /// 把目标目录移出原位置，之后别人无法再通过路径访问它，判断才有意义。
-    pub fn quarantine(&mut self, target: &Path) -> Result<PathBuf> {
+    /// 目录已经不存在时返回 `None`。
+    pub fn quarantine(&mut self, target: &Path) -> Result<Option<PathBuf>> {
         let to = self.stage.join(QUARANTINE);
         self.journal.append(&Event::Quarantined)?;
-        rename_new(target, &to)?;
-        Ok(to)
+        match rename_new(target, &to) {
+            Ok(()) => Ok(Some(to)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// 确认隔离的内容全部属于本次操作之后，将其删除。
@@ -198,6 +210,18 @@ pub fn abandoned(repo: &Repo) -> usize {
 
 /// 收尾被强制终止的事务，返回需要告诉用户的事项。
 pub fn recover_abandoned(repo: &Repo) -> Vec<String> {
+    // 没有状态目录就没有遗留，不必为此留下锁文件。
+    if !repo.state_dir().exists() {
+        return Vec::new();
+    }
+    match enter(repo) {
+        Ok(_active) => settle_all(repo),
+        Err(e) => vec![format!("{e:#}")],
+    }
+}
+
+fn settle_all(repo: &Repo) -> Vec<String> {
+    registration::settle_abandoned(repo);
     let mut notes = Vec::new();
     for dead in journal::abandoned(&repo.state_dir()) {
         match settle(repo, &dead) {
@@ -246,6 +270,53 @@ fn settle(repo: &Repo, dead: &journal::Abandoned) -> Result<Vec<String>> {
         ));
     }
     Ok(notes)
+}
+
+/// 清理该仓库里的全部 cowwt 状态，保留区除外。`before` 在取得独占之后、删除之前执行。
+///
+/// 有操作正在进行，或有事务没能收尾时，什么都不删除：那里可能是唯一的一份内容。
+pub fn purge(repo: &Repo, before: impl FnOnce() -> Result<()>) -> Result<()> {
+    let state = repo.state_dir();
+    if !state.exists() {
+        return Ok(());
+    }
+    let _alone = active::alone(repo)?;
+    before()?;
+    for note in settle_all(repo) {
+        crate::ui::warn(&note);
+    }
+    ensure!(
+        !journal::any(&state) && is_empty(&state.join(COMPACT_STAGES)),
+        pick(
+            "还有没能收尾的操作，没有清理",
+            "some operations could not be finished, so nothing was cleaned up"
+        )
+    );
+    if is_empty(&recovered::base(repo)) {
+        return discard_state(repo, &state);
+    }
+    // 保留区里可能是唯一一份内容，只能由用户自己删除。
+    let recovered = recovered::base(repo);
+    crate::ui::warn(&tr!(
+        "{} 中有保留的文件，没有删除",
+        "{} has kept files and was not deleted",
+        recovered.display()
+    ));
+    for entry in std::fs::read_dir(&state)? {
+        let path = entry?.path();
+        if path != recovered {
+            discard_state(repo, &path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 读不到内容时按非空处理。
+fn is_empty(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// 收尾遗留事务并把结果告诉用户，在每个会改动工作区的命令开头调用。

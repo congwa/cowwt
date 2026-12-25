@@ -129,6 +129,16 @@ impl Abandoned {
     }
 }
 
+/// 是否还有任何日志，包括正在运行的和没能收尾的。读不到时按有处理。
+pub fn any(state_dir: &Path) -> bool {
+    match std::fs::read_dir(dir(state_dir)) {
+        Ok(mut entries) => {
+            entries.any(|e| e.map_or(true, |e| e.path().extension().is_none_or(|x| x != NEW)))
+        }
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 pub fn abandoned(state_dir: &Path) -> Vec<Abandoned> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir(state_dir))

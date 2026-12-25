@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use xxhash_rust::xxh3::Xxh3;
 
@@ -13,6 +14,8 @@ const ACL_TYPE_EXTENDED: c_int = 0x100;
 const COPYFILE_METADATA: u32 = 0b111;
 const ATTR_CMN_CRTIME: u32 = 0x200;
 const ATTR_CMN_MODTIME: u32 = 0x400;
+/// setuid 与 setgid。
+const SPECIAL: u32 = 0o6000;
 /// 由系统写入和维护，用户无法设置，不参与比较。
 const SYSTEM_OWNED: &[u8] = b"com.apple.provenance";
 
@@ -98,7 +101,12 @@ fn acl(file: &File) -> Vec<u8> {
     }
 }
 
-/// 扩展属性与 ACL 的摘要。两者为空时是固定值。
+/// 完整的权限位。[`FileId`] 不含 setuid 与 setgid。
+fn mode(file: &File) -> io::Result<u32> {
+    Ok(file.metadata()?.permissions().mode() & 0o7777)
+}
+
+/// 扩展属性、ACL 与特殊权限位的摘要。
 pub fn digest(file: &File) -> io::Result<u128> {
     let mut h = Xxh3::new();
     for name in attribute_names(file)? {
@@ -109,6 +117,7 @@ pub fn digest(file: &File) -> io::Result<u128> {
     }
     h.update(b"\0acl\0");
     h.update(&acl(file));
+    h.update(&(mode(file)? & SPECIAL).to_le_bytes());
     Ok(h.digest128())
 }
 
@@ -117,9 +126,8 @@ pub fn digest(file: &File) -> io::Result<u128> {
 pub fn replace(from: &File, from_id: &FileId, to: &File) -> io::Result<(FileId, u128)> {
     let fd = to.as_raw_fd();
     let wanted = digest(from)?;
-    let mut attributes = digest(to)?;
     // 绝大多数文件两端都没有扩展属性和 ACL，不需要搬运。
-    if attributes != wanted {
+    if digest(to)? != wanted {
         for name in attribute_names(to)? {
             // SAFETY: name 以 NUL 结尾。
             check(unsafe { libc::fremovexattr(fd, name.as_ptr().cast(), 0) })?;
@@ -133,7 +141,6 @@ pub fn replace(from: &File, from_id: &FileId, to: &File) -> io::Result<(FileId, 
                 COPYFILE_METADATA,
             )
         })?;
-        attributes = digest(to)?;
     }
     let now = FileId::of(to)?;
     if (now.uid, now.gid) != (from_id.uid, from_id.gid) {
@@ -141,9 +148,10 @@ pub fn replace(from: &File, from_id: &FileId, to: &File) -> io::Result<(FileId, 
         check(unsafe { libc::fchown(fd, from_id.uid, from_id.gid) })?;
     }
     // 更换属主会清除 setuid 等位，因此权限在它之后。
-    if (now.mode, now.uid, now.gid) != (from_id.mode, from_id.uid, from_id.gid) {
+    let full = mode(from)?;
+    if mode(to)? != full {
         // SAFETY: 描述符有效。
-        check(unsafe { libc::fchmod(fd, from_id.mode as libc::mode_t) })?;
+        check(unsafe { libc::fchmod(fd, full as libc::mode_t) })?;
     }
     if now.flags != from_id.flags {
         // SAFETY: 描述符有效。
@@ -173,6 +181,7 @@ pub fn replace(from: &File, from_id: &FileId, to: &File) -> io::Result<(FileId, 
             0,
         )
     })?;
+    let attributes = digest(to)?;
     let id = FileId::of(to)?;
     let expected = FileId {
         dev: id.dev,

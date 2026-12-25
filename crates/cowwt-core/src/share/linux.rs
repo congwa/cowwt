@@ -103,8 +103,10 @@ fn one(pair: &Pair, root: &Path) -> Result<Done> {
             },
         }
     };
+    // 去重不更新任何时间戳；身份变了说明刚被别的程序写过，不能再当作比较过的内容。
+    let after = Some(FileId::of(&to)?).filter(|now| *now == pair.to_id);
     Ok(Done {
-        after: Some(FileId::of(&to)?),
+        after,
         ..outcome.into()
     })
 }

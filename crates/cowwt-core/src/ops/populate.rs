@@ -13,7 +13,7 @@ use crate::lock::{self, FileLock};
 use crate::pattern::Match;
 use crate::relocate::{relocate, Cache, Move};
 use crate::txn::{self, Installed, Txn};
-use crate::{checkpoint, ui};
+use crate::{checkpoint, interrupt, ui};
 use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -34,10 +34,8 @@ pub struct CacheReport {
     pub local: Vec<String>,
     pub local_root: Option<PathBuf>,
     pub files: u64,
-    /// 装入的目录及其中的全部条目，回滚时用来识别别人后来放进去的内容。
-    pub dirs: Vec<(PathBuf, HashSet<PathBuf>)>,
-    /// 装入的单个文件；链接没有内容可言，同样按身份识别。
-    pub singles: HashMap<PathBuf, FileId>,
+    /// 已经开始向目标装入。此时工作区已经完整，不能再回滚。
+    pub committed: bool,
 }
 
 impl CacheReport {
@@ -87,15 +85,17 @@ pub struct Local {
     pub unknown: Vec<Unknown>,
 }
 
-/// 决定各类内容的来源。`selected` 是能够写时复制的源及其未跟踪条目。
+/// 决定各类内容的来源。`selected` 是能够写时复制的源及其未跟踪条目，
+/// `here` 是用户执行命令时所在的目录。
 pub fn sources(
     repo: &Repo,
     trees: &[Worktree],
     cfg: &Config,
     dst: &Path,
+    here: Option<&Path>,
     selected: Option<(&Donor, &[Unknown])>,
 ) -> Result<(Option<Dirs>, Option<Local>)> {
-    let scan = |d: &Donor| tracked::scan(&repo.git, d, repo.hash, &[], &repo.state_dir());
+    let scan = |d: &Donor| tracked::scan(&repo.git, d, repo.hash, None, &repo.state_dir());
     let dirs = match selected {
         Some((donor, unknown)) => Some(Dirs {
             root: donor.root.clone(),
@@ -118,7 +118,7 @@ pub fn sources(
         }
         None => None,
     };
-    let local = match (local_root(repo, trees, cfg, dst), selected) {
+    let local = match (local_root(trees, cfg, dst, here), selected) {
         (Some(root), Some((donor, unknown))) if donor.root == root => Some(Local {
             root,
             unknown: unknown.to_vec(),
@@ -213,7 +213,24 @@ pub struct CacheJob<'a> {
     pub local: Option<Local>,
 }
 
+/// 已在暂存区里准备好、可以直接装入的一项。
+struct Ready {
+    rel: PathBuf,
+    count: u64,
+    how: How,
+}
+
+enum How {
+    /// 改名装入。
+    Install(PathBuf),
+    /// 挂载之后再改正路径。
+    Mount(TreeScan),
+}
+
 /// 把命中白名单的忽略内容带到目标工作区。单项失败只影响该项。
+///
+/// 全部准备好之后才一起装入，中途取消时目标里还没有任何缓存。装入从 `report.committed`
+/// 开始，只剩改名，不再响应中断：别的程序随时可能改动已经装入的内容，从此不能再撤回。
 pub fn place_caches(
     job: &CacheJob,
     txn: &mut Txn,
@@ -230,60 +247,79 @@ pub fn place_caches(
         items.extend(found.into_iter().filter(|u| !u.is_dir));
     }
     checkpoint::reach("add.caching");
+    let mut ready = Vec::new();
     for (n, item) in keep_ignored(check_ignore, items)?.into_iter().enumerate() {
-        crate::interrupt::check()?;
-        let name = slashed(&item.rel);
+        interrupt::check()?;
+        if job.dst.join(&item.rel).symlink_metadata().is_ok() {
+            occupied(&item.rel);
+            continue;
+        }
         let staged = txn.stage().join(format!("cache-{n}"));
         let done = if item.is_dir {
-            place_dir(job, txn, &item.rel, &staged, report)
+            prepare_dir(job, &item.rel, staged)
         } else {
-            place_file(job, txn, &item.rel, &staged, report)
+            prepare_file(job, &item.rel, staged)
         };
         match done {
-            Ok(Placed::Yes) if item.is_dir => report.placed.push(name),
-            Ok(Placed::Yes) => {
-                report.local.push(name);
-                report.local_root = job.local.as_ref().map(|l| l.root.clone());
-            }
-            Ok(Placed::Skipped) => {}
-            Ok(Placed::Occupied) => ui::warn(&tr!(
-                "{name} 已存在，未带入",
-                "{name} already exists and was left as it is"
-            )),
-            Err(e) => {
-                crate::interrupt::check()?;
-                ui::warn(&tr!(
-                    "未能带入缓存 {name}: {e:#}",
-                    "could not bring along the cache {name}: {e:#}"
-                ));
-            }
+            Ok(found) => ready.extend(found),
+            Err(e) => failed(&item.rel, &e)?,
         }
+    }
+
+    interrupt::check()?;
+    let _shield = interrupt::shield();
+    report.committed = true;
+    for item in ready {
+        checkpoint::reach("add.cache-installing");
+        let name = slashed(&item.rel);
+        let dst = job.dst.join(&item.rel);
+        let is_file = matches!(&item.how, How::Install(at) if !at.is_dir() || at.is_symlink());
+        let installed = match item.how {
+            How::Install(staged) => txn.install(&staged, &dst),
+            How::Mount(scan) => mount_dir(job, &item.rel, &scan),
+        };
+        match installed {
+            Ok(Installed::Yes) => {
+                report.files += item.count;
+                if is_file {
+                    report.local.push(name);
+                    report.local_root = job.local.as_ref().map(|l| l.root.clone());
+                } else {
+                    report.placed.push(name);
+                }
+            }
+            Ok(Installed::Occupied) => occupied(&item.rel),
+            Err(e) => failed(&item.rel, &e)?,
+        }
+        checkpoint::reach("add.cache-installed");
     }
     Ok(())
 }
 
-enum Placed {
-    Yes,
-    /// 按策略跳过。
-    Skipped,
-    /// 目标位置已经有别人的内容。
-    Occupied,
+fn occupied(rel: &Path) {
+    let name = slashed(rel);
+    ui::warn(&tr!(
+        "{name} 已存在，未带入",
+        "{name} already exists and was left as it is"
+    ));
 }
 
-fn place_dir(
-    job: &CacheJob,
-    txn: &mut Txn,
-    rel: &Path,
-    staged: &Path,
-    report: &mut CacheReport,
-) -> Result<Placed> {
+fn failed(rel: &Path, e: &anyhow::Error) -> Result<()> {
+    interrupt::check()?;
+    let name = slashed(rel);
+    ui::warn(&tr!(
+        "未能带入缓存 {name}: {e:#}",
+        "could not bring along the cache {name}: {e:#}"
+    ));
+    Ok(())
+}
+
+/// 按策略跳过时返回 `None`。
+fn prepare_dir(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Ready>> {
     let Some(dirs) = &job.dirs else {
-        return Ok(Placed::Skipped);
+        return Ok(None);
     };
-    let (src, dst) = (dirs.root.join(rel), job.dst.join(rel));
-    if dst.symlink_metadata().is_ok() {
-        return Ok(Placed::Occupied);
-    }
+    let src = dirs.root.join(rel);
     let building = || {
         let found = is_building(&src);
         if found {
@@ -296,7 +332,7 @@ fn place_dir(
         found
     };
     if building() {
-        return Ok(Placed::Skipped);
+        return Ok(None);
     }
     let skip = |inner: &Path| {
         let full = rel.join(inner);
@@ -304,35 +340,39 @@ fn place_dir(
         let excluded = |p: &crate::pattern::Pattern| p.matches(&name) == Match::Full;
         job.cfg.exclude.iter().any(excluded) || job.worktrees.contains(&dirs.root.join(&full))
     };
-    let mv = Move::new(&dirs.root, job.dst);
-    let scan = if matches!(dirs.placement, Placement::Overlay) {
-        let scan = scan_tree(&src, &skip)?;
-        if !mount_overlay(job.repo, job.dst, &src, &dst)? {
-            return Ok(Placed::Occupied);
-        }
-        if let Err(e) = correct_paths(rel, &dst, &scan, &mv, job.cfg) {
-            release_overlays(job.repo, |m| m.target == dst)?;
-            return Err(e);
-        }
-        scan
-    } else {
-        let scan = steady_copy(&src, staged, &skip, &dirs.placement)?;
-        // 构建可能在扫描之后才开始，此时的产物同样不完整。
-        if building() {
-            return Ok(Placed::Skipped);
-        }
-        correct_paths(rel, staged, &scan, &mv, job.cfg)?;
-        checkpoint::reach("add.cache-installing");
-        if txn.install(staged, &dst)? == Installed::Occupied {
-            return Ok(Placed::Occupied);
-        }
-        scan
+    let ready = |count, how| Ready {
+        rel: rel.to_path_buf(),
+        count,
+        how,
     };
-    report.files += scan.count();
-    let entries = scan.files.into_iter().chain(scan.dirs);
-    let entries = entries.chain(scan.links.into_iter().map(|(rel, _)| rel));
-    report.dirs.push((rel.to_path_buf(), entries.collect()));
-    Ok(Placed::Yes)
+    if matches!(dirs.placement, Placement::Overlay) {
+        let scan = scan_tree(&src, &skip)?;
+        return Ok(Some(ready(scan.count(), How::Mount(scan))));
+    }
+    let scan = steady_copy(&src, &staged, &skip, &dirs.placement)?;
+    // 构建可能在扫描之后才开始，此时的产物同样不完整。
+    if building() {
+        return Ok(None);
+    }
+    let mv = Move::new(&dirs.root, job.dst);
+    correct_paths(rel, &staged, &scan, &mv, job.cfg)?;
+    Ok(Some(ready(scan.count(), How::Install(staged))))
+}
+
+fn mount_dir(job: &CacheJob, rel: &Path, scan: &TreeScan) -> Result<Installed> {
+    let Some(dirs) = &job.dirs else {
+        return Ok(Installed::Occupied);
+    };
+    let (src, dst) = (dirs.root.join(rel), job.dst.join(rel));
+    if !mount_overlay(job.repo, job.dst, &src, &dst)? {
+        return Ok(Installed::Occupied);
+    }
+    let mv = Move::new(&dirs.root, job.dst);
+    if let Err(e) = correct_paths(rel, &dst, scan, &mv, job.cfg) {
+        release_overlays(job.repo, |m| m.target == dst)?;
+        return Err(e);
+    }
+    Ok(Installed::Yes)
 }
 
 /// 克隆整个目录，并确认期间源没有变化：否则得到的可能是几个时刻混在一起的内容。
@@ -392,44 +432,36 @@ fn correct_paths(rel: &Path, at: &Path, scan: &TreeScan, mv: &Move, cfg: &Config
     Ok(())
 }
 
-fn place_file(
-    job: &CacheJob,
-    txn: &mut Txn,
-    rel: &Path,
-    staged: &Path,
-    report: &mut CacheReport,
-) -> Result<Placed> {
+/// 按策略跳过时返回 `None`。
+fn prepare_file(job: &CacheJob, rel: &Path, staged: PathBuf) -> Result<Option<Ready>> {
     let Some(local) = &job.local else {
-        return Ok(Placed::Skipped);
+        return Ok(None);
     };
-    let (src, dst) = (local.root.join(rel), job.dst.join(rel));
-    if dst.symlink_metadata().is_ok() {
-        return Ok(Placed::Occupied);
-    }
+    let src = local.root.join(rel);
     let mut steady = false;
     for _ in 0..ATTEMPTS {
         let before = FileId::read(&src)?;
         match before.kind {
             fs::Kind::File { .. } => {
-                if fs::clone_file(&src, staged).is_err() {
+                if fs::clone_file(&src, &staged).is_err() {
                     if job.cfg.fallback == Fallback::ReflinkOnly || before.size > MAX_PLAIN_COPY {
-                        return Ok(Placed::Skipped);
+                        return Ok(None);
                     }
-                    fs::copy_file(&src, staged)?;
+                    fs::copy_file(&src, &staged)?;
                 }
             }
             fs::Kind::Symlink => {
                 let target = std::fs::read_link(&src)?;
                 let mv = Move::new(&local.root, job.dst);
-                fs::make_link(&src, &mv.retarget(&target).unwrap_or(target), staged)?;
+                fs::make_link(&src, &mv.retarget(&target).unwrap_or(target), &staged)?;
             }
-            _ => return Ok(Placed::Skipped),
+            _ => return Ok(None),
         }
         steady = FileId::read(&src)? == before;
         if steady {
             break;
         }
-        txn::discard_staged(staged, Path::new(""))?;
+        txn::discard_staged(&staged, Path::new(""))?;
     }
     ensure!(
         steady,
@@ -438,15 +470,11 @@ fn place_file(
             "another program is modifying the file"
         )
     );
-    checkpoint::reach("add.cache-installing");
-    if txn.install(staged, &dst)? == Installed::Occupied {
-        return Ok(Placed::Occupied);
-    }
-    report.files += 1;
-    report
-        .singles
-        .insert(rel.to_path_buf(), FileId::read(&dst)?);
-    Ok(Placed::Yes)
+    Ok(Some(Ready {
+        rel: rel.to_path_buf(),
+        count: 1,
+        how: How::Install(staged),
+    }))
 }
 
 /// cargo 构建期间会独占锁文件；此时复制 target 会得到写到一半的产物。
@@ -494,6 +522,15 @@ fn mount_overlay(repo: &Repo, worktree: &Path, lower: &Path, target: &Path) -> R
 
 /// 卸载并清理符合条件的叠加挂载。
 pub fn release_overlays(repo: &Repo, matches: impl Fn(&overlay::Mount) -> bool) -> Result<usize> {
+    if overlay::load(&repo.state_dir()).is_empty() {
+        return Ok(0);
+    }
+    let _active = txn::enter(repo)?;
+    release(repo, matches)
+}
+
+/// 调用方须阻止状态目录被清理。
+fn release(repo: &Repo, matches: impl Fn(&overlay::Mount) -> bool) -> Result<usize> {
     let state = repo.state_dir();
     if overlay::load(&state).is_empty() {
         return Ok(0);
@@ -541,31 +578,14 @@ fn registry_file() -> PathBuf {
 }
 
 /// 移除某个仓库里的 cowwt 状态，保留区除外。只动 `.git/cowwt`，不碰任何 worktree。
+/// 有操作正在进行或没能收尾时返回错误，什么都不删。
 pub fn purge_state(git: &Git, common_dir: &Path) -> Result<()> {
     let repo = Repo::at(git, common_dir)?;
     ensure!(
         repo.common_dir == common_dir,
         pick("仓库位置已变化", "the repository has moved")
     );
-    release_overlays(&repo, |_| true)?;
-    txn::tidy(&repo);
-    let kept = !txn::recovered::list(&repo).is_empty();
-    if !kept {
-        return txn::discard_state(&repo, &repo.state_dir());
-    }
-    // 保留区里可能是唯一一份内容，只能由用户自己删除。
-    let recovered = txn::recovered::base(&repo);
-    ui::warn(&tr!(
-        "{} 中有保留的文件，没有删除",
-        "{} has kept files and was not deleted",
-        recovered.display()
-    ));
-    for entry in std::fs::read_dir(repo.state_dir())?.flatten() {
-        if entry.path() != recovered {
-            txn::discard_state(&repo, &entry.path())?;
-        }
-    }
-    Ok(())
+    txn::purge(&repo, || release(&repo, |_| true).map(drop))
 }
 
 pub fn baseline_caches(repo: &Repo) -> Vec<String> {

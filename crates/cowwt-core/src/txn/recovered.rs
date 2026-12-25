@@ -29,6 +29,8 @@ pub struct Kept {
     pub kept_at: u64,
     /// 相对 `root` 的路径。
     pub files: Vec<PathBuf>,
+    /// 没有权限读取的目录，其中的内容没有列在 `files` 里。
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// 保留区所在位置。
@@ -82,19 +84,39 @@ pub fn keep(repo: &Repo, id: &str, root: &Path, rel: &Path, file: &Path) -> Resu
     Ok(to)
 }
 
-fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir.join(rel))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let child = rel.join(entry.file_name());
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            walk(dir, &child, out);
-        } else {
-            out.push(child);
+/// 列出 `dir/rel` 下的文件；读不全的目录记入 `unreadable`。
+fn walk(dir: &Path, rel: &Path, files: &mut Vec<PathBuf>, unreadable: &mut Vec<PathBuf>) {
+    let mut visit = || -> io::Result<()> {
+        for entry in std::fs::read_dir(dir.join(rel))? {
+            let entry = entry?;
+            let child = rel.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                walk(dir, &child, files, unreadable);
+            } else {
+                files.push(child);
+            }
+        }
+        Ok(())
+    };
+    // 不存在说明上次已经放回，只差删除登记。
+    if visit().is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+        unreadable.push(rel.to_path_buf());
+    }
+}
+
+/// 自下而上删除空目录。里面还有任何东西时返回错误，什么内容都不会丢。
+fn remove_empty(dir: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty(&entry.path())?;
         }
     }
+    std::fs::remove_dir(dir)
 }
 
 pub fn list(repo: &Repo) -> Vec<Kept> {
@@ -107,14 +129,20 @@ pub fn list(repo: &Repo) -> Vec<Kept> {
         let info = std::fs::read(entry.path().join(INFO))
             .ok()
             .and_then(|b| serde_json::from_slice::<Info>(&b).ok());
-        let mut files = Vec::new();
-        walk(&entry.path().join(FILES), Path::new(""), &mut files);
+        let (mut files, mut unreadable) = (Vec::new(), Vec::new());
+        walk(
+            &entry.path().join(FILES),
+            Path::new(""),
+            &mut files,
+            &mut unreadable,
+        );
         files.sort();
         out.push(Kept {
             id: entry.file_name().to_string_lossy().into_owned(),
             root: info.as_ref().map(|i| i.root.clone()).unwrap_or_default(),
             kept_at: info.map_or(0, |i| i.kept_at),
             files,
+            unreadable,
         });
     }
     out.sort_by(|a, b| (a.kept_at, &a.id).cmp(&(b.kept_at, &b.id)));
@@ -129,9 +157,19 @@ fn find(repo: &Repo, id: &str) -> Result<Kept> {
 }
 
 /// 放回原位置，返回每个文件的最终位置。原位置已有文件时放在它旁边，绝不覆盖。
+/// 有目录读不到时一个文件都不动，修好权限后可以再次执行。
 pub fn restore(repo: &Repo, id: &str) -> Result<Vec<PathBuf>> {
+    let _active = super::enter(repo)?;
     let kept = find(repo, id)?;
     let dir = base(repo).join(id);
+    if let Some(rel) = kept.unreadable.first() {
+        let at = dir.join(FILES).join(rel);
+        bail!(tr!(
+            "无法读取 {}，没有放回任何文件；修正权限后再试",
+            "cannot read {}, so nothing was restored; fix its permissions and try again",
+            at.display()
+        ));
+    }
     let mut out = Vec::new();
     for rel in &kept.files {
         let from = dir.join(FILES).join(rel);
@@ -145,12 +183,23 @@ pub fn restore(repo: &Repo, id: &str) -> Result<Vec<PathBuf>> {
             .with_context(|| tr!("无法放回 {}", "cannot restore {}", to.display()))?;
         out.push(to);
     }
-    remove_any(&dir)?;
+    // 文件都已移走，剩下的只应是空目录；出现别的东西就原样留着。
+    remove_empty(&dir.join(FILES))
+        .and_then(|()| std::fs::remove_file(dir.join(INFO)))
+        .and_then(|()| std::fs::remove_dir(&dir))
+        .with_context(|| {
+            tr!(
+                "文件已放回，但 {} 中还有内容，没有删除",
+                "the files were restored, but {} still has content and was not deleted",
+                dir.display()
+            )
+        })?;
     Ok(out)
 }
 
 /// 永久删除。调用方必须已经得到用户确认。
 pub fn discard(repo: &Repo, id: &str) -> Result<()> {
+    let _active = super::enter(repo)?;
     let kept = find(repo, id)?;
     Ok(remove_any(&base(repo).join(kept.id))?)
 }

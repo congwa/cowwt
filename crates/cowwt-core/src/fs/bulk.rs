@@ -48,6 +48,7 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::super::id::PERMISSION_BITS;
     use super::super::Kind;
     use super::*;
     use std::os::fd::AsRawFd;
@@ -195,7 +196,7 @@ mod imp {
         let object = c.u32();
         let (created, mtime, ctime) = (c.time(), c.time(), c.time());
         let (uid, gid) = (c.u32(), c.u32());
-        let mode = c.u32() & 0o7777;
+        let mode = c.u32() & PERMISSION_BITS;
         let flags = c.u32();
         let ino = c.u64();
         let (kind, nlink, size) = match object {

@@ -66,16 +66,11 @@ fn compact_preserves_every_attribute() {
     let content = snapshot(&wt);
     let out = sb.cowwt(&repo, &["compact", wt.to_str().unwrap()]);
     let said = text(&ok(&out).stdout);
-    // 以 nosuid 挂载的卷上，批量查询看不到 setuid 位，这样的文件会被跳过。
-    let skipped = said.contains("使用中 1 个");
-    let shared = 40 - usize::from(skipped);
-    assert!(said.contains(&format!("新共享 {shared} 个文件")), "{said}");
+    assert!(said.contains("新共享 40 个文件"), "{said}");
     for (i, file) in files.iter().enumerate() {
         assert_eq!(look(&wt)[i], ours[i], "{file}");
         assert_eq!(look(&repo)[i], theirs[i], "{file}");
-        if !(skipped && file.ends_with("/f4.txt")) {
-            assert!(sb.cloned(&repo.join(file), &wt.join(file)), "{file}");
-        }
+        assert!(sb.cloned(&repo.join(file), &wt.join(file)), "{file}");
     }
     assert!(snapshot(&wt) == content);
     // 否则临时目录无法删除。

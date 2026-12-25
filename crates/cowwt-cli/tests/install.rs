@@ -126,6 +126,39 @@ fn git_hook_covers_tools_that_call_git_directly() {
     };
     direct(&["worktree", "add", "../wt"]);
     assert_eq!(read(&sb.root.join("wt/.env")), "S=1");
+    // 从另一个工作区创建时，按设置取自那里；hook 自己的当前目录已经是新工作区。
+    let other = sb.root.join("wt");
+    write(&other.join(".env"), "S=other");
+    let make = |args: &[&str], dir: &Path| {
+        let mut cmd = Command::new(&real);
+        sb.env(&mut cmd, dir);
+        ok(&cmd.args(args).output().unwrap()).clone()
+    };
+    make(&["worktree", "add", "--detach", "../main1"], &other);
+    assert_eq!(read(&sb.root.join("main1/.env")), "S=1");
+    write(
+        &sb.home.join(".cowwt/config.toml"),
+        "[copy_ignored]\nlocal_from = \"current\"\n",
+    );
+    let at = other.to_str().unwrap();
+    make(&["worktree", "add", "--detach", "../cur1"], &other);
+    make(
+        &["worktree", "add", "--detach", "../../cur2"],
+        &other.join("src"),
+    );
+    make(
+        &["-C", at, "worktree", "add", "--detach", "../cur3"],
+        &sb.root,
+    );
+    make(&["worktree", "add", "--detach", "../cur4"], &repo);
+    for (name, want) in [
+        ("cur1", "S=other"),
+        ("cur2", "S=other"),
+        ("cur3", "S=other"),
+        ("cur4", "S=1"),
+    ] {
+        assert_eq!(read(&sb.root.join(name).join(".env")), want, "{name}");
+    }
     // 普通的切换分支不触发，明确绕过时也不触发。
     direct(&["checkout", "-q", "-b", "other"]);
     ok(&sb.native(&repo, &["worktree", "add", "../raw"]));
@@ -230,6 +263,31 @@ fn cursor_project_file() {
     ok(&sb.native(&repo, &["worktree", "add", "../wt"]));
     ok(&sb.cowwt(&sb.root.join("wt"), &["hook", "cursor"]));
     assert_eq!(read(&sb.root.join("wt/.env")), "S=1");
+
+    // Cursor 用环境变量说明来源；没有时说明改用了主工作区。
+    write(&sb.root.join("wt/.env"), "S=wt");
+    write(
+        &sb.home.join(".cowwt/config.toml"),
+        "[copy_ignored]\nlocal_from = \"current\"\n",
+    );
+    for (name, told, want) in [("told", true, "S=wt"), ("untold", false, "S=1")] {
+        let dir = sb.root.join(name);
+        ok(&sb.native(
+            &repo,
+            &["worktree", "add", "--detach", dir.to_str().unwrap()],
+        ));
+        let mut cmd = Command::new(EXE);
+        sb.env(&mut cmd, &dir);
+        cmd.env_remove("ROOT_WORKTREE_PATH");
+        if told {
+            cmd.env("ROOT_WORKTREE_PATH", sb.root.join("wt"));
+        }
+        let out = cmd.args(["hook", "cursor"]).output().unwrap();
+        ok(&out);
+        assert_eq!(read(&dir.join(".env")), want);
+        let warned = text(&out.stderr).contains("无法确定命令在哪个工作区执行");
+        assert_eq!(warned, !told, "{}", text(&out.stderr));
+    }
 }
 
 #[test]

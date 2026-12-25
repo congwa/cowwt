@@ -11,6 +11,7 @@ use crate::config::{Config, LocalFrom};
 use crate::fs::{can_clone, canonical};
 use crate::lock::FileLock;
 use crate::pattern::Match;
+use cowwt_git_shim::tr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -104,8 +105,6 @@ pub fn checkout_config_in(path: &Path) -> bool {
 /// 选中的源，以及读取基线期间必须持有的共享锁。
 pub struct Selected {
     pub donor: Donor,
-    /// 源与目标提交之间内容不同的路径。
-    pub changed: Vec<Vec<u8>>,
     _lock: Option<FileLock>,
 }
 
@@ -141,7 +140,7 @@ pub fn select(
 
     let heads: Vec<&str> = candidates.iter().map(|d| d.head.as_str()).collect();
     let changed = changed_paths(repo, &heads, target);
-    let (_, _, donor, changed) = candidates
+    let (_, _, donor) = candidates
         .into_iter()
         .zip(changed)
         .filter_map(|(donor, changed)| {
@@ -151,20 +150,19 @@ pub fn select(
             } else {
                 0
             };
-            Some((caches, std::cmp::Reverse(changed.len()), donor, changed))
+            Some((caches, std::cmp::Reverse(changed.len()), donor))
         })
         // 分数相同时取靠前的。
         .reduce(|a, b| if (b.0, b.1) > (a.0, a.1) { b } else { a })?;
     Some(Selected {
         _lock: lock.filter(|_| donor.is_baseline()),
         donor,
-        changed,
     })
 }
 
 /// 各个提交与 `target` 之间不同的路径；对象缺失（例如已被回收）的为 `None`。
 /// 无论有多少个提交，最多启动两个 git 进程。
-pub fn changed_paths(repo: &Repo, commits: &[&str], target: &str) -> Vec<Option<Vec<Vec<u8>>>> {
+fn changed_paths(repo: &Repo, commits: &[&str], target: &str) -> Vec<Option<Vec<Vec<u8>>>> {
     let mut known: HashMap<&str, Option<Vec<Vec<u8>>>> = HashMap::new();
     known.insert(target, Some(Vec::new()));
     let mut others: Vec<&str> = commits.iter().copied().filter(|c| *c != target).collect();
@@ -243,21 +241,38 @@ fn compare_trees<'a>(
 }
 
 /// 单个文件形式的本地配置取自哪个工作区；没有合适的来源时不带入。
-pub fn local_root(repo: &Repo, trees: &[Worktree], cfg: &Config, dst: &Path) -> Option<PathBuf> {
-    let main = trees.first().filter(|w| !w.bare).map(|w| w.root.clone());
+///
+/// `here` 是用户执行命令时所在的目录，不清楚时为 `None`。
+pub fn local_root(
+    trees: &[Worktree],
+    cfg: &Config,
+    dst: &Path,
+    here: Option<&Path>,
+) -> Option<PathBuf> {
+    let dst = canonical(dst);
+    let usable = |w: &&Worktree| !w.bare && canonical(&w.root) != dst;
+    let main = trees.first().filter(usable).map(|w| w.root.clone());
     let current = || {
-        let here = canonical(&repo.git.effective_cwd().ok()?);
+        let here = canonical(here?);
         trees
             .iter()
-            .filter(|w| !w.bare && here.starts_with(canonical(&w.root)))
+            .filter(usable)
+            .filter(|w| here.starts_with(canonical(&w.root)))
             .max_by_key(|w| w.root.as_os_str().len())
             .map(|w| w.root.clone())
     };
-    let root = match cfg.local_from {
+    match cfg.local_from {
         LocalFrom::Main => main.or_else(current),
-        LocalFrom::Current => current().or(main),
-    }?;
-    (canonical(&root) != canonical(dst)).then_some(root)
+        LocalFrom::Current => current().or_else(|| {
+            let main = main?;
+            crate::ui::warn(&tr!(
+                "无法确定命令在哪个工作区执行，本地配置改为取自主工作区 {}",
+                "could not tell which worktree the command ran in, so local config comes from the main worktree {}",
+                main.display()
+            ));
+            Some(main)
+        }),
+    }
 }
 
 /// 粗略评估某个工作区拥有多少可复用的缓存目录。

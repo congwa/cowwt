@@ -17,6 +17,7 @@ pub mod git;
 pub mod interrupt;
 pub mod lock;
 pub mod ops;
+pub mod origin;
 pub mod pattern;
 pub mod relocate;
 pub mod sched;

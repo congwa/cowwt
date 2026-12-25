@@ -30,6 +30,7 @@ pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baselin
 }
 
 fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
+    let _active = txn::enter(repo)?;
     txn::tidy(repo);
     let trees = repo.worktrees()?;
     let _lock = write_lock(repo)?;
@@ -110,11 +111,7 @@ fn build(
         bail!(pick("该卷不支持写时复制，热基线会占用完整空间；如需在 Linux 上叠加共享，请设置 fallback = \"overlay\"", "this volume does not support copy-on-write, so a warm baseline would take up its full size. To share it through an overlay on Linux, set fallback = \"overlay\""));
     }
 
-    let changed = donor::changed_paths(repo, &[&donor.head], commit)
-        .pop()
-        .flatten()
-        .with_context(|| pick("无法比较提交", "cannot compare the commits"))?;
-    let mut scan = tracked::scan(git, &donor, repo.hash, &changed, &repo.state_dir())?;
+    let mut scan = tracked::scan(git, &donor, repo.hash, Some(commit), &repo.state_dir())?;
     let mut txn = Txn::beside(repo, tree)?;
     if can_clone && !donor.has_private_checkout_config() {
         let placed = Rules::read(repo.git_cmd(), &repo.common_dir, &donor.root, scan.index())
@@ -195,6 +192,7 @@ fn largest_cache(trees: &[Worktree], cfg: &Config) -> Option<Donor> {
 
 /// 删除当前基线。仍被叠加挂载引用的旧代会保留到挂载释放之后。
 pub fn clear(repo: &Repo) -> Result<bool> {
+    let _active = txn::enter(repo)?;
     let _lock = write_lock(repo)?;
     let existed = Baseline::current(repo).is_some();
     txn::discard_state(repo, &state_file(repo))?;

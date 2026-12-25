@@ -111,7 +111,14 @@ impl Git {
 
     /// 命令行是否临时覆盖了会影响检出内容的配置。
     pub fn overrides_checkout_config(&self) -> bool {
-        const KEYS: [&str; 3] = ["core.autocrlf", "core.eol", "filter."];
+        const KEYS: [&str; 6] = [
+            "core.autocrlf",
+            "core.eol",
+            "core.symlinks",
+            "core.attributesfile",
+            "core.sparsecheckout",
+            "filter.",
+        ];
         self.globals.iter().any(|a| {
             let text = a.to_string_lossy().to_ascii_lowercase();
             KEYS.iter()

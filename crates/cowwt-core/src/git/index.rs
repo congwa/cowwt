@@ -272,6 +272,11 @@ impl Index {
         &self.data[at..at + self.hash.len()]
     }
 
+    /// 读入时的完整内容。
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// 条目已就位：写入新文件的 stat。
     pub fn adopt(&mut self, i: usize, st: &Stat) {
         let at = self.entries[i].offset;

@@ -162,6 +162,11 @@ impl Rules {
             .is_some_and(|v| truthy(v))
     }
 
+    /// 符号链接是否检出为真正的链接；否则是内容为链接目标的普通文件。
+    pub fn real_symlinks(&self) -> bool {
+        self.config.get("core.symlinks").is_none_or(|v| truthy(v))
+    }
+
     fn autocrlf(&self) -> bool {
         self.config.get("core.autocrlf").is_some_and(|v| truthy(v))
     }

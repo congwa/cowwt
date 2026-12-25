@@ -718,6 +718,40 @@ fn compact_never_loses_the_last_edit() {
     }
 }
 
+/// 换上去的文件随即被改写并恢复 mtime：索引不能把它登记成没有改动。
+#[cfg(target_os = "macos")]
+#[test]
+fn compact_never_hides_an_edit_from_git() {
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    age(&sb, &wt);
+    let args = ["compact", "--fast", wt.to_str().unwrap()];
+    for (point, how, file) in [
+        ("compact.swapped", Edit::InPlace, "src/m1/f1.txt"),
+        ("compact.judging", Edit::InPlace, "src/m2/f2.txt"),
+        ("compact.settled", Edit::InPlace, "src/m3/f3.txt"),
+        ("compact.swapped", Edit::Replace, "src/m4/f4.txt"),
+    ] {
+        // 先拆开，保证它会被处理。
+        let path = wt.join(file);
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, data).unwrap();
+        age(&sb, &wt);
+        let run = sb.pause_at(&repo, "cowwt", &args, point);
+        let edited = sneak(&path, how);
+        ok(&run.resume());
+        assert!(read(&path) == edited, "{point}");
+        assert_eq!(sb.status(&wt), format!(" M {file}\n"), "{point} {how:?}");
+        let diff = ok(&sb.native(&wt, &["diff", "--name-only"])).clone();
+        assert_eq!(text(&diff.stdout), format!("{file}\n"));
+        restore(&sb, &wt, &[file]);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())

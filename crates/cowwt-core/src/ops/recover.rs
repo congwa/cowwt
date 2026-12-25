@@ -25,7 +25,7 @@ pub fn silently_changed(repo: &Repo, tree: &Worktree) -> Result<Vec<PathBuf>> {
     })?;
     let git_dir = tree.git_dir().unwrap_or_else(|| repo.common_dir.clone());
     let state = repo.state_dir();
-    let scan = tracked::scan(&repo.git, &donor, repo.hash, &[], &state)?;
+    let scan = tracked::scan(&repo.git, &donor, repo.hash, None, &state)?;
     let rules = Rules::read(
         repo.git.at(&tree.root),
         &repo.common_dir,

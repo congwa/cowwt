@@ -181,7 +181,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 cowwt uninstall
 ```
 
-它会移除 shim、启动文件中的标记块、git 全局配置、hook 和热基线。你在安装之后对这些文件做的其他修改会保留，所有工作区都不受影响。随后用安装时的方式删除程序本身，例如 `npm uninstall -g cowwt`。
+它会移除 shim、启动文件中的标记块、git 全局配置、hook 和热基线。你在安装之后对这些文件做的其他修改会保留，所有工作区都不受影响。有 cowwt 操作正在某个仓库中运行时，不清理该仓库并以 1 退出，等它结束后再运行一次即可。随后用安装时的方式删除程序本身，例如 `npm uninstall -g cowwt`。
 
 请先运行 `cowwt uninstall` 再删除程序。顺序颠倒也不会影响 git：失效的 shim 会被跳过；但如果启用过 `--claude-hook`，需要手动从 Claude Code 的设置里删掉它。
 

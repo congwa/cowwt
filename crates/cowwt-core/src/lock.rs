@@ -1,5 +1,6 @@
 //! 跨进程文件锁（Unix `flock` / Windows `LockFileEx`，由标准库封装）。
 
+use crate::fs::FileId;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
@@ -36,6 +37,14 @@ impl FileLock {
         Ok(Self(f))
     }
 
+    /// 锁住的是不是 `path` 上此刻的那个文件。等待期间它可能已被删除并重新建立。
+    pub fn is_at(&self, path: &Path) -> bool {
+        match (FileId::of(&self.0), FileId::read(path)) {
+            (Ok(mine), Ok(now)) => mine.same_object(&now),
+            _ => false,
+        }
+    }
+
     /// 立即独占一个已经存在的文件；不存在或被占用时返回 `None`。
     pub fn existing(path: &Path) -> Option<Self> {
         let f = OpenOptions::new().read(true).append(true).open(path).ok()?;
@@ -51,6 +60,21 @@ impl FileLock {
         let mut text = String::new();
         f.read_to_string(&mut text)?;
         Ok(text)
+    }
+
+    /// 只试一次；被占用时返回 `Ok(None)`，无法建立锁文件时返回错误。
+    pub fn attempt(path: &Path, exclusive: bool) -> io::Result<Option<Self>> {
+        let f = open(path)?;
+        let got = if exclusive {
+            f.try_lock()
+        } else {
+            f.try_lock_shared()
+        };
+        match got {
+            Ok(()) => Ok(Some(Self(f))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
     }
 
     /// 最多等待 `limit`。超时、收到中断或无法建立锁文件时返回 `None`，

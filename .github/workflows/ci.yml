@@ -38,8 +38,9 @@ jobs:
           hdiutil attach -nobrowse hfs2.sparseimage
       - name: 系统卷
         run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
+      # 它以 nosuid 挂载，单元测试的临时目录也放进去。
       - name: 独立 APFS 卷
-        run: COWWT_TEST_DIR=/Volumes/apfs2 cargo test -p cowwt-cli --features checkpoints --no-fail-fast
+        run: TMPDIR=/Volumes/apfs2 COWWT_TEST_DIR=/Volumes/apfs2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
       - name: 不支持写时复制的 HFS+ 卷
         run: COWWT_TEST_DIR=/Volumes/hfs2 cargo test -p cowwt-cli --features checkpoints --no-fail-fast
       - name: npm 安装流程

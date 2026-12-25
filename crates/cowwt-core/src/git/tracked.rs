@@ -16,7 +16,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-const ATTRIBUTES: &str = ".gitattributes";
+/// 内容会影响其他文件检出结果的文件。
+const RULE_FILES: [&str; 2] = [".gitattributes", ".lfsconfig"];
 /// 只有支持目录级克隆的平台才值得把整目录合并成一次操作。
 const MERGE_DIRS: bool = cfg!(target_os = "macos");
 
@@ -97,7 +98,7 @@ pub struct DonorScan {
     /// 父目录在前。
     folders: Vec<Folder>,
     unknown: Vec<Unknown>,
-    /// 目标提交中 `.gitattributes` 不同的目录，其下文件的检出结果可能不同。
+    /// 目标提交中 [`RULE_FILES`] 与源索引不同的目录，其下文件的检出结果可能不同。
     tainted: Vec<PathBuf>,
 }
 
@@ -164,20 +165,14 @@ impl DonorScan {
     }
 }
 
-/// 扫描源目录。`changed` 是源与目标提交之间不同的路径。
+/// 扫描源目录。`target` 是即将检出的提交；只列出文件、不打算克隆源码时不需要。
 pub fn scan(
     git: &Git,
     donor: &Donor,
     hash: HashKind,
-    changed: &[Vec<u8>],
+    target: Option<&str>,
     scratch: &Path,
 ) -> Result<DonorScan> {
-    let tainted: Vec<PathBuf> = changed
-        .iter()
-        .map(|p| local_path(p))
-        .filter(|p| p.file_name() == Some(OsStr::new(ATTRIBUTES)))
-        .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
-        .collect();
     // 先取时间再读内容：期间索引若被改写，只会让判断更保守。
     let mtime = Stat::read(&donor.index)
         .with_context(|| pick("无法读取源索引", "cannot read the source index"))?
@@ -187,7 +182,73 @@ pub fn scan(
         .and_then(|bytes| Index::parse(bytes, hash))
         // 拆分索引与稀疏目录索引：让 git 在临时副本上转换，不改动源的索引。
         .or_else(|_| converted(git, donor, hash, scratch))?;
-    survey(donor, index, mtime, tainted)
+    let comparing = target
+        .map(|commit| Comparing::start(git, donor, &index, commit, scratch))
+        .transpose()?;
+    let mut scan = survey(donor, index, mtime)?;
+    if let Some(comparing) = comparing {
+        scan.tainted = comparing.tainted()?;
+    }
+    Ok(scan)
+}
+
+/// 比较源索引与目标提交，与目录扫描同时进行。
+///
+/// 只比较两个提交不够：源可能暂存了还没有提交的属性文件，它的磁盘内容是按那份规则检出的。
+struct Comparing {
+    child: std::process::Child,
+    /// 索引的私有副本，保证比较的正是之后使用的那一份。
+    copy: PathBuf,
+}
+
+impl Comparing {
+    #[allow(clippy::disallowed_methods)]
+    fn start(
+        git: &Git,
+        donor: &Donor,
+        index: &Index,
+        commit: &str,
+        scratch: &Path,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(scratch)?;
+        let copy = unique_sibling(&scratch.join("index"));
+        let child = std::fs::write(&copy, index.bytes()).and_then(|()| {
+            donor
+                .git(git, &copy)
+                .args(["-c", "core.fsmonitor=false", "diff-index", "--cached"])
+                .args(["--name-only", "--no-renames", "-z", commit, "--"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        match child {
+            Ok(child) => Ok(Self { child, copy }),
+            Err(e) => {
+                let _ = std::fs::remove_file(&copy);
+                Err(e.into())
+            }
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn tainted(self) -> Result<Vec<PathBuf>> {
+        let out = self.child.wait_with_output();
+        let _ = std::fs::remove_file(&self.copy);
+        let out = out?;
+        anyhow::ensure!(out.status.success(), "git diff-index failed");
+        Ok(out
+            .stdout
+            .split(|&b| b == 0)
+            .map(local_path)
+            .filter(|p| {
+                RULE_FILES
+                    .iter()
+                    .any(|n| p.file_name() == Some(OsStr::new(n)))
+            })
+            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
+            .collect())
+    }
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -217,12 +278,7 @@ fn converted(git: &Git, donor: &Donor, hash: HashKind, scratch: &Path) -> Result
     result
 }
 
-fn survey(
-    donor: &Donor,
-    index: Index,
-    index_mtime: (u32, u32),
-    tainted: Vec<PathBuf>,
-) -> Result<DonorScan> {
+fn survey(donor: &Donor, index: Index, index_mtime: (u32, u32)) -> Result<DonorScan> {
     let tree = Dir::build(&index);
     let seed = vec![(PathBuf::new(), &tree)];
     let mut folders = sched::walk(Channel::Read, seed, |(rel, dir), more| {
@@ -242,7 +298,7 @@ fn survey(
         tree,
         folders,
         unknown,
-        tainted,
+        tainted: Vec::new(),
     })
 }
 
@@ -434,6 +490,7 @@ fn vouched(
         .iter()
         .filter(|f| scan.tainted.is_empty() || !scan.is_tainted(&f.rel))
         .flat_map(|f| &f.present)
+        .filter(|p| p.id.kind != Kind::Symlink || rules.real_symlinks())
         .collect();
     let items = list.iter().map(|p| scan.item(p, p.id)).collect();
     let ok = evidence::vouch(state_dir, donor, rules, workspace, items)?;

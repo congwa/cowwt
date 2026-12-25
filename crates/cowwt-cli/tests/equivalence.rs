@@ -384,3 +384,72 @@ fn target_on_another_volume() {
     assert_eq!(read(&wt.join(".env")), "S=1");
     assert!(!wt.join("node_modules").exists());
 }
+
+/// 源暂存了还没有提交的属性文件：它的磁盘内容按那份规则检出，不能带到新工作区。
+#[test]
+fn staged_attributes_do_not_leak() {
+    for rule in ["*.txt working-tree-encoding=UTF-16", "*.txt text eol=crlf"] {
+        for committed in [false, true] {
+            let sb = Sandbox::new();
+            let repo = sb.repo("repo");
+            let attributes = repo.join(".gitattributes");
+            if committed {
+                // 反过来：提交里有，源的暂存区里删掉了。
+                write(&attributes, &format!("{rule}\n"));
+                ok(&sb.native(&repo, &["add", ".gitattributes"]));
+                ok(&sb.native(&repo, &["commit", "-qm", "attributes"]));
+                ok(&sb.native(&repo, &["rm", "-q", "--cached", ".gitattributes"]));
+                std::fs::remove_file(&attributes).unwrap();
+            } else {
+                write(&attributes, &format!("{rule}\n"));
+                ok(&sb.native(&repo, &["add", ".gitattributes"]));
+            }
+            std::fs::remove_file(repo.join("a.txt")).unwrap();
+            ok(&sb.native(&repo, &["checkout-index", "-f", "a.txt"]));
+            ok(&sb.native(&repo, &["update-index", "-q", "--refresh"]));
+            // 部分 git 只比较到秒。
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            ok(&sb.native(&repo, &["update-index", "--force-write-index"]));
+            ok(&sb.native(&repo, &["worktree", "add", "--detach", "../native"]));
+            ok(&sb.git(&repo, &["worktree", "add", "--detach", "../plain"]));
+            ok(&sb.cowwt(&repo, &["add", "--verify", "--detach", "../verified"]));
+            let want = snapshot(&sb.root.join("native"));
+            assert_ne!(
+                std::fs::read(repo.join("a.txt")).unwrap(),
+                want["a.txt"].1,
+                "源的内容应当不同"
+            );
+            for name in ["plain", "verified"] {
+                let wt = sb.root.join(name);
+                assert!(snapshot(&wt) == want, "{rule} {committed} {name}");
+                assert_eq!(sb.status(&wt), "");
+            }
+        }
+    }
+}
+
+/// 不使用符号链接的仓库里，链接应当检出成普通文件。
+#[cfg(unix)]
+#[test]
+fn symlinks_disabled() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    let disable: &[&str] = &["-c", "core.symlinks=false"];
+    let check = |extra: &[&str], name: &str| {
+        let run = |how: &str, bin: fn(&Sandbox, &std::path::Path, &[&str]) -> _| {
+            let at = format!("../{name}-{how}");
+            let mut args = extra.to_vec();
+            args.extend(["worktree", "add", "--detach", &at]);
+            let out: std::process::Output = bin(&sb, &repo, &args);
+            ok(&out);
+            snapshot(&sb.root.join(&at[3..]))
+        };
+        let want = run("native", |sb, dir, args| sb.native(dir, args));
+        let got = run("cowwt", |sb, dir, args| sb.git(dir, args));
+        assert!(got == want, "{name}");
+        assert!(want["link"].0.starts_with("file"), "{:?}", want["link"]);
+    };
+    check(disable, "command-line");
+    ok(&sb.native(&repo, &["config", "core.symlinks", "false"]));
+    check(&[], "config");
+}

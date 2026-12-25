@@ -49,6 +49,16 @@ fn show(k: &Kept) {
     for file in k.files.iter().take(LISTED) {
         println!("    {}", file.display());
     }
+    for dir in &k.unreadable {
+        let dir = dir.display();
+        println!(
+            "    {}",
+            tr!(
+                "无法读取的目录 {dir}/，其中的内容没有列出",
+                "unreadable directory {dir}/, its content is not listed"
+            )
+        );
+    }
     if k.files.len() > LISTED {
         let more = k.files.len() - LISTED;
         println!("    {}", tr!("以及另外 {more} 个", "and {more} more"));

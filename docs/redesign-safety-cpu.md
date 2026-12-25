@@ -109,6 +109,8 @@ struct FileId {
 }
 ```
 
+`mode` 不含 setuid 与 setgid：以 `nosuid` 挂载的卷上，批量查询看不到这两位，单独查询却看得到（已实测）。改动它们会更新 `ctime`，不影响身份判断；元数据摘要与恢复仍使用完整权限位。
+
 `BulkScan` 一次取回整个目录的名字、`FileId` 与共享标识：
 
 | 平台 | 实现 | 共享标识 |
@@ -121,7 +123,7 @@ struct FileId {
 
 ### 4. `evidence/`：内容可信证据
 
-**检出规则指纹**。把影响检出结果的输入合成一个摘要：`core.autocrlf`、`core.eol`、`core.symlinks`、全部 `filter.*`、`info/attributes`、`core.attributesFile` 指向的内容。目标提交里的 `.gitattributes` 差异沿用现有的子树判定。
+**检出规则指纹**。把影响检出结果的输入合成一个摘要：`core.autocrlf`、`core.eol`、`core.symlinks`、全部 `filter.*`、`info/attributes`、`core.attributesFile` 指向的内容。`.gitattributes` 与 `.lfsconfig` 的差异按子树判定：比较源的索引副本与目标提交，因此暂存但未提交的改动也算在内。`core.symlinks` 为假时，符号链接不进入可信集合。
 
 **源的核对记录**。每个源在 `.git/cowwt/evidence/` 下存一份记录，内容是一组事实编号：
 
@@ -159,17 +161,18 @@ impl Txn {
     fn stage(&self) -> &Path;
     fn install(&mut self, staged: &Path, to: &Path) -> Result<Installed>; // 已存在返回 Occupied
     fn swapping(&mut self, batch: &[Swap]) -> Result<()>;    // 交换之前先写日志
-    fn quarantine(&mut self, path: &Path) -> Result<PathBuf>;
+    fn quarantine(&mut self, path: &Path) -> Result<Option<PathBuf>>; // 已不存在返回 None
     fn delete_quarantined(&self) -> Result<()>;
     fn finish(self);                                          // 清理暂存区与日志
 }
-// 分支的条件更新在 txn::refs，回滚的编排在 ops/rollback.rs
+// 分支的条件更新在 txn::refs，登记的归属在 txn::registration，回滚的编排在 ops/rollback.rs
 ```
 
 - **暂存区**：`add` 与 `fill` 放在目标目录旁边 `.cowwt-<id>/`；`compact` 放在 `.git/cowwt/txn/<id>/`，不在用户目录里产生文件监听事件。无法在同卷建立时不克隆，走原生检出。
 - **不覆盖安装**：macOS `renamex_np(RENAME_EXCL)`，Linux `renameat2(RENAME_NOREPLACE)`，Windows `MoveFileExW` 不带 `REPLACE_EXISTING`。
 - **日志**：每个会改变用户可见状态的动作，先写 `.git/cowwt/journal/<id>` 再执行。日志文件由所属进程持锁；下次运行工作区相关命令时，凡是拿得到锁的日志都属于已死进程，按记录收尾。
-- **保留区**：无法判定归属的文件放进 `.git/cowwt/recovered/<id>/`，保留原相对路径。cowwt 从不自动清空它，`cowwt uninstall` 也会留下。放回时原位置已有文件，就以 `<文件名>.recovered-<id>` 放在旁边。
+- **保留区**：无法判定归属的文件放进 `.git/cowwt/recovered/<id>/`，保留原相对路径。cowwt 从不自动清空它，`cowwt uninstall` 也会留下。放回时原位置已有文件，就以 `<文件名>.recovered-<id>` 放在旁边。有目录读不到时一个文件都不动；结束时只删除确认为空的目录，从不递归删除。
+- **与卸载互斥**：`add`、`fill`、`compact`、热基线刷新与清除、保留区操作、遗留事务收尾都共享持有 `.git/cowwt.lock`，它放在状态目录之外。卸载独占它，拿不到就不清理。拿到后先收尾遗留事务，仍有日志或暂存区时保留全部状态并返回错误。
 
 ### 6. `share/`：已有文件的安全去重
 
@@ -204,7 +207,7 @@ impl Txn {
 
 `com.apple.provenance` 由系统写入，不参与元数据核对。
 
-以下文件不参与配对或计入“不支持”，其余文件照常完成：可执行位与索引不一致的文件、带有“禁止删除” ACL 或位于只读目录中的文件、内容尚在云端或受系统保护的文件。以 `nosuid` 挂载的 APFS 卷上，批量扫描看不到 setuid 位，这类文件计入“使用中”并保持原样。
+以下文件不参与配对或计入“不支持”，其余文件照常完成：可执行位与索引不一致的文件、带有“禁止删除” ACL 或位于只读目录中的文件、内容尚在云端或受系统保护的文件。以 `nosuid` 挂载的 APFS 卷上，批量扫描看不到 setuid 位，由单独查询取得，去重后同样保留。
 
 **去重记录**。Linux 与 Windows 把已共享的文件对按两端 `FileId` 记入 `.git/cowwt/evidence/`；三个平台都记录“比较过，内容不同”。两端身份都没变时直接跳过，不再读内容。
 
@@ -225,7 +228,9 @@ evidence：确定可信文件集
   ▼
 git reset --hard                                    补齐其余文件，与原生输出一致
   ▼
-缓存：暂存区内克隆 → 复核源目录 → 重定位 → 不覆盖安装
+缓存：暂存区内克隆 → 复核源目录 → 重定位，直到全部备好
+  ▼
+一起不覆盖安装                                      从这里起视为创建完成，不再回滚
   ▼
 post-checkout
 ```
@@ -247,22 +252,25 @@ post-checkout
 | 目录（`node_modules`、`target` 等） | 与源码同一个源 | 构建工具依赖 mtime 一致 |
 | 单个文件（`.env`、`.env.local` 等） | 主工作区；裸仓库取执行命令的工作区 | 内容代表环境，不能因为别处缓存多就换来源 |
 
-新增 `[copy_ignored] local_from = "main" | "current"`，默认 `"main"`。来源没有该文件就不带入，也不去别的工作区寻找。热基线不再保存单个文件，避免密钥长期留在隐藏目录。创建摘要里写明本地配置来自哪里。
+新增 `[copy_ignored] local_from = "main" | "current"`，默认 `"main"`。hook 里的当前目录已经是新工作区，`"current"` 沿父进程找到第一个当前目录在新工作区之外的进程，也就是执行中的 git；Cursor 由环境变量 `ROOT_WORKTREE_PATH` 给出。都得不到时说明并改用主工作区。来源没有该文件就不带入，也不去别的工作区寻找。热基线不再保存单个文件，避免密钥长期留在隐藏目录。创建摘要里写明本地配置来自哪里。
 
 ### 9. 回滚
 
 目录回滚遵循不变量 3：
 
-1. 等待 git 子进程退出。
-2. 把目标目录改名到暂存区。改名失败说明仍被占用，保留目录并报告。
-3. 找出不属于本次操作的内容：
-   - 目标提交之外、也不在安装清单里的文件；
-   - 安装后出现在缓存目录里的新条目；
-   - 被跟踪路径上，内容既不等于目标内容、也不是其前缀的文件。前缀是 git 检出到一半的产物。使用 LFS 或自定义过滤器的文件，用 `git hash-object --stdin-paths` 转换后再比较。
-4. 没有外部内容：删除，并用 `git worktree remove --force --force <路径>` 只注销这一个登记（目录已移走时同样有效，已实测）。
-5. 有外部内容：不覆盖地改名放回，保留登记，列出这些文件，退出码保持 git 的失败码。
+1. 登记成功后、释放登记锁之前，在 `.git/worktrees/<名称>/cowwt-owner` 写入随机标记，创建成功后删除。路径与名称都可能被别人重新使用，归属只看标记。没能写入时回滚不动任何东西。
+2. 等待 git 子进程退出，把目标目录改名到暂存区。改名失败说明仍被占用，保留目录并报告；目录已不存在时只注销登记；登记中的位置已经改变，说明工作区被 `git worktree move` 移走，保持原样。
+3. 核对移出的目录指向的登记与标记。不是本次创建的就放回，什么都不动。
+4. 判断其中的内容：
+   - 目标提交之外、也不在安装清单里的文件，是外部内容；
+   - 被跟踪路径上，内容完整等于检出结果的，属于本次操作。使用 LFS 或自定义过滤器的文件，用 `git hash-object --stdin-paths` 转换后再比较；
+   - 其余的，如果 git 已经检出完成，一律是外部内容。如果检出中途停止，空文件或只有前半段的文件无法区分是没写完还是被改过，移入保留区；其他是外部内容。
+5. 没有外部内容：删除目录，并按标记注销登记。注销先把登记目录改名到 `.git/cowwt/unregistered/<标记>/`，再次核对后删除，不符就放回；中途被终止时由下一个命令收尾。目标目录原本存在时，不覆盖地放回同样属性的空目录。
+6. 有外部内容：不覆盖地改名放回，保留登记，列出这些文件，退出码保持 git 的失败码。
 
-这比原生 git 更保守：原生会直接删除。只在“创建失败且有外部文件”时有差别。不再调用 `git worktree prune`。
+缓存全部备好之后才开始安装，此前工作区里没有任何缓存。安装开始后工作区已经完整，再收到中断时保留它，跳过 hook，以 130 退出，因此回滚不需要判断缓存。
+
+这比原生 git 更保守：原生会直接删除。只在“创建失败且有外部文件”时有差别。不调用 `git worktree prune`，也不按路径执行 `git worktree remove`。
 
 分支回滚使用 `git update-ref --stdin` 事务，带上本次写入的值作为预期旧值：
 
@@ -276,9 +284,10 @@ post-checkout
 `compact` 在 macOS 上会换 inode。去重后由 cowwt 自己更新索引，取代 `update-index --refresh`：
 
 1. 按 git 协议独占创建 `index.lock`。已存在就放弃，下次 `git status` 会自行核对。
-2. 只有交换前的 `FileId` 与索引条目匹配的文件才更新 stat。
-3. 原字节就地改写 stat 字段并重算结尾校验和，保留全部扩展。
-4. 拆分索引等无法就地改写的格式，改用 `git update-index --refresh`，并检查其退出状态。
+2. 只有交换前的 `FileId` 与索引条目匹配、并且换上去的文件再次核对过内容的，才更新 stat。
+3. 写入前等到这些文件的 ctime 所在的那一秒过去，再核对一次身份。不少 git 构建只按秒比较时间（系统自带的 git 已实测如此），而换上去的文件 mtime 很旧，同一秒内恢复了 mtime 的改动会被当成没有改动。
+4. 原字节就地改写 stat 字段并重算结尾校验和，保留全部扩展。
+5. 拆分索引等无法就地改写的格式，改用 `git update-index --refresh`，并检查其退出状态。
 
 Linux 与 Windows 原地去重不换 inode，不需要这一步。
 
@@ -299,6 +308,8 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 | 单个文件失败 | 记录并继续，不再中断整个工作区 |
 | `compact --dry-run` | 只报告将处理的数量与大小 |
 | `cowwt recover list / restore / drop` | 查看、放回、删除保留区内容；`drop` 需要确认 |
+| 创建中断 | 缓存开始安装前完全回滚；之后保留工作区，退出码 130 |
+| `cowwt uninstall` | 仓库中有操作在运行或没能收尾时不清理该仓库，退出码 1 |
 | `cowwt doctor` | 增加：未收尾的日志、保留区内容、当前平台的去重协议 |
 | 配置 | `verify = "stat" \| "content"`、`jobs`、`[copy_ignored] local_from` |
 
@@ -306,7 +317,7 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 
 | 操作 | 保证 | 边界 |
 | --- | --- | --- |
-| `add` | 任何通过写入、截断、改名对源做的并发修改，都不会以“干净”状态进入新工作区 | 正在用内存映射改写源文件的程序不会更新时间戳，git 自己也察觉不到；需要覆盖这种情况时使用 `verify = "content"` |
+| `add` | 任何通过写入、截断、改名对源做的并发修改，都不会以“干净”状态进入新工作区 | 正在用内存映射改写源文件的程序不会更新时间戳，git 自己也察觉不到；需要覆盖这种情况时使用 `verify = "content"`。创建后的一秒内，保持大小并恢复 mtime 的改动，只按秒比较时间的 git 看不出来；为此让每次创建多等一秒不值得 |
 | `compact`，Linux | 内核保证比较与共享之间没有写入 | 无 |
 | `compact`，Windows | 独占期间没有其他句柄 | 仅剩内存映射的写入者不占用共享模式；因为原地操作，写入不会丢到别的文件 |
 | `compact`，macOS | 本用户进程的句柄与映射写入不会丢失；冲突双方都保留 | 普通权限看不到其他用户与 root 进程的句柄（实测 823 个进程中 225 个不可见）。这类进程持续写入工作区时，不应运行 `compact` |
@@ -336,7 +347,10 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 - `rules.rs` 规则指纹与属性分类；`verify.rs` `attributes.rs` 写出私有属性文件；`verify.rs` 四种核对方式；`store.rs` 核对与去重记录，带版本号和校验和，原子替换。
 
 **`cowwt-core/src/txn/`**
-- `mod.rs` 事务接口；`journal.rs` 日志与崩溃恢复；`recovered.rs` 保留区；`refs.rs` 引用条件更新。
+- `mod.rs` 事务接口；`journal.rs` 日志与崩溃恢复；`recovered.rs` 保留区；`refs.rs` 引用条件更新；`registration.rs` 登记的归属与注销；`active.rs` 与卸载互斥。
+
+**`cowwt-core/src/origin.rs`**
+- 从 hook 查明执行 git 时所在的目录（macOS、Linux）。
 
 **`cowwt-core/src/share/`**
 - `linux.rs`、`windows.rs`、`macos.rs` 三种协议；`mod.rs` 统一结果类型与统计。
@@ -375,7 +389,7 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 
 **测试设施**
 - `checkpoints` 编译特性：在扫描后、克隆后、安装前后、交换前后、判定前、写索引前提供暂停点，由测试进程控制。发布构建不包含。
-- `tests/concurrency.rs`、`tests/crash.rs`、`tests/metadata.rs`；`clippy.toml` 的 `disallowed-methods`。
+- `tests/concurrency.rs`、`tests/crash.rs`、`tests/metadata.rs`、`tests/ownership.rs`；`clippy.toml` 的 `disallowed-methods`。
 
 ### 实施前置条件
 
@@ -403,6 +417,23 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 | 切换 `core.autocrlf`、`core.eol`、增删过滤器后创建 | 与原生 `git worktree add` 逐字节一致 |
 | LFS 文件已下载、仅有指针两种情况 | 与原生一致，核对过程不访问网络 |
 | 主工作区与缓存更多的工作区各有 `.env` | 取主工作区的；缓存仍取自后者 |
+| 源暂存了未提交的 `.gitattributes`（UTF-16、CRLF），或暂存了删除；普通与 `--verify` 各一遍 | 与原生逐字节一致 |
+| `core.symlinks=false`，分别写在配置里与命令行上 | 与原生一致，链接检出为普通文件 |
+| `local_from = "current"`，从工作区、子目录、`git -C` 触发 hook，以及 Cursor | 取自执行命令的工作区；无法得知时有提示 |
+
+**归属与互斥**
+
+| 场景 | 期望 |
+| --- | --- |
+| 回滚期间，另一个进程用 cowwt 或原生 git 在同一路径新建工作区，分目录移走前后 | 对方的工作区、登记、分支与文件都在 |
+| 回滚前新工作区被 `git worktree move` 移走 | 工作区、登记与分支都在 |
+| 检出完成后清空、截短、同长度改写被跟踪的文件，再中断 | 目录与登记保留，文件被列出 |
+| 检出中途失败时，被跟踪的文件为空或只有前半段 | 完全清理，这些文件可从保留区放回 |
+| 缓存备好前后分别中断；安装后原地写入、原子替换缓存文件 | 之前完全清理；之后工作区与改动都保留 |
+| 目标是已有的空目录，中断后重试 | 目录及其权限不变，登记已注销，重试成功 |
+| 注销登记途中被终止 | 下一个命令完成注销；不属于本次的登记放回原处 |
+| 保留区中有权限为 000 的目录 | 放回操作报错且不动任何文件；恢复权限后重试成功 |
+| 去重途中执行卸载；遗留事务无法收尾时执行卸载 | 拒绝清理并返回 1，唯一的内容仍在；之后可以正常卸载 |
 
 **去重**
 
@@ -418,6 +449,8 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 | 一个文件无法处理 | 其余文件正常完成 |
 | 去重后修改任意一端 | 另一端不变 |
 | 去重后执行 `git status` | 结果与去重前一致，索引扩展保留 |
+| 换上去的文件在判定前后被原地改写或替换，大小与 mtime 不变 | `git status` 与 `git diff` 显示改动 |
+| 以 `nosuid` 挂载的 APFS 卷上带 setuid 的文件 | 正常共享，权限不变 |
 
 **崩溃恢复**：在每个暂停点用 `SIGKILL` 终止进程，再次运行后没有内容丢失、没有残留暂存区，日志清空。
 

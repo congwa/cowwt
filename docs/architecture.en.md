@@ -31,15 +31,31 @@ Install without overwriting; write index entries only for confirmed files
   ▼
 git reset --hard                            Fill in the differences; output matches plain git
   ▼
-Bring caches: allowlist ∩ content the target worktree really ignores
-              → relocate absolute paths in the staging area → install without overwriting
+Prepare caches: allowlist ∩ content the target worktree really ignores
+                → relocate absolute paths in the staging area
+  ▼
+Once all are ready, install them together   From here on the worktree is complete
+without overwriting                         and is no longer rolled back
   ▼
 post-checkout hook                          Arguments, environment and exit code match plain git
 ```
 
 If cloning the source files fails, only the staging area is discarded and `git reset --hard` checks everything out from scratch.
 
-If the checkout fails or an interrupt signal arrives, the directory is first moved to the staging area and searched for files that other programs put there. If there are none, it is deleted and the worktree is unregistered; otherwise it is put back and the files are listed. The branch is restored only if it still points to the commit this run wrote.
+When the worktree is registered, a random marker is left in `.git/worktrees/<name>`; it is removed once creation succeeds. Others may reuse the path or the name, so rolling back trusts only this marker.
+
+If the checkout fails or an interrupt signal arrives, the directory is moved to the staging area, the marker is checked, and then each file is judged:
+
+| Situation | Action |
+| --- | --- |
+| The marker does not match: someone else has created a worktree at this path | Put it back and touch nothing |
+| Content that this run did not write, or files edited after the checkout finished | Put it back, keep the registration and list the files |
+| The checkout stopped halfway and a file is empty or has only its first part | It may be unfinished or edited: move it to the kept files, clean up the rest |
+| Anything else | Delete it and unregister it by its marker |
+
+The branch is restored only if it still points to the commit this run wrote. If the target directory already existed, the same empty directory is left behind.
+
+The worktree is complete when caches start to be installed. An interrupt after that point does not roll back: the worktree is kept, the hook is skipped and the exit code is 130.
 
 If the process is killed, its journal stays in `.git/cowwt/journal`. The next worktree command finishes the cleanup from it.
 
@@ -53,12 +69,18 @@ If the process is killed, its journal stays in `.git/cowwt/journal`. The next wo
 | Windows ReFS | Opens the target exclusively, compares, then shares in place with block cloning; skips files other programs have open |
 | macOS | Prepares a replacement in the staging area and swaps it with the original, then checks who still has the old file open; swaps back if it is in use or has changed |
 
-Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt recover` to view them or put them back; cowwt never deletes them on its own.
+Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt recover` to view them or put them back; cowwt never deletes them on its own. If a directory in there cannot be read, putting files back moves nothing; fix the permissions and try again.
+
+On macOS, the git index must be updated for files that were swapped. Before that, the new content is checked once more, and cowwt waits until the second of its last change has passed: common builds of git compare times by the second, so updating too early would hide edits made within that second.
+
+## Mutual exclusion
+
+Operations that change worktrees or cowwt state hold `.git/cowwt.lock` in shared mode; `cowwt uninstall` holds it exclusively while it cleans a repository. During an operation, the staging area may hold the only copy of a file. So if an operation is running, or one could not be finished, `uninstall` leaves that repository alone, explains why and exits with 1.
 
 ## Invariants
 
-1. **Source equivalence**. The first time each state of a file is used, its content is read and checked against the git object. The result is stored in `.git/cowwt/evidence` by path, object and file identity. The identity covers device, inode, size, permissions, mtime and ctime; if any of them changes, the file is checked again, and it must be exactly the same before and after cloning. Everything is checked again when settings that affect checkout change, such as line endings or filters. If any `.gitattributes` differs, git checks out the whole corresponding subtree.
-2. **Single source**. Source files and cache directories come from the same worktree. Build tools rely on mtime to tell what is up to date, so mixing sources would make stale artifacts look valid. Single files such as `.env` describe an environment rather than a build, so they always come from the main worktree; `local_from` changes this.
+1. **Source equivalence**. The first time each state of a file is used, its content is read and checked against the git object. The result is stored in `.git/cowwt/evidence` by path, object and file identity. The identity covers device, inode, size, permissions, mtime and ctime; if any of them changes, the file is checked again, and it must be exactly the same before and after cloning. Everything is checked again when settings that affect checkout change, such as line endings or filters. If any `.gitattributes` differs between the source's index (including staged but uncommitted changes) and the target commit, git checks out the whole corresponding subtree. When `core.symlinks` is off, git checks out symbolic links as well.
+2. **Single source**. Source files and cache directories come from the same worktree. Build tools rely on mtime to tell what is up to date, so mixing sources would make stale artifacts look valid. Single files such as `.env` describe an environment rather than a build, so they come from the main worktree by default; `local_from` changes this. Inside a hook the current directory is already the new worktree, so cowwt walks up the parent processes to find where git was run. Windows does not offer this; cowwt says so and uses the main worktree.
 3. **Same-volume operations**. Temporary files are created next to the target directory or inside `.git/cowwt`, never in the system temporary directory.
 4. **Index takeover**. Supports v2, v3 and v4, with SHA-1 and SHA-256. Split indexes and sparse directory indexes are first converted by git on a temporary copy; the source's index is not modified.
 5. **Path relocation**. Absolute paths in caches are changed to the new worktree. A cache that cannot be relocated is discarded entirely, because it could end up modifying the source directory.
@@ -70,7 +92,7 @@ Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt 
 
 | Operation | Guarantee | Limit |
 | --- | --- | --- |
-| Creating a worktree | Changes made to the source by writing, truncating or renaming during creation never enter the new worktree marked as clean | Writes through a memory map do not update timestamps, and git cannot see them either; use `cowwt add --verify` or `verify = "content"` to cover them |
+| Creating a worktree | Changes made to the source by writing, truncating or renaming during creation never enter the new worktree marked as clean | Writes through a memory map do not update timestamps, and git cannot see them either; use `cowwt add --verify` or `verify = "content"` to cover them. Within one second of creation, an edit that keeps the size and restores the mtime is invisible to a git that compares times by the second |
 | `compact`, Linux | No write can happen between comparing and sharing | None |
 | `compact`, Windows | No other program has the target open while it is processed | Programs with an existing memory map are not kept out; since the operation is in place, their writes do not go to a different file |
 | `compact`, macOS | Writes by the current user's programs are not lost, and both versions are kept on conflict | Processes of other users and root are not visible, so do not run it while they keep writing; between the swap and the swap back, the path briefly shows the original content |
@@ -110,7 +132,7 @@ crates/
 ├── cowwt-core/
 │   ├── fs/            Clone engines for three platforms, file identity, bulk scanning, non-overwriting rename, metadata, overlay mounts
 │   ├── evidence/      Content checks and their records
-│   ├── txn/           Staging, installing, moving out, journal, kept files, conditional branch updates
+│   ├── txn/           Staging, installing, moving out, journal, kept files, ownership of registrations, conditional branch updates, exclusion with uninstall
 │   ├── share/         Sharing after the fact on three platforms
 │   ├── sched/         Concurrency, priority, cross-process quota
 │   ├── git/           Command wrapper, argument parsing, index, source selection, source cloning, hooks, baseline
@@ -119,6 +141,7 @@ crates/
 │   ├── pattern.rs     Cache path matching
 │   ├── config.rs      Configuration merging
 │   ├── lock.rs        Cross-process file locks
+│   ├── origin.rs      Finds the directory of the git command that triggered a hook
 │   └── interrupt.rs   Signal handling
 └── cowwt-cli/         Command line, setup / uninstall, doctor, tool hook protocols
 ```

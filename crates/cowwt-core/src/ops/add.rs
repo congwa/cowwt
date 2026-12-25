@@ -17,6 +17,7 @@ use crate::git::repo::{resolve_git_dir, REGISTRY_WAIT};
 use crate::git::tracked::{self, DonorScan, Target};
 use crate::git::{hooks, Git, Repo, Worktree};
 use crate::sched::{self, quota};
+use crate::txn::registration::Registration;
 use crate::txn::{self, refs, Txn};
 use crate::{interrupt, ui};
 use anyhow::{Context, Result};
@@ -64,6 +65,14 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     sched::set_jobs(cfg.jobs);
     sched::set_eager(true);
     let foreground = quota::foreground();
+    let active = match txn::enter(&repo) {
+        Ok(active) => active,
+        Err(e) => {
+            interrupt::check()?;
+            ui::detail(&format!("{e:#}"));
+            return Ok(Outcome::PassThrough);
+        }
+    };
     txn::tidy(&repo);
     let dst = git.effective_cwd()?.join(&parsed.path);
     let rollback = Rollback {
@@ -84,10 +93,14 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
         .args(["worktree", "add", "--no-checkout"])
         .args(&parsed.forward)
         .status()?;
-    drop(registering);
     if !status.success() {
         return Ok(Outcome::Failed(exit_code(status)));
     }
+    // 释放登记锁之前就要留下标记，此后路径和名称被别人重新使用也能分辨。
+    let mine = Registration::claim(&repo, &canonical(&dst))
+        .map_err(|e| ui::detail(&format!("{e:#}")))
+        .ok();
+    drop(registering);
     let trees = repo.worktrees()?;
     let created = find_created(&repo, &trees, &canonical(&dst))?;
 
@@ -102,19 +115,22 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     };
     let result = work.checkout();
     let Work { txn, manifest, .. } = work;
-    if interrupt::requested() {
-        rollback.run(&created, txn, &manifest);
+    if interrupt::requested() && !manifest.caches.committed {
+        rollback.run(&created, mine.as_ref(), txn, &manifest);
         return Ok(Outcome::Failed(interrupt::EXIT_CODE));
     }
     let done = match result {
         Ok(done) if done.reset_code == 0 => done,
         failed => {
-            rollback.run(&created, txn, &manifest);
+            rollback.run(&created, mine.as_ref(), txn, &manifest);
             return failed.map(|d| Outcome::Failed(d.reset_code));
         }
     };
     if let Some(txn) = txn {
         txn.finish();
+    }
+    if let Some(mine) = mine {
+        mine.release();
     }
     if !parsed.quiet {
         ui::note(&done.summary(started, &manifest));
@@ -125,6 +141,11 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     }
     // hook 可能运行很久，不能让后台去重一直等着它。
     drop(foreground);
+    drop(active);
+    if interrupt::requested() {
+        // 工作区已经完整，与 hook 执行期间被中断一样保留它。
+        return Ok(Outcome::Done(interrupt::EXIT_CODE));
+    }
     let commit = created.head.as_deref().unwrap_or_default();
     // 工作区此时已经完整可用，hook 无法启动只影响退出码，不能再触发回滚或重试。
     let code = hooks::run_post_checkout(git, &created.root, commit).unwrap_or_else(|e| {
@@ -288,7 +309,7 @@ impl Work<'_> {
                 &repo.git,
                 &sel.donor,
                 repo.hash,
-                &sel.changed,
+                Some(commit),
                 &repo.state_dir(),
             ) {
                 Ok(s) => scan = Some(s),
@@ -316,6 +337,7 @@ impl Work<'_> {
         if out.reset_code != 0 {
             return Ok(out);
         }
+        self.manifest.checked_out = true;
         if let Some(txn) = &mut self.txn {
             txn.mark_usable()?;
         }
@@ -376,7 +398,8 @@ impl Work<'_> {
             return Ok(());
         };
         let from = selected.map(|(sel, scan)| (&sel.donor, scan.unknown()));
-        let (dirs, local) = sources(repo, self.trees, self.cfg, dst, from)?;
+        let here = repo.git.effective_cwd().ok();
+        let (dirs, local) = sources(repo, self.trees, self.cfg, dst, here.as_deref(), from)?;
         let job = CacheJob {
             repo,
             cfg: self.cfg,

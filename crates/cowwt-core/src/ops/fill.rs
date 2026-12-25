@@ -15,7 +15,8 @@ pub fn worktree_roots(trees: &[Worktree]) -> Vec<PathBuf> {
 }
 
 /// 给已存在的 linked worktree 带入缓存。主工作区不处理。
-pub fn run(git: &Git, worktree: &Path) -> Result<CacheReport> {
+/// `here` 是用户创建它时所在的目录，不清楚时为 `None`。
+pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheReport> {
     let mut report = CacheReport::default();
     let repo = Repo::at(git, worktree)?;
     let cfg = Config::load(config_root(&repo).as_deref());
@@ -36,16 +37,17 @@ pub fn run(git: &Git, worktree: &Path) -> Result<CacheReport> {
     sched::set_jobs(cfg.jobs);
     sched::set_eager(true);
     let _foreground = quota::foreground();
+    let _active = txn::enter(&repo)?;
     txn::tidy(&repo);
 
     let selected = donor::select(&repo, &trees, &head, &dst, &cfg, true);
     let scan = selected
         .as_ref()
-        .map(|sel| tracked::scan(git, &sel.donor, repo.hash, &sel.changed, &repo.state_dir()))
+        .map(|sel| tracked::scan(git, &sel.donor, repo.hash, None, &repo.state_dir()))
         .transpose()?;
     let from = selected.as_ref().zip(scan.as_ref());
     let from = from.map(|(sel, scan)| (&sel.donor, scan.unknown()));
-    let (dirs, local) = sources(&repo, &trees, &cfg, &dst, from)?;
+    let (dirs, local) = sources(&repo, &trees, &cfg, &dst, here, from)?;
     let mut txn = Txn::beside(&repo, &dst)?;
     // 工作区已经由 git 检出好，缓存带到一半被终止也不影响使用。
     txn.mark_usable()?;

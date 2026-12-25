@@ -2,13 +2,14 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use cowwt_core::config::user_home;
+use cowwt_core::fs::canonical;
 use cowwt_core::git::cmd::succeeds;
 use cowwt_core::git::hooks::SKIP_ENV;
 use cowwt_core::git::repo::resolve_git_dir;
 use cowwt_core::git::{Git, Repo};
 use cowwt_core::ops::add::{config_root, Outcome, Overrides};
 use cowwt_core::ops::{add, fill, remove};
-use cowwt_core::ui;
+use cowwt_core::{origin, ui};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use serde_json::Value;
@@ -22,6 +23,8 @@ const FETCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CLAUDE_DIR: &str = ".claude";
+/// Cursor 用它告诉初始化命令，新工作区是从哪个目录创建的。
+const CURSOR_ROOT_ENV: &str = "ROOT_WORKTREE_PATH";
 
 /// git 的 post-checkout：只处理刚由原生 git 创建出来的 worktree。永远不影响 git 的退出码。
 pub fn post_checkout(args: &[OsString]) -> Result<i32> {
@@ -31,20 +34,23 @@ pub fn post_checkout(args: &[OsString]) -> Result<i32> {
     if !fresh || std::env::var_os(SKIP_ENV).is_some() || cowwt_git_shim::bypassed() {
         return Ok(0);
     }
-    fill_here();
+    fill_here(None);
     Ok(0)
 }
 
 /// Cursor 在新 worktree 里执行初始化命令，此时源码已经就位，只需补齐缓存。
 pub fn cursor() -> Result<i32> {
-    fill_here();
+    fill_here(std::env::var_os(CURSOR_ROOT_ENV).map(PathBuf::from));
     Ok(0)
 }
 
-fn fill_here() {
+/// `from` 是已知的来源工作区；没有时从父进程推断。
+fn fill_here(from: Option<PathBuf>) {
     let result = (|| {
         let git = Git::discover(&[])?;
-        fill::run(&git, &std::env::current_dir()?)
+        let here = std::env::current_dir()?;
+        let from = from.or_else(|| origin::outside(&canonical(&here)));
+        fill::run(&git, &here, from.as_deref())
     })();
     match result {
         Ok(report) if !report.is_empty() => ui::note(&report.summary()),

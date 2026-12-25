@@ -122,15 +122,17 @@ fn exchange(s: &Swap, root: &Path, stage: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 文件自记录以来是否毫无变化。改名会更新 ctime，因此比对的是内容。
-fn unchanged(path: &Path, id: &FileId, s: &Swap) -> io::Result<bool> {
-    let mut file = open_nofollow(path)?;
-    let before = FileId::of(&file)?;
-    Ok(before.same_object(id)
-        && before.same_except_ctime(id)
-        && halves(content_digest(&mut file)?) == s.content
-        && halves(meta::digest(&file)?) == s.attributes
-        && FileId::of(&file)? == before)
+/// 文件自记录以来毫无变化时，返回它此刻的身份。改名会更新 ctime，因此比对的是内容：
+/// 返回的身份必定对应比较过的内容，之后的任何修改都会让身份变化。
+fn unchanged(path: &Path, id: &FileId, s: &Swap) -> Option<FileId> {
+    let mut file = open_nofollow(path).ok()?;
+    let now = FileId::of(&file).ok()?;
+    let same = now.same_object(id)
+        && now.same_except_ctime(id)
+        && halves(content_digest(&mut file).ok()?) == s.content
+        && halves(meta::digest(&file).ok()?) == s.attributes
+        && FileId::of(&file).ok()? == now;
+    same.then_some(now)
 }
 
 fn keys<'a>(ids: impl Iterator<Item = &'a FileId>) -> HashSet<(u64, u64)> {
@@ -162,19 +164,15 @@ fn settle(
             // 没有换成，或者已经换回，留给第二轮判定替换品能否删除。
             return Ok(None);
         }
-        if !is_held(&s.old, &held) && unchanged(&staged, &s.old, s).unwrap_or(false) {
+        if !is_held(&s.old, &held) && unchanged(&staged, &s.old, s).is_some() {
             remove_any(&staged)?;
-            let after = FileId::read(&path).ok();
-            let ours = after.filter(|a| a.same_object(&s.clone));
-            let outcome = if ours.is_some() {
+            let outcome = if is_at(&path, &s.clone) {
                 Outcome::Shared
             } else {
                 Outcome::Busy
             };
-            return Ok(Some((
-                outcome,
-                ours.filter(|a| a.same_except_ctime(&s.clone)),
-            )));
+            // 旧文件没有变化不代表换上去的也没有：调用方会据此更新 git 索引，必须单独核对。
+            return Ok(Some((outcome, unchanged(&path, &s.clone, s))));
         }
         // 路径刚好被删除时交换会失败，此时旧文件仍在暂存区，同样移入保留区。
         if is_at(&path, &s.clone) && swap(&staged, &path).is_ok() {
@@ -199,14 +197,13 @@ fn settle(
     let mut second = HashMap::new();
     for s in returned {
         let staged = stage.join(s.slot.to_string());
-        let outcome =
-            if !is_held(&s.clone, &held) && unchanged(&staged, &s.clone, s).unwrap_or(false) {
-                remove_any(&staged)?;
-                Outcome::Busy
-            } else {
-                recovered::keep(repo, id, root, &s.rel, &staged)?;
-                Outcome::Conflict
-            };
+        let outcome = if !is_held(&s.clone, &held) && unchanged(&staged, &s.clone, s).is_some() {
+            remove_any(&staged)?;
+            Outcome::Busy
+        } else {
+            recovered::keep(repo, id, root, &s.rel, &staged)?;
+            Outcome::Conflict
+        };
         second.insert(s.slot, outcome);
     }
     Ok(batch

@@ -183,7 +183,7 @@ Availability is decided by an actual test, not by the file system's name.
 cowwt uninstall
 ```
 
-This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. Then remove the program itself the same way you installed it, for example with `npm uninstall -g cowwt`.
+This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. If a cowwt operation is running in a repository, that repository is not cleaned up and the command exits with 1; run it again once the operation has finished. Then remove the program itself the same way you installed it, for example with `npm uninstall -g cowwt`.
 
 Run `cowwt uninstall` before deleting the program. Doing it in the other order does not break git, because a dead shim is skipped. If you had enabled `--claude-hook`, however, you need to remove it from the Claude Code settings by hand.
 

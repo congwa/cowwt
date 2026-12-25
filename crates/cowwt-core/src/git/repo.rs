@@ -35,7 +35,12 @@ pub fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     if dot.is_dir() {
         return Some(dot);
     }
-    let text = std::fs::read_to_string(&dot).ok()?;
+    pointed_git_dir(root, root)
+}
+
+/// 读取 `at/.git` 指针文件。其中的相对路径以 `root` 为准：目录可能已被移到 `at`。
+pub fn pointed_git_dir(at: &Path, root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(at.join(".git")).ok()?;
     let target = text.strip_prefix("gitdir:")?.trim();
     Some(root.join(target))
 }

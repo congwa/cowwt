@@ -22,6 +22,7 @@ use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::Xxh3;
 
 /// 小于一个数据块的文件没有节省空间的意义。
@@ -61,6 +62,7 @@ pub fn run(
     options: Options,
     done: impl FnMut(&Worktree, Result<Report>) + Send,
 ) -> Result<()> {
+    let _active = txn::enter(repo)?;
     sched::set_jobs(cfg.jobs);
     sched::set_eager(options.fast);
     let work = move || run_all(repo, cfg, reference, targets, options, done);
@@ -120,7 +122,7 @@ fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, DonorScan)> {
             tree.root.display()
         )
     })?;
-    let scan = tracked::scan(&repo.git, &donor, repo.hash, &[], &repo.state_dir())?;
+    let scan = tracked::scan(&repo.git, &donor, repo.hash, None, &repo.state_dir())?;
     Ok((donor, scan))
 }
 
@@ -334,6 +336,9 @@ fn one(repo: &Repo, source: &mut Source, tree: &Worktree, options: Options) -> R
     if let Err(e) = record.save(&state, root, store::PAIRS, 0) {
         ui::detail(&format!("{e:#}"));
     }
+    if !cfg!(windows) && !moved.is_empty() {
+        settled(root, &mut moved);
+    }
     if !moved.is_empty() {
         let _normal = priority::normal();
         if let Err(e) = adopt_new_stats(repo, &target, &moved) {
@@ -365,6 +370,33 @@ impl Report {
             Outcome::Conflict => self.conflicts += 1,
         }
     }
+}
+
+/// 等到所有文件的 ctime 都落在过去的某一秒，再去掉期间又变过的文件。
+///
+/// 常见的 git 只按秒比较时间。换上去的文件 mtime 很旧、ctime 却是刚刚，如果立即登记，
+/// 同一秒内恢复了 mtime 的改动会被 git 当成没有改动。这一秒过去之后，任何改动都会
+/// 让 ctime 落在另一秒。
+fn settled(root: &Path, moved: &mut HashMap<PathBuf, (FileId, FileId)>) {
+    let clock = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+    };
+    let second = |id: &FileId| u64::from(Stat::from(id).ctime.0);
+    let started = clock();
+    // 时间来自别处、比本机快的文件等不到，不登记。
+    moved.retain(|_, (_, after)| second(after) <= started.as_secs());
+    if moved
+        .values()
+        .any(|(_, after)| second(after) == started.as_secs())
+    {
+        std::thread::sleep(Duration::from_secs(started.as_secs() + 1).saturating_sub(started));
+    }
+    let now = clock().as_secs();
+    moved.retain(|rel, (_, after)| {
+        second(after) < now && FileId::read(&root.join(rel)).is_ok_and(|id| id == *after)
+    });
 }
 
 /// 文件换了 inode，把索引里对应的 stat 改成新的，git 才不必重新读取它们。
