@@ -203,3 +203,89 @@ fn locked_source_files_do_not_break_a_new_worktree() {
     ));
     assert!(!wt.exists());
 }
+
+/// 带“已锁定”标志的文件夹、链接和 `.env`：副本是新的，不能把标志带过来，否则里面建不了
+/// 文件，整个工作区也删不掉。
+#[cfg(target_os = "macos")]
+#[test]
+fn locked_folders_and_links_do_not_lock_a_new_worktree() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(
+        &repo.join("node_modules/pkg/lib/index.js"),
+        &"x".repeat(9000),
+    );
+    write(&repo.join(".venv/bin/tool"), &"y".repeat(9000));
+    write(&repo.join(".env"), "SECRET=1\n");
+    std::os::unix::fs::symlink("lib/index.js", repo.join("node_modules/pkg/main")).unwrap();
+    let locked = [
+        repo.join("src/m1"),
+        repo.join("link"),
+        repo.join("node_modules/pkg/lib"),
+        repo.join("node_modules/pkg/main"),
+        repo.join(".venv"),
+        repo.join(".env"),
+    ];
+    let flags = |how: &str| {
+        let done = std::process::Command::new("/usr/bin/chflags")
+            .args(["-h", how])
+            .args(&locked)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    let stray = || {
+        std::fs::read_dir(&sb.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".cowwt-"))
+            .count()
+    };
+    flags("uchg");
+    let wt = sb.root.join("wt");
+    let out = sb.git(&repo, &["worktree", "add", "-b", "w", wt.to_str().unwrap()]);
+    // 热基线的旧版本同样要能清掉。
+    let first = sb.cowwt(&repo, &["baseline", "refresh"]);
+    let second = sb.cowwt(&repo, &["baseline", "refresh"]);
+    let warm = sb.git(&repo, &["worktree", "add", "-b", "w2", "../wt2"]);
+    flags("nouchg");
+    for out in [&out, &first, &second, &warm] {
+        let said = text(&ok(out).stdout) + &text(&out.stderr);
+        assert!(!said.contains("警告"), "{said}");
+    }
+    for wt in [&wt, &sb.root.join("wt2")] {
+        assert_eq!(sb.status(wt), "");
+        for path in &locked {
+            let copy = wt.join(path.strip_prefix(&repo).unwrap());
+            let meta = copy.symlink_metadata().unwrap();
+            assert_eq!(
+                std::os::darwin::fs::MetadataExt::st_flags(&meta) & 0x6,
+                0,
+                "{}",
+                copy.display()
+            );
+            if meta.is_dir() {
+                // 新文件夹里可以照常建文件。
+                std::fs::write(copy.join("new"), "x").unwrap();
+            }
+        }
+        assert_eq!(read(&wt.join(".env")), "SECRET=1\n");
+        assert_eq!(
+            std::fs::read_link(wt.join("node_modules/pkg/main")).unwrap(),
+            Path::new("lib/index.js")
+        );
+        ok(&sb.git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        ));
+        assert!(!wt.exists());
+    }
+    assert_eq!(stray(), 0);
+    let out = sb.cowwt(&repo, &["uninstall"]);
+    let said = text(&ok(&out).stdout) + &text(&out.stderr);
+    assert!(!said.contains("未能"), "{said}");
+    assert_eq!(stray(), 0);
+}

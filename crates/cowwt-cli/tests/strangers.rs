@@ -76,7 +76,8 @@ fn files_held_by_a_process_of_another_user_are_not_replaced() {
     let out = compact();
     let report = format!("{}{}", text(&ok(&out).stdout), text(&out.stderr));
     assert!(!report.contains("警告"), "{report}");
-    if cowwt_core::fs::holders::strangers().near.is_empty() {
+    // 测试进程自己可能带着担保开关，这里要的是机器上的实情。
+    if cowwt_core::fs::holders::unlisted().near.is_empty() {
         assert!(!report.contains("新共享 0 个文件"), "{report}");
     }
     // 用户担保之后，即使有这类进程也照常去重。

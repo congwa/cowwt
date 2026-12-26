@@ -13,7 +13,7 @@ use crate::sched::{self, Channel};
 use crate::txn::{recovered, Txn};
 use crate::{checkpoint, interrupt};
 use anyhow::{Context, Result};
-use cowwt_git_shim::tr;
+use cowwt_git_shim::{lang::pick, tr};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -215,12 +215,13 @@ fn settle(
     for s in returned {
         let staged = stage.join(s.slot.to_string());
         let same = unchanged(&staged, &s.clone, s).is_some();
-        let outcome = if same && !held.contains(&s.clone, &staged) {
+        // 只读的持有者改不了它，内容也与路径上的文件相同，不必为它保留。
+        let outcome = if same && !held.may_be_written(&s.clone, &staged) {
             remove_any(&staged)?;
             Outcome::Busy
         } else {
             recovered::keep(repo, id, root, &s.rel, &staged)?;
-            if same && !held.known(&s.clone) {
+            if same && !held.known_writer(&s.clone) {
                 // 没有查到谁打开过它，内容也与原文件相同，只是无法排除查不到的进程：
                 // 保留下来，但这不是两个版本。
                 unsure += 1;
@@ -233,8 +234,8 @@ fn settle(
     }
     if unsure > 0 {
         crate::ui::warn(&tr!(
-            "有以其他用户身份运行的进程，无法确认 {unsure} 个文件的副本是否被它们打开，已保留；内容与原文件相同，可用 cowwt recover list 查看",
-            "processes are running as another user, so {unsure} copies that they may have open were kept. They are identical to the original files; run cowwt recover list to see them"
+            "有查询不到的进程（例如以其他用户身份运行的），无法确认 {unsure} 个文件的副本是否被它们打开，已保留；内容与原文件相同，可用 cowwt recover list 查看",
+            "some processes cannot be inspected (those running as another user, for example), so {unsure} copies that they may have open were kept. They are identical to the original files; run cowwt recover list to see them"
         ));
     }
     Ok(batch
@@ -349,6 +350,15 @@ pub fn settle_abandoned(
     root: &Path,
     batch: &[Swap],
 ) -> Result<usize> {
+    // 看不到其他进程时，每个文件都只能当作被打开着，整批副本都会进保留区。两边的内容
+    // 此刻都完好，留给能够查询的环境来判定。
+    anyhow::ensure!(
+        !holders::strangers().blind,
+        pick(
+            "当前环境不允许查询其他进程（例如在沙箱里运行），请在不受限制的环境里再运行一次",
+            "this environment does not allow inspecting other processes (a sandbox, for example); run cowwt again outside it"
+        )
+    );
     // 重启后同一个卷的设备号可能不同。
     let dev = match FileId::read(stage) {
         Ok(id) => id.dev,

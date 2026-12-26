@@ -1278,3 +1278,103 @@ fn a_cache_on_another_volume_is_not_an_error() {
     assert!(empty(&sb.state(&repo).join("txn")));
     drop(volume);
 }
+
+/// 换下来的替换品只是被人只读打开着：没有人能改它，内容也与路径上的文件相同，
+/// 这不是两个版本。
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reader_of_the_replacement_is_not_a_conflict() {
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let path = wt.join(VICTIM);
+    let before = read(&path);
+    let args = ["compact", "--fast", wt.to_str().unwrap()];
+    let run = sb.pause_at(&repo, "cowwt", &args, "compact.checked");
+    // 在检查之后打开，交换照常进行；之后发现它被打开着，于是换回。
+    let old = std::fs::File::open(&path).unwrap();
+    let run = run.until("compact.swapped");
+    // 此刻路径上是替换品。
+    let replacement = std::fs::File::open(&path).unwrap();
+    let out = run.resume();
+    assert_eq!(out.status.code(), Some(0), "{}", log(&out));
+    assert!(!log(&out).contains("冲突"), "{}", log(&out));
+    assert!(text(&out.stdout).contains("使用中 1 个"), "{}", log(&out));
+    assert_eq!(read(&path), before);
+    let mut seen = String::new();
+    for mut file in [old, replacement] {
+        seen.clear();
+        std::io::Read::read_to_string(&mut file, &mut seen).unwrap();
+        assert_eq!(seen, before);
+    }
+    assert!(!sb.state(&repo).join("recovered").exists());
+    assert_eq!(sb.status(&wt), "");
+}
+
+/// 在不许查询其他进程的沙箱里收尾，只能把整批相同的副本都留下；不如留给能查询的环境。
+#[cfg(target_os = "macos")]
+#[test]
+fn an_interrupted_compact_is_not_settled_inside_a_sandbox() {
+    const SANDBOX: &str = "/usr/bin/sandbox-exec";
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let others = "(version 1) (allow default) (deny process-info* (target others))";
+    let usable = std::process::Command::new(SANDBOX)
+        .args(["-p", others, "/usr/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !usable {
+        return;
+    }
+    let before = snapshot(&wt);
+    let args = ["compact", "--fast", wt.to_str().unwrap()];
+    sb.pause_at(&repo, "cowwt", &args, "compact.swapped").kill();
+    let mut cmd = std::process::Command::new(SANDBOX);
+    sb.env(&mut cmd, &repo);
+    cmd.env_remove("COWWT_IGNORE_UNLISTED");
+    let out = cmd.args(["-p", others, EXE, "doctor"]).output().unwrap();
+    assert!(log(&out).contains("不允许查询其他进程"), "{}", log(&out));
+    assert!(!log(&out).contains("其他用户"), "{}", log(&out));
+    assert!(!sb.state(&repo).join("recovered").exists());
+    assert_eq!(snapshot(&wt), before);
+    // 回到不受限制的环境，照常收尾，什么都不需要保留。
+    let out = sb.cowwt(&repo, &["doctor"]);
+    assert!(!log(&out).contains("未能收尾"), "{}", log(&out));
+    assert!(!sb.state(&repo).join("recovered").exists());
+    assert!(empty(&sb.state(&repo).join("txn")));
+    assert_eq!(snapshot(&wt), before);
+    assert_eq!(sb.status(&wt), "");
+}
+
+/// 已跟踪的目录读不了时同样只跳过它自己，并指出是哪一个；在参考工作区里也不例外。
+#[cfg(unix)]
+#[test]
+fn an_unreadable_tracked_directory_does_not_stop_compact() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    // 第二次处理的是第一次跳过的那 8 个；参考工作区里读不了的，这边早已共享。
+    for (dir, shared) in [(wt.join("src/m1"), 32), (repo.join("src/m2"), 8)] {
+        std::fs::set_permissions(&dir, mode(0o000)).unwrap();
+        let out = sb.cowwt(&repo, &["compact", "--fast", "--all"]);
+        std::fs::set_permissions(&dir, mode(0o755)).unwrap();
+        let said = log(&out);
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        let line = format!("无法读取，已跳过: {}", dir.display());
+        assert_eq!(said.matches(&line).count(), 1, "{said}");
+        if cfg!(target_os = "macos") {
+            let line = format!("新共享 {shared} 个文件");
+            assert!(said.contains(&line), "{said}");
+        }
+    }
+    assert_eq!(sb.status(&wt), "");
+}

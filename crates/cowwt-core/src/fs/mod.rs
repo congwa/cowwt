@@ -276,8 +276,9 @@ pub fn remove_any(path: &Path) -> io::Result<()> {
 fn make_removable(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        meta::clear_acl(path)?;
+        // 已锁定的文件连 ACL 都改不了，必须先去掉标志。
         meta::unlock(path, meta)?;
+        meta::clear_acl(path)?;
     }
     if !meta.is_dir() {
         return Ok(());
@@ -299,6 +300,29 @@ fn make_removable(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
+/// 带有“已锁定”或“只能追加”标志。只有 macOS 有这类标志；克隆会把它们一并带过来，
+/// 带着它们的文件、目录与链接以后改不了也删不掉。
+pub fn is_locked(id: &FileId) -> bool {
+    #[cfg(target_os = "macos")]
+    return id.flags & meta::LOCKED != 0;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+/// 去掉 `path` 上的这类标志，不跟随链接；没有时什么都不做。只用于自己刚做出来的副本。
+pub(crate) fn unlock(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return meta::unlock(path, &path.symlink_metadata()?);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// 规范化路径；在 Windows 上去掉 `\\?\` 前缀，否则许多外部工具无法识别。
 pub fn canonical(path: &Path) -> PathBuf {
     let Ok(real) = path.canonicalize() else {
@@ -314,4 +338,34 @@ pub fn canonical(path: &Path) -> PathBuf {
         }
     }
     real
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// 已锁定的文件、目录与链接连 ACL 都改不了，删除之前必须先去掉标志。
+    #[test]
+    fn removes_locked_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("staged");
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        std::fs::write(dir.join("inner/file"), "x").unwrap();
+        std::os::unix::fs::symlink("file", dir.join("inner/link")).unwrap();
+        let locked = [
+            dir.join("inner/file"),
+            dir.join("inner/link"),
+            dir.join("inner"),
+            dir.clone(),
+        ];
+        let done = std::process::Command::new("/usr/bin/chflags")
+            .args(["-h", "uchg"])
+            .args(&locked)
+            .status()
+            .unwrap();
+        assert!(done.success());
+        assert!(is_locked(&FileId::read(&dir.join("inner/link")).unwrap()));
+        remove_any(&dir).unwrap();
+        assert!(!dir.exists());
+    }
 }

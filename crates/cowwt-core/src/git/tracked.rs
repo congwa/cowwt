@@ -88,7 +88,11 @@ struct Folder {
     present: Vec<Present>,
     /// 磁盘上恰好是索引记录的那些条目，没有多余也没有缺少。
     exact: bool,
+    /// 目录本身带有锁定标志：整个克隆会把标志带过去。
+    locked: bool,
     unknown: Vec<Unknown>,
+    /// 这个目录读不了的原因；其中的内容不在清单里。
+    unreadable: Option<String>,
 }
 
 /// 一次源扫描的结果。
@@ -101,6 +105,8 @@ pub struct DonorScan {
     unknown: Vec<Unknown>,
     /// 目标提交中 [`RULE_FILES`] 与源索引不同的目录，其下文件的检出结果可能不同。
     tainted: Vec<PathBuf>,
+    /// 读不了的目录与原因，只在 [`scan_readable`] 的结果里出现。
+    unreadable: Vec<(PathBuf, String)>,
 }
 
 /// 可用于去重的被跟踪文件。
@@ -114,6 +120,11 @@ pub struct Candidate<'a> {
 impl DonorScan {
     pub fn unknown(&self) -> &[Unknown] {
         &self.unknown
+    }
+
+    /// 读不了、因而没有列出内容的目录与原因。
+    pub fn unreadable(&self) -> &[(PathBuf, String)] {
+        &self.unreadable
     }
 
     pub fn index(&self) -> &Index {
@@ -167,12 +178,35 @@ impl DonorScan {
 }
 
 /// 扫描源目录。`target` 是即将检出的提交；只列出文件、不打算克隆源码时不需要。
+/// 有目录读不了时整个失败：调用方要的是完整的清单。
 pub fn scan(
     git: &Git,
     donor: &Donor,
     hash: HashKind,
     target: Option<&str>,
     scratch: &Path,
+) -> Result<DonorScan> {
+    scan_with(git, donor, hash, target, scratch, false)
+}
+
+/// 同 [`scan`]，但读不了的目录只记入 [`DonorScan::unreadable`]，其余照常列出。
+/// 用于只挑选文件、不需要完整清单的场合。
+pub fn scan_readable(
+    git: &Git,
+    donor: &Donor,
+    hash: HashKind,
+    scratch: &Path,
+) -> Result<DonorScan> {
+    scan_with(git, donor, hash, None, scratch, true)
+}
+
+fn scan_with(
+    git: &Git,
+    donor: &Donor,
+    hash: HashKind,
+    target: Option<&str>,
+    scratch: &Path,
+    lenient: bool,
 ) -> Result<DonorScan> {
     // 先取时间再读内容：期间索引若被改写，只会让判断更保守。
     let mtime = Stat::read(&donor.index)
@@ -186,7 +220,7 @@ pub fn scan(
     let comparing = target
         .map(|commit| Comparing::start(git, donor, &index, commit, scratch))
         .transpose()?;
-    let mut scan = survey(donor, index, mtime)?;
+    let mut scan = survey(donor, index, mtime, lenient)?;
     if let Some(comparing) = comparing {
         scan.tainted = comparing.tainted()?;
     }
@@ -279,11 +313,16 @@ fn converted(git: &Git, donor: &Donor, hash: HashKind, scratch: &Path) -> Result
     result
 }
 
-fn survey(donor: &Donor, index: Index, index_mtime: (u32, u32)) -> Result<DonorScan> {
+fn survey(
+    donor: &Donor,
+    index: Index,
+    index_mtime: (u32, u32),
+    lenient: bool,
+) -> Result<DonorScan> {
     let tree = Dir::build(&index);
-    let seed = vec![(PathBuf::new(), &tree)];
-    let mut folders = sched::walk(Channel::Read, seed, |(rel, dir), more| {
-        let (folder, below) = visit(&donor.root, &index, dir, rel)?;
+    let seed = vec![(PathBuf::new(), &tree, false)];
+    let mut folders = sched::walk(Channel::Read, seed, |(rel, dir, locked), more| {
+        let (folder, below) = visit(&donor.root, &index, dir, rel, locked, lenient)?;
         more.extend(below);
         Ok(folder)
     })?;
@@ -293,6 +332,10 @@ fn survey(donor: &Donor, index: Index, index_mtime: (u32, u32)) -> Result<DonorS
         .iter_mut()
         .flat_map(|f| std::mem::take(&mut f.unknown))
         .collect();
+    let unreadable = folders
+        .iter_mut()
+        .filter_map(|f| Some((f.rel.clone(), f.unreadable.take()?)))
+        .collect();
     Ok(DonorScan {
         index,
         index_mtime,
@@ -300,28 +343,41 @@ fn survey(donor: &Donor, index: Index, index_mtime: (u32, u32)) -> Result<DonorS
         folders,
         unknown,
         tainted: Vec::new(),
+        unreadable,
     })
 }
 
-type Below<'a> = Vec<(PathBuf, &'a Dir)>;
+type Below<'a> = Vec<(PathBuf, &'a Dir, bool)>;
 
 fn visit<'a>(
     root: &Path,
     index: &Index,
     dir: &'a Dir,
     rel: PathBuf,
+    locked: bool,
+    lenient: bool,
 ) -> Result<(Folder, Below<'a>)> {
     let mut below = Vec::new();
     let mut out = Folder {
         rel,
         present: Vec::new(),
         exact: true,
+        locked,
         unknown: Vec::new(),
+        unreadable: None,
     };
-    let found = match bulk::read_dir(&root.join(&out.rel)) {
+    let at = root.join(&out.rel);
+    let found = match bulk::read_dir(&at) {
         Ok(found) => found,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e.into()),
+        Err(e) if lenient => {
+            out.exact = false;
+            out.unreadable = Some(e.to_string());
+            return Ok((out, below));
+        }
+        Err(e) => {
+            return Err(e).with_context(|| tr!("无法读取 {}", "cannot read {}", at.display()))
+        }
     };
     for item in found {
         let is_dir = item.id.kind == Kind::Dir;
@@ -337,7 +393,11 @@ fn visit<'a>(
                 });
             }
         } else if let Some(sub) = dir.dirs.get(&item.name).filter(|_| is_dir) {
-            below.push((out.rel.join(&item.name), sub));
+            below.push((
+                out.rel.join(&item.name),
+                sub,
+                crate::fs::is_locked(&item.id),
+            ));
         } else {
             out.exact = false;
             out.unknown.push(Unknown {
@@ -389,7 +449,12 @@ pub fn place(
     clone_into(scan, &trusted, donor, tree)?;
     checkpoint::reach("add.cloned");
 
-    let (trusted, complete) = without_mapped(scan, trusted);
+    // 反正要全量核对内容时，不必再查映射。
+    let (trusted, complete) = if target.verify_content {
+        (trusted, true)
+    } else {
+        without_mapped(scan, trusted)
+    };
     let trusted = still_the_same(scan, trusted, donor)?;
     let mut staged = inspect(scan, &trusted, tree)?;
     if target.verify_content || !complete {
@@ -589,17 +654,6 @@ pub fn reconcile(
     Ok(())
 }
 
-/// 克隆会带上“已锁定”一类的标志，这样的文件装不进目标，也删不掉；交给 git 写出。
-fn locked(id: &FileId) -> bool {
-    #[cfg(target_os = "macos")]
-    return id.flags & crate::fs::meta::LOCKED != 0;
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = id;
-        false
-    }
-}
-
 /// 去掉此刻被别的程序以可写方式映射着的源文件：经映射写入不更新时间戳，身份看不出改动，
 /// 克隆却已经带上了新内容。第二项为假表示无法查询其他进程，此时只能全部核对内容。
 ///
@@ -644,7 +698,8 @@ fn vouched(
         .filter(|f| scan.tainted.is_empty() || !scan.is_tainted(&f.rel))
         .flat_map(|f| &f.present)
         .filter(|p| p.id.kind != Kind::Symlink || rules.real_symlinks())
-        .filter(|p| !locked(&p.id))
+        // 克隆会带上锁定标志，这样的文件装不进目标，也删不掉；交给 git 写出。
+        .filter(|p| !crate::fs::is_locked(&p.id))
         .collect();
     let items = list.iter().map(|p| scan.item(p, p.id)).collect();
     let ok = evidence::vouch(state_dir, donor, rules, workspace, items)?;
@@ -669,7 +724,12 @@ fn clone_into(scan: &DonorScan, trusted: &HashSet<usize>, donor: &Path, tree: &P
     let mut whole: Vec<bool> = scan
         .folders
         .iter()
-        .map(|f| MERGE_DIRS && f.exact && f.present.iter().all(|p| trusted.contains(&p.entry)))
+        .map(|f| {
+            MERGE_DIRS
+                && f.exact
+                && !f.locked
+                && f.present.iter().all(|p| trusted.contains(&p.entry))
+        })
         .collect();
     // 根目录已经存在，不能整个克隆。
     if let Some(&root) = at.get(Path::new("")) {

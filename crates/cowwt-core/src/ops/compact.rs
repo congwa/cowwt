@@ -125,13 +125,28 @@ fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, DonorScan)> {
             tree.root.display()
         )
     })?;
-    let scan = tracked::scan(&repo.git, &donor, repo.hash, None, &repo.state_dir())?;
+    // 读不了的目录只是没法去重，不妨碍其余文件。
+    let scan = tracked::scan_readable(&repo.git, &donor, repo.hash, &repo.state_dir())?;
     Ok((donor, scan))
+}
+
+fn unreadable(donor: &Donor, scan: &DonorScan) -> Vec<String> {
+    scan.unreadable()
+        .iter()
+        .map(|(rel, e)| format!("{}: {e}", donor.root.join(rel).display()))
+        .collect()
 }
 
 impl<'a> Source<'a> {
     fn scan(repo: &Repo, cfg: &'a Config, tree: &Worktree) -> Result<Self> {
         let (donor, scan) = scan_index(repo, tree)?;
+        // 参考工作区只扫描一次，在这里说一次，不在每个工作区的结果里重复。
+        for dir in unreadable(&donor, &scan) {
+            ui::warn(&tr!(
+                "无法读取，已跳过: {dir}",
+                "cannot read, skipped: {dir}"
+            ));
+        }
         let mut objects: HashMap<Vec<u8>, Vec<(PathBuf, Known)>> = HashMap::new();
         for c in scan.candidates().filter(|c| c.id.size >= MIN_SIZE) {
             let known = Known {
@@ -304,9 +319,9 @@ fn one(repo: &Repo, source: &mut Source, tree: &Worktree, options: Options) -> R
     let mut record = Record::default();
     let mut report = Report::default();
     let mut todo = Vec::new();
-    let mut unreadable = Vec::new();
-    let pairs = source.pairs(root, &ours, options.caches, &mut unreadable)?;
-    report.unreadable = unreadable;
+    let mut missed = unreadable(&target, &ours);
+    let pairs = source.pairs(root, &ours, options.caches, &mut missed)?;
+    report.unreadable = missed;
     for m in pairs {
         let key = pair_key(&m.pair.from_id, &m.pair.to_id);
         if m.shared || old.yes(key) {

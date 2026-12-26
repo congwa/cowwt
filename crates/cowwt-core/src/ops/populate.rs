@@ -698,6 +698,10 @@ fn prepare_file(
                     }
                     fs::copy_file(&src, &staged)?;
                 }
+                // 带着锁定标志的副本装不进目标，装进去也改不了。
+                if fs::is_locked(&before) {
+                    fs::unlock(&staged)?;
+                }
             }
             fs::Kind::Symlink => {
                 let target = std::fs::read_link(&src)?;

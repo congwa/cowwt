@@ -1,7 +1,8 @@
 //! 目录树级别的扫描与克隆。
 
 use super::{
-    bulk, clone_dir_native, clone_file, copy_file, make_link, remove_any, set_mtime, FileId, Kind,
+    bulk, clone_dir_native, clone_file, copy_file, is_locked, make_link, remove_any, set_mtime,
+    unlock, FileId, Kind,
 };
 use crate::sched::{self, Channel};
 use anyhow::Result;
@@ -22,6 +23,8 @@ pub struct TreeScan {
     pub skipped: Vec<PathBuf>,
     /// `skipped` 中是否含有目录。
     pub skipped_dir: bool,
+    /// 带有锁定标志的文件、目录与链接，见 [`is_locked`]。
+    pub locked: Vec<PathBuf>,
     /// 读不了的目录与原因，其中的内容不在清单里。只有 [`scan_readable`] 会留下它们。
     pub unreadable: Vec<(PathBuf, io::Error)>,
 }
@@ -35,6 +38,7 @@ impl TreeScan {
         self.links.extend(other.links);
         self.skipped.extend(other.skipped);
         self.skipped_dir |= other.skipped_dir;
+        self.locked.extend(other.locked);
         self.unreadable.extend(other.unreadable);
     }
 
@@ -85,6 +89,9 @@ fn scan(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync), lenient: bool) -> Re
                 out.skipped.push(child);
                 continue;
             }
+            if is_locked(&entry.id) {
+                out.locked.push(child.clone());
+            }
             match entry.id.kind {
                 Kind::Symlink => {
                     if let Ok(target) = std::fs::read_link(root.join(&child)) {
@@ -121,37 +128,38 @@ pub fn clone_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
     if !scan.skipped_dir {
         if let Some(result) = clone_dir_native(src, dst) {
             result?;
+            // 先去掉标志：锁定的目录里删不了东西。
+            unlock_clones(dst, scan)?;
             for rel in &scan.skipped {
                 remove_any(&dst.join(rel))?;
             }
-            return unlock_clones(dst, scan);
+            return Ok(());
         }
     }
     materialize(src, dst, scan, Channel::Metadata, clone_file)?;
     unlock_clones(dst, scan)
 }
 
-/// 克隆会带上“已锁定”一类的标志，带着它们的文件以后改不了也删不掉，连同所在的工作区。
-/// 它们是新文件，不需要这种保护。
+/// 克隆会带上“已锁定”一类的标志，带着它们的文件、目录与链接以后改不了也删不掉，连同
+/// 所在的工作区。副本是新的，不需要这种保护。
 fn unlock_clones(dst: &Path, scan: &TreeScan) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    for (rel, id) in scan.files.iter().zip(&scan.ids) {
-        if id.flags & super::meta::LOCKED != 0 {
-            let at = dst.join(rel);
-            ignore_missing(
-                at.symlink_metadata()
-                    .and_then(|m| super::meta::unlock(&at, &m)),
-            )?;
-        }
+    // 根目录本身不在清单里。
+    for rel in scan
+        .locked
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([Path::new("")])
+    {
+        ignore_missing(unlock(&dst.join(rel)))?;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (dst, scan);
     Ok(())
 }
 
 /// 普通字节拷贝整棵目录树，仅用于用户显式要求的场景。对 `dst` 的要求同 [`clone_tree`]。
 pub fn copy_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
-    materialize(src, dst, scan, Channel::Read, copy_file)
+    materialize(src, dst, scan, Channel::Read, copy_file)?;
+    // 系统的拷贝在能克隆时也会克隆。
+    unlock_clones(dst, scan)
 }
 
 fn materialize(

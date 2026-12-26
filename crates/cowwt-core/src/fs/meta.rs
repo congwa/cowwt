@@ -38,14 +38,18 @@ pub(super) fn clear_acl(path: &Path) -> io::Result<()> {
         }
         let result = check(acl_set_link_np(path.as_ptr(), ACL_TYPE_EXTENDED, acl));
         acl_free(acl);
-        result.map(drop)
+        match result {
+            // 符号链接，以及不支持 ACL 的文件系统：本来就没有。
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
+            other => other.map(drop),
+        }
     }
 }
 
 /// “已锁定”与“只能追加”：带着它们的文件不能改名、删除，克隆会把它们一并带过来。
 pub const LOCKED: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
 
-/// 去掉 [`LOCKED`]，不跟随链接。只用于即将删除的私有文件。
+/// 去掉 [`LOCKED`]，不跟随链接。只用于即将删除的私有文件，或自己刚做出来的副本。
 pub(super) fn unlock(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     use std::os::macos::fs::MetadataExt;
     let flags = meta.st_flags();

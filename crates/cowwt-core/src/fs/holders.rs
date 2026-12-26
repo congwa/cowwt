@@ -16,6 +16,9 @@ const FD_TYPE_VNODE: u32 = 1;
 const REGION_FILES: i32 = 22;
 const REGION_ALL: i32 = 8;
 const PROT_WRITE: u32 = 2;
+const FWRITE: u32 = 2;
+/// 同时查询的线程数上限：瓶颈在系统调用上，再多也不会更快。
+const WORKERS: usize = 8;
 /// 只为接收变更通知而打开，不能读写，也不妨碍文件被换掉。
 const O_EVTONLY: u32 = 0x8000;
 
@@ -171,12 +174,17 @@ fn trusted() -> bool {
     *TRUSTED.get_or_init(|| std::env::var_os(TRUST).is_some_and(|v| v == "1"))
 }
 
-/// 此刻无法查询的进程。
+/// 此刻无法查询的进程；用户已经担保时视为没有。
 pub fn strangers() -> Strangers {
-    let mut out = Strangers::default();
     if trusted() {
-        return out;
+        return Strangers::default();
     }
+    unlisted()
+}
+
+/// 此刻无法查询的进程，不理会用户的担保。
+pub fn unlisted() -> Strangers {
+    let mut out = Strangers::default();
     // SAFETY: 不涉及内存。
     let me = unsafe { libc::getuid() };
     let Some(all) = pids() else {
@@ -207,13 +215,31 @@ enum Unlisted {
     Refused,
 }
 
-/// 把 `pid` 打开着的 `wanted` 记入 `held`。只读的也算：文件被换掉之后，它读不到别人
+/// 查到有进程持有的文件，以（设备号, inode）表示。
+#[derive(Debug, Default)]
+struct Found {
+    /// 被打开或映射着的，只读的也算。
+    any: HashSet<Key>,
+    /// 其中持有者能够改写内容的。
+    writers: HashSet<Key>,
+}
+
+impl Found {
+    fn add(&mut self, key: Key, writable: bool) {
+        self.any.insert(key);
+        if writable {
+            self.writers.insert(key);
+        }
+    }
+}
+
+/// 把 `pid` 打开着的 `wanted` 记入 `found`。只读的也算：文件被换掉之后，它读不到别人
 /// 此后写入的内容，加在上面的文件锁也不再起作用。
 fn open_files(
     pid: i32,
     own: &HashSet<i32>,
     wanted: &HashSet<Key>,
-    held: &mut HashSet<Key>,
+    found: &mut Found,
 ) -> Result<(), Unlisted> {
     let mut fds = vec![[0u32; 2]; 256];
     let count = loop {
@@ -251,15 +277,16 @@ fn open_files(
             )
         };
         let key = (u64::from(info.u32(24)), info.u64(32));
-        if n > 0 && info.u32(0) & O_EVTONLY == 0 && wanted.contains(&key) {
-            held.insert(key);
+        let flags = info.u32(0);
+        if n > 0 && flags & O_EVTONLY == 0 && wanted.contains(&key) {
+            found.add(key, flags & FWRITE != 0);
         }
     }
     Ok(())
 }
 
-/// 把 `pid` 映射着的 `wanted` 记入 `held`；`writable_only` 时只算能够改写文件的映射。
-fn mappings(pid: i32, wanted: &HashSet<Key>, held: &mut HashSet<Key>, writable_only: bool) {
+/// 把 `pid` 映射着的 `wanted` 记入 `found`。
+fn mappings(pid: i32, wanted: &HashSet<Key>, found: &mut Found) {
     let mut flavor = REGION_FILES;
     let mut at = 0u64;
     loop {
@@ -279,8 +306,8 @@ fn mappings(pid: i32, wanted: &HashSet<Key>, held: &mut HashSet<Key>, writable_o
         let key = (u64::from(info.u32(96)), info.u64(104));
         // 目前只读、但之后可以改成可写的映射同样能改写文件。
         let writable = (info.u32(0) | info.u32(4)) & PROT_WRITE != 0;
-        if (writable || !writable_only) && wanted.contains(&key) {
-            held.insert(key);
+        if wanted.contains(&key) {
+            found.add(key, writable);
         }
         let next = info.u64(80).saturating_add(info.u64(88));
         if next <= at {
@@ -295,6 +322,8 @@ fn mappings(pid: i32, wanted: &HashSet<Key>, held: &mut HashSet<Key>, writable_o
 pub struct Held {
     /// 查到有进程持有的文件，以（设备号, inode）表示。
     files: HashSet<Key>,
+    /// 其中持有者能够改写内容的。
+    writers: HashSet<Key>,
     strangers: Strangers,
 }
 
@@ -308,6 +337,16 @@ impl Held {
     pub fn known(&self, id: &super::FileId) -> bool {
         self.files.contains(&(id.dev, id.ino.0))
     }
+
+    /// 确实查到有进程能够改写它。只读的持有者不算：它改不了内容。
+    pub fn known_writer(&self, id: &super::FileId) -> bool {
+        self.writers.contains(&(id.dev, id.ino.0))
+    }
+
+    /// 查到有进程能够改写它，或无法排除。`path` 是这个文件此刻所在的位置。
+    pub fn may_be_written(&self, id: &super::FileId, path: &std::path::Path) -> bool {
+        self.known_writer(id) || self.strangers.may_hold_file(id, path)
+    }
 }
 
 /// `wanted` 中仍被某个进程打开或映射着的文件。`own` 是本进程自己打开的描述符。
@@ -315,57 +354,103 @@ impl Held {
 /// 这些文件已经离开原来的路径时，此后不会再有新的持有者：能查询的进程里没查到就是确定
 /// 没有；查不到的进程按 [`Strangers`] 保守处理。文件还在原路径上时，结果只说明此刻的情况。
 pub fn in_use(wanted: &HashSet<Key>, own: &HashSet<i32>) -> Held {
-    let mut held = Held::default();
     if wanted.is_empty() {
-        return held;
+        return Held::default();
     }
-    each_process(&mut held.strangers, |pid, strangers, me| {
-        if let Err(why) = open_files(pid, own, wanted, &mut held.files) {
+    let (found, strangers) = survey(|pid, found, strangers, me| {
+        if let Err(why) = open_files(pid, own, wanted, found) {
             if !trusted() {
                 strangers.note(pid, me, matches!(why, Unlisted::Refused));
             }
         }
         // 没有打开任何描述符的进程同样查不出描述符，却可能留着映射。
-        mappings(pid, wanted, &mut held.files, false);
+        mappings(pid, wanted, found);
     });
-    held
+    Held {
+        files: found.any,
+        writers: found.writers,
+        strangers,
+    }
 }
 
 /// `wanted` 中此刻有可写映射的文件，以及能否确认没有遗漏本用户的进程。
 ///
-/// 经映射写入不更新时间戳，文件身份看不出这种改动；映射解除时才更新。
+/// 经映射写入不更新修改时间，映射还在时文件身份看不出这种改动；解除之后才看得出。
 pub fn mapped_writable(wanted: &HashSet<Key>) -> (HashSet<Key>, bool) {
-    let mut found = HashSet::new();
-    let mut strangers = Strangers::default();
     if wanted.is_empty() {
-        return (found, true);
+        return (HashSet::new(), true);
     }
-    each_process(&mut strangers, |pid, strangers, me| {
+    let (found, strangers) = survey(|pid, found, strangers, me| {
         if !can_list(pid) && !trusted() {
             let refused = denied();
             strangers.note(pid, me, refused);
         }
-        mappings(pid, wanted, &mut found, true);
+        mappings(pid, wanted, found);
     });
-    (found, !strangers.blind)
+    (found.writers, !strangers.blind)
 }
 
-/// 对每个进程执行一次 `visit`。枚举途中派生的子进程会继承描述符，重复到不再出现新进程为止。
-fn each_process(strangers: &mut Strangers, mut visit: impl FnMut(i32, &mut Strangers, u32)) {
+/// 对每个进程执行一次 `visit`，汇总结果。进程很多，逐个查询的时间几乎全花在系统调用上，
+/// 因此分给几个线程。枚举途中派生的子进程会继承描述符，重复到不再出现新进程为止。
+fn survey(visit: impl Fn(i32, &mut Found, &mut Strangers, u32) + Sync) -> (Found, Strangers) {
     let mut seen = HashSet::new();
     // SAFETY: 不涉及内存。
     let me = unsafe { libc::getuid() };
+    let (mut found, mut strangers) = (Found::default(), Strangers::default());
+    let run = |pids: &[i32]| {
+        let mut out = (Found::default(), Strangers::default());
+        for &pid in pids {
+            visit(pid, &mut out.0, &mut out.1, me);
+        }
+        out
+    };
     loop {
         let Some(all) = pids() else {
             strangers.blind |= !trusted();
-            return;
+            return (found, strangers);
         };
-        let fresh: Vec<i32> = all.into_iter().filter(|p| seen.insert(*p)).collect();
+        let fresh: Vec<i32> = all
+            .into_iter()
+            .filter(|p| *p > 0 && seen.insert(*p))
+            .collect();
         if fresh.is_empty() {
-            return;
+            return (found, strangers);
         }
-        for pid in fresh.into_iter().filter(|p| *p > 0) {
-            visit(pid, strangers, me);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(WORKERS)
+            .min(fresh.len() / 16 + 1);
+        // 轮流分配：相邻的进程号往往属于同一个程序，映射数量相近。
+        let mut shares = vec![Vec::new(); workers];
+        for (i, pid) in fresh.into_iter().enumerate() {
+            shares[i % workers].push(pid);
+        }
+        let parts: Vec<(Found, Strangers)> = if workers == 1 {
+            vec![run(&shares[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let tasks: Vec<_> = shares.iter().map(|s| scope.spawn(|| run(s))).collect();
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        // 少查了一部分进程，只能当作什么都看不到。
+                        task.join().unwrap_or_else(|_| {
+                            let blind = Strangers {
+                                blind: true,
+                                ..Strangers::default()
+                            };
+                            (Found::default(), blind)
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for (part, unknown) in parts {
+            found.any.extend(part.any);
+            found.writers.extend(part.writers);
+            strangers.near.extend(unknown.near);
+            strangers.others |= unknown.others;
+            strangers.blind |= unknown.blind;
         }
     }
 }
