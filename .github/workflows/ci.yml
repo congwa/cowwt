@@ -27,6 +27,9 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    # 这种机器上常驻着用 sudo 启动的进程，它们不碰测试用的目录。
+    env:
+      COWWT_IGNORE_UNLISTED: 1
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1

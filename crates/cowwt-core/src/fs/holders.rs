@@ -111,11 +111,6 @@ impl Strangers {
         if info.pbsi_uid == me || program(pid) == LOGIN {
             return;
         }
-        // 本进程的祖先是把这个会话包起来的程序（`sudo -u`、`su`、远程登录的服务端），
-        // 与终端的登录程序一样只守着会话。
-        if lineage().contains(&pid) {
-            return;
-        }
         let mut near = info.pbsi_flags & HAS_TERMINAL != 0;
         let mut parent = info.pbsi_ppid;
         for _ in 0..MAX_ANCESTORS {
@@ -136,21 +131,12 @@ impl Strangers {
     }
 }
 
-/// 本进程的各级祖先。
-fn lineage() -> Vec<i32> {
-    let mut out = Vec::new();
-    let mut pid = std::process::id() as i32;
-    for _ in 0..MAX_ANCESTORS {
-        let Some(parent) = brief(pid).and_then(|i| i32::try_from(i.pbsi_ppid).ok()) else {
-            break;
-        };
-        if parent <= 1 {
-            break;
-        }
-        out.push(parent);
-        pid = parent;
-    }
-    out
+/// 用户声明查不到的进程不会碰这里的文件。普通权限下无从核实，只能由用户担保。
+pub const TRUST: &str = "COWWT_IGNORE_UNLISTED";
+
+fn trusted() -> bool {
+    static TRUSTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRUSTED.get_or_init(|| std::env::var_os(TRUST).is_some_and(|v| v == "1"))
 }
 
 /// 进程的程序名，用于提示。
@@ -166,7 +152,7 @@ pub fn strangers() -> Strangers {
     // SAFETY: 不涉及内存。
     let me = unsafe { libc::getuid() };
     for pid in pids() {
-        if pid > 0 && !can_list(pid) {
+        if pid > 0 && !trusted() && !can_list(pid) {
             out.note(pid, me);
         }
     }
@@ -287,11 +273,11 @@ pub fn writable(wanted: &HashSet<Key>, own: &HashSet<i32>) -> Held {
             return held;
         }
         for pid in fresh.into_iter().filter(|p| *p > 0) {
-            if open_files(pid, own, wanted, &mut held.files) {
-                mappings(pid, wanted, &mut held.files);
-            } else {
+            if !open_files(pid, own, wanted, &mut held.files) && !trusted() {
                 held.strangers.note(pid, me);
             }
+            // 没有打开任何描述符的进程同样查不出描述符，却可能留着映射。
+            mappings(pid, wanted, &mut held.files);
         }
     }
 }
@@ -347,13 +333,10 @@ mod tests {
         assert_eq!(found, Strangers::default());
         // 打开着终端窗口、有别的系统账号的进程在运行，都不妨碍去重。
         let now = strangers();
-        let mine = lineage();
-        let parent = std::os::unix::process::parent_id() as i32;
-        assert_eq!(mine.first(), Some(&parent));
         assert!(now
             .near
             .iter()
-            .all(|pid| *pid != 1 && program(*pid) != LOGIN && !mine.contains(pid)));
+            .all(|pid| *pid != 1 && program(*pid) != LOGIN));
         // 换一个用户来看，本进程就是查不到的普通用户进程。
         let me = std::process::id() as i32;
         found.note(me, u32::MAX);

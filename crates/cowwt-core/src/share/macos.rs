@@ -246,9 +246,10 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
             )
         } else {
             tr!(
-                "有以其他用户身份运行的进程（例如用 sudo 启动的，进程号 {}），无法确认它们是否打开着这里的文件，已跳过 {skipped} 个；等它们结束后再运行",
-                "processes are running as another user (started with sudo, for example; PID {}), and they may have these files open, so {skipped} files were skipped. Run again after they exit",
-                pids.join(", ")
+                "有以其他用户身份运行的进程（例如用 sudo 启动的，进程号 {}），无法确认它们是否打开着这里的文件，已跳过 {skipped} 个；等它们结束后再运行，或在确认它们不会碰这里的文件后设置 {}=1",
+                "processes are running as another user (started with sudo, for example; PID {}), and they may have these files open, so {skipped} files were skipped. Run again after they exit, or set {}=1 once you are sure they do not touch these files",
+                pids.join(", "),
+                holders::TRUST
             )
         });
     }

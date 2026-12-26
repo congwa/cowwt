@@ -66,6 +66,10 @@ impl Sandbox {
                 cmd.env_remove(&key);
             }
         }
+        // 运行测试的机器上可能常驻着以其他用户身份运行的进程，是否忽略它们由外面决定。
+        if let Some(trust) = std::env::var_os("COWWT_IGNORE_UNLISTED") {
+            cmd.env("COWWT_IGNORE_UNLISTED", trust);
+        }
         cmd.current_dir(dir)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
