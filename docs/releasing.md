@@ -36,7 +36,7 @@ npm 只允许为已经存在的包设置可信发布。以后增加平台时，�
 scripts/release.sh 0.1.1
 ```
 
-它更新版本号、提交、打标签并推送。GitHub Actions 先在各平台跑完全部测试，通过后才编译和发布。标签与 `Cargo.toml` 中的版本不一致时，不会发布到 npm。
+它更新版本号，把 [CHANGELOG.md](../CHANGELOG.md) 中“未发布”一节改成这个版本，然后提交、打标签并推送。这一节会出现在 GitHub Release 的开头。GitHub Actions 先在各平台跑完全部测试，通过后才编译和发布。标签与 `Cargo.toml` 中的版本不一致时，不会发布到 npm。
 
 用户执行 `npm install -g cowwt@latest` 后，下次使用 `git worktree add / remove / prune` 或 `cowwt` 时自动换成新版本，不需要重新运行 `cowwt setup`。
 

@@ -1,10 +1,10 @@
 //! 统计各工作区的逻辑大小与共享情况。
 
-use crate::fs::{first_extent, pool, scan_tree};
+use crate::fs::{first_extent, scan_tree};
 use crate::git::baseline::Baseline;
 use crate::git::Repo;
+use crate::sched::{self, Channel};
 use anyhow::Result;
-use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -40,16 +40,10 @@ pub fn collect(repo: &Repo) -> Result<Vec<Usage>> {
     for (root, baseline) in targets {
         let skip = |rel: &Path| rel == Path::new(".git") || roots.contains(&root.join(rel));
         let scan = scan_tree(&root, &skip)?;
-        let facts: Vec<(u64, Option<u64>)> = pool().install(|| {
-            scan.files
-                .par_iter()
-                .filter_map(|rel| {
-                    let path = root.join(rel);
-                    let len = path.symlink_metadata().ok()?.len();
-                    Some((len, first_extent(&path).ok().flatten()))
-                })
-                .collect()
-        });
+        let sizes = scan.files.iter().zip(&scan.ids).collect();
+        let facts = sched::map(Channel::Read, sizes, |(rel, id)| {
+            Ok((id.size, first_extent(&root.join(rel)).ok().flatten()))
+        })?;
         let mut usage = Usage {
             root,
             baseline,

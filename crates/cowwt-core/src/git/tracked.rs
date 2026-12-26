@@ -1,25 +1,27 @@
-//! 被跟踪源码的克隆：只取源中“确定干净”的文件，其余交给 git 检出。
+//! 被跟踪源码的克隆：只取源中有内容证据的文件，其余交给 git 检出。
 
 use super::cmd::Git;
 use super::donor::Donor;
 use super::index::{HashKind, Index};
-use crate::fs::{clone_file, pool, remove_any, unique_sibling, Stat};
+use crate::checkpoint;
+use crate::evidence::{self, Item, Rules, Verdict, Workspace};
+use crate::fs::{bulk, clone_file, open_nofollow, unique_sibling, FileId, Kind, Stat};
+use crate::sched::{self, Channel};
+use crate::txn::discard_staged;
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const ATTRIBUTES: &str = ".gitattributes";
-/// 可疑条目超过这个数量，且占比超过下面的比例时，才值得让 git 重新核对一次索引。
-const REFRESH_MIN: usize = 64;
-const REFRESH_RATIO: usize = 10;
-/// LFS 指针文件的大小范围与开头。
-const LFS_POINTER_SIZE: std::ops::RangeInclusive<u64> = 100..=1024;
-const LFS_POINTER_HEAD: &[u8] = b"version https://git-lfs";
+/// 内容会影响其他文件检出结果的文件。
+const RULE_FILES: [&str; 2] = [".gitattributes", ".lfsconfig"];
+/// 文件系统通常不区分文件名的大小写与 Unicode 规范化形式的平台。
+const RENAMES: bool = cfg!(target_os = "macos");
+
 /// 只有支持目录级克隆的平台才值得把整目录合并成一次操作。
 const MERGE_DIRS: bool = cfg!(target_os = "macos");
 
@@ -74,53 +76,65 @@ pub struct Unknown {
     pub is_dir: bool,
 }
 
-enum Op {
-    MakeDir(PathBuf),
-    CloneDir(PathBuf),
-    CloneFile(PathBuf),
+/// 磁盘上存在、类型与索引一致的被跟踪文件或链接。
+struct Present {
+    /// 在索引中的序号。
+    entry: usize,
+    name: OsString,
+    id: FileId,
+    stream: Option<u64>,
 }
 
-#[derive(Default)]
-struct Survey {
-    /// 目录内的一切都可以原样带走。
-    whole: bool,
-    ops: Vec<Op>,
-    trusted: Vec<usize>,
-    /// 存在于磁盘但不可信的条目：可能被改动过，也可能只是时间戳不足以证明没改。
-    doubtful: Vec<usize>,
+/// 一个目录的扫描结果，不含下级目录的内容。
+struct Folder {
+    rel: PathBuf,
+    present: Vec<Present>,
+    /// 磁盘上恰好是索引记录的那些条目，没有多余也没有缺少。
+    exact: bool,
+    /// 目录本身带有锁定标志：整个克隆会把标志带过去。
+    locked: bool,
+    /// 有条目在磁盘上的名字与索引里的写法不同（大小写或 Unicode 规范化形式），
+    /// 这里一律用索引里的名字。
+    renamed: bool,
     unknown: Vec<Unknown>,
-}
-
-struct SurveyContext<'a> {
-    root: &'a Path,
-    index: &'a Index,
-    index_mtime: (u32, u32),
-    /// `.gitattributes` 发生变化的目录，其下文件的检出结果可能不同。
-    tainted: Vec<PathBuf>,
-    has_lfs: bool,
+    /// 这个目录读不了的原因；其中的内容不在清单里。
+    unreadable: Option<String>,
 }
 
 /// 一次源扫描的结果。
 pub struct DonorScan {
     index: Index,
+    index_mtime: (u32, u32),
     tree: Dir,
-    survey: Survey,
+    /// 父目录在前。
+    folders: Vec<Folder>,
+    unknown: Vec<Unknown>,
+    /// 目标提交中 [`RULE_FILES`] 与源索引不同的目录，其下文件的检出结果可能不同。
+    tainted: Vec<PathBuf>,
+    /// 读不了的目录与原因，只在 [`scan_readable`] 的结果里出现。
+    unreadable: Vec<(PathBuf, String)>,
+}
+
+/// 可用于去重的被跟踪文件。
+pub struct Candidate<'a> {
+    pub rel: PathBuf,
+    pub oid: &'a [u8],
+    pub id: FileId,
+    pub stream: Option<u64>,
 }
 
 impl DonorScan {
     pub fn unknown(&self) -> &[Unknown] {
-        &self.survey.unknown
+        &self.unknown
     }
 
-    /// 磁盘上的普通文件：相对路径与索引记录的对象 ID，可信的排在最后。
-    /// 其中可疑的条目内容未必与对象 ID 一致，调用方必须自行比较内容。
-    pub fn candidates(&self) -> impl Iterator<Item = (PathBuf, &[u8])> {
-        self.survey
-            .doubtful
-            .iter()
-            .chain(&self.survey.trusted)
-            .filter(|&&i| self.index.entries[i].is_regular())
-            .map(|&i| (local_path(&self.index.entries[i].path), self.index.oid(i)))
+    /// 读不了、因而没有列出内容的目录与原因。
+    pub fn unreadable(&self) -> &[(PathBuf, String)] {
+        &self.unreadable
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
     }
 
     /// 源索引中的条目总数。
@@ -128,47 +142,159 @@ impl DonorScan {
         self.index.entries.len()
     }
 
-    pub fn trusted(&self) -> usize {
-        self.survey.trusted.len()
+    fn present(&self) -> impl Iterator<Item = (&Folder, &Present)> {
+        self.folders
+            .iter()
+            .flat_map(|f| f.present.iter().map(move |p| (f, p)))
+    }
+
+    /// 磁盘上的普通文件与索引记录的对象 ID。内容可能已被改动，调用方必须自行比较。
+    pub fn candidates(&self) -> impl Iterator<Item = Candidate<'_>> {
+        self.present()
+            .filter(|(_, p)| p.id.is_file())
+            .map(|(f, p)| Candidate {
+                rel: f.rel.join(&p.name),
+                oid: self.index.oid(p.entry),
+                id: p.id,
+                stream: p.stream,
+            })
+    }
+
+    /// 索引认为没有改动的文件，以及用于核对内容的信息。
+    pub fn believed_clean(&self) -> Vec<Item> {
+        self.present()
+            .filter(|(_, p)| {
+                self.index.entries[p.entry].matches(&Stat::from(&p.id), self.index_mtime)
+            })
+            .map(|(_, p)| self.item(p, p.id))
+            .collect()
+    }
+
+    fn item(&self, p: &Present, id: FileId) -> Item {
+        Item {
+            path: self.index.entries[p.entry].path.clone(),
+            oid: self.index.oid(p.entry).to_vec(),
+            id,
+        }
+    }
+
+    fn is_tainted(&self, rel: &Path) -> bool {
+        self.tainted.iter().any(|t| rel.starts_with(t))
     }
 }
 
-/// 扫描源目录。`changed` 是源与目标提交之间不同的路径。
+/// 扫描源目录。`target` 是即将检出的提交；只列出文件、不打算克隆源码时不需要。
+/// 有目录读不了时整个失败：调用方要的是完整的清单。
 pub fn scan(
     git: &Git,
     donor: &Donor,
     hash: HashKind,
-    changed: &[Vec<u8>],
+    target: Option<&str>,
     scratch: &Path,
 ) -> Result<DonorScan> {
-    let tainted: Vec<PathBuf> = changed
-        .iter()
-        .map(|p| local_path(p))
-        .filter(|p| p.file_name() == Some(OsStr::new(ATTRIBUTES)))
-        .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
-        .collect();
-
-    let direct = std::fs::read(&donor.index)
-        .with_context(|| pick("无法读取源索引", "cannot read the source index"))
-        .and_then(|bytes| Index::parse(bytes, hash))
-        .and_then(|index| survey(donor, index, Stat::read(&donor.index)?.mtime, &tainted));
-    if let Ok(done) = &direct {
-        let doubtful = done.survey.doubtful.len();
-        if doubtful < REFRESH_MIN || doubtful * REFRESH_RATIO < done.index.entries.len() {
-            return direct;
-        }
-    }
-    // 索引格式需要转换，或 stat 大面积过期：让 git 在临时副本上核对，不改动源的索引。
-    refreshed(git, donor, hash, &tainted, scratch).or(direct)
+    scan_with(git, donor, hash, target, scratch, false)
 }
 
-fn refreshed(
+/// 同 [`scan`]，但读不了的目录只记入 [`DonorScan::unreadable`]，其余照常列出：
+/// 那里的文件不会被采用，由 git 写出。
+pub fn scan_readable(
     git: &Git,
     donor: &Donor,
     hash: HashKind,
-    tainted: &[PathBuf],
+    target: Option<&str>,
     scratch: &Path,
 ) -> Result<DonorScan> {
+    scan_with(git, donor, hash, target, scratch, true)
+}
+
+fn scan_with(
+    git: &Git,
+    donor: &Donor,
+    hash: HashKind,
+    target: Option<&str>,
+    scratch: &Path,
+    lenient: bool,
+) -> Result<DonorScan> {
+    // 先取时间再读内容：期间索引若被改写，只会让判断更保守。
+    let mtime = Stat::read(&donor.index)
+        .with_context(|| pick("无法读取源索引", "cannot read the source index"))?
+        .mtime;
+    let index = std::fs::read(&donor.index)
+        .with_context(|| pick("无法读取源索引", "cannot read the source index"))
+        .and_then(|bytes| Index::parse(bytes, hash))
+        // 拆分索引与稀疏目录索引：让 git 在临时副本上转换，不改动源的索引。
+        .or_else(|_| converted(git, donor, hash, scratch))?;
+    let comparing = target
+        .map(|commit| Comparing::start(git, donor, &index, commit, scratch))
+        .transpose()?;
+    let mut scan = survey(donor, index, mtime, lenient)?;
+    if let Some(comparing) = comparing {
+        scan.tainted = comparing.tainted()?;
+    }
+    Ok(scan)
+}
+
+/// 比较源索引与目标提交，与目录扫描同时进行。
+///
+/// 只比较两个提交不够：源可能暂存了还没有提交的属性文件，它的磁盘内容是按那份规则检出的。
+struct Comparing {
+    child: std::process::Child,
+    /// 索引的私有副本，保证比较的正是之后使用的那一份。
+    copy: PathBuf,
+}
+
+impl Comparing {
+    #[allow(clippy::disallowed_methods)]
+    fn start(
+        git: &Git,
+        donor: &Donor,
+        index: &Index,
+        commit: &str,
+        scratch: &Path,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(scratch)?;
+        let copy = unique_sibling(&scratch.join("index"));
+        let child = std::fs::write(&copy, index.bytes()).and_then(|()| {
+            donor
+                .git(git, &copy)
+                .args(["-c", "core.fsmonitor=false", "diff-index", "--cached"])
+                .args(["--name-only", "--no-renames", "-z", commit, "--"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        match child {
+            Ok(child) => Ok(Self { child, copy }),
+            Err(e) => {
+                let _ = std::fs::remove_file(&copy);
+                Err(e.into())
+            }
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn tainted(self) -> Result<Vec<PathBuf>> {
+        let out = self.child.wait_with_output();
+        let _ = std::fs::remove_file(&self.copy);
+        let out = out?;
+        anyhow::ensure!(out.status.success(), "git diff-index failed");
+        Ok(out
+            .stdout
+            .split(|&b| b == 0)
+            .map(local_path)
+            .filter(|p| {
+                RULE_FILES
+                    .iter()
+                    .any(|n| p.file_name() == Some(OsStr::new(n)))
+            })
+            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
+            .collect())
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn converted(git: &Git, donor: &Donor, hash: HashKind, scratch: &Path) -> Result<Index> {
     std::fs::create_dir_all(scratch)?;
     let tmp = unique_sibling(&scratch.join("index"));
     let result = (|| {
@@ -188,8 +314,7 @@ fn refreshed(
             .stderr(Stdio::null());
         // 有文件被修改时退出码非零，属于正常情况。
         cmd.status()?;
-        let index = Index::parse(std::fs::read(&tmp)?, hash)?;
-        survey(donor, index, Stat::read(&tmp)?.mtime, tainted)
+        Index::parse(std::fs::read(&tmp)?, hash)
     })();
     let _ = std::fs::remove_file(&tmp);
     result
@@ -199,190 +324,624 @@ fn survey(
     donor: &Donor,
     index: Index,
     index_mtime: (u32, u32),
-    tainted: &[PathBuf],
+    lenient: bool,
 ) -> Result<DonorScan> {
     let tree = Dir::build(&index);
-    let ctx = SurveyContext {
-        root: &donor.root,
-        index: &index,
-        index_mtime,
-        tainted: tainted.to_vec(),
-        has_lfs: uses_lfs(&donor.root, &index),
-    };
-    let survey = pool().install(|| visit(&ctx, &tree, Path::new(""), false))?;
+    let seed = vec![(PathBuf::new(), &tree, false)];
+    let mut folders = sched::walk(Channel::Read, seed, |(rel, dir, locked), more| {
+        let (folder, below) = visit(&donor.root, &index, dir, rel, locked, lenient)?;
+        more.extend(below);
+        Ok(folder)
+    })?;
+    // 按字节排序时，父目录是子目录的前缀，总在前面。
+    folders.sort_unstable_by(|a, b| a.rel.as_os_str().cmp(b.rel.as_os_str()));
+    let unknown = folders
+        .iter_mut()
+        .flat_map(|f| std::mem::take(&mut f.unknown))
+        .collect();
+    let unreadable = folders
+        .iter_mut()
+        .filter_map(|f| Some((f.rel.clone(), f.unreadable.take()?)))
+        .collect();
     Ok(DonorScan {
         index,
+        index_mtime,
         tree,
-        survey,
+        folders,
+        unknown,
+        tainted: Vec::new(),
+        unreadable,
     })
 }
 
-fn uses_lfs(root: &Path, index: &Index) -> bool {
-    index
-        .entries
-        .iter()
-        .filter(|e| e.path.ends_with(ATTRIBUTES.as_bytes()))
-        .any(|e| {
-            std::fs::read_to_string(root.join(local_path(&e.path)))
-                .is_ok_and(|t| t.contains("filter=lfs"))
-        })
-}
+type Below<'a> = Vec<(PathBuf, &'a Dir, bool)>;
 
-fn visit(ctx: &SurveyContext, dir: &Dir, rel: &Path, mut taint: bool) -> std::io::Result<Survey> {
-    let mut out = Survey {
-        whole: true,
-        ..Default::default()
+fn visit<'a>(
+    root: &Path,
+    index: &Index,
+    dir: &'a Dir,
+    rel: PathBuf,
+    locked: bool,
+    lenient: bool,
+) -> Result<(Folder, Below<'a>)> {
+    let mut below = Vec::new();
+    let mut out = Folder {
+        rel,
+        present: Vec::new(),
+        exact: true,
+        locked,
+        renamed: false,
+        unknown: Vec::new(),
+        unreadable: None,
     };
-    let entries: Vec<_> = match std::fs::read_dir(ctx.root.join(rel)) {
-        Ok(it) => it.collect::<std::io::Result<_>>()?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(e),
+    let at = root.join(&out.rel);
+    let found = match bulk::read_dir(&at) {
+        Ok(found) => found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) if lenient => {
+            out.exact = false;
+            out.unreadable = Some(e.to_string());
+            return Ok((out, below));
+        }
+        Err(e) => {
+            return Err(e).with_context(|| tr!("无法读取 {}", "cannot read {}", at.display()))
+        }
     };
-    let trusted = |name: &OsStr, i: usize| {
-        let path = rel.join(name);
-        Stat::read(&ctx.root.join(&path)).is_ok_and(|st| {
-            ctx.index.entries[i].matches(&st, ctx.index_mtime)
-                && !(ctx.has_lfs && is_lfs_pointer(&ctx.root.join(&path)))
-        })
-    };
-    // 先看属性文件：它被改动、未跟踪或在目标提交中不同，都会影响整个子树的检出结果。
-    taint |= ctx.tainted.iter().any(|t| t == rel)
-        || entries.iter().any(|e| e.file_name() == ATTRIBUTES)
-            && !dir
-                .files
-                .get(OsStr::new(ATTRIBUTES))
-                .is_some_and(|&i| trusted(OsStr::new(ATTRIBUTES), i));
-
-    let mut subdirs = Vec::new();
-    for entry in entries {
-        let name = entry.file_name();
-        let ft = entry.file_type()?;
-        if rel.as_os_str().is_empty() && name == ".git" {
-            out.whole = false;
-        } else if let Some(&i) = dir.files.get(&name) {
-            if taint || !trusted(&name, i) {
-                out.whole = false;
-                if !taint && !ft.is_dir() {
-                    out.doubtful.push(i);
-                }
-            } else {
-                out.trusted.push(i);
-                out.ops.push(Op::CloneFile(rel.join(&name)));
+    // 索引里已经对上的名字，以及磁盘上对不上任何名字的条目。
+    let mut matched: Vec<&OsStr> = Vec::new();
+    let mut strays = Vec::new();
+    for item in found {
+        let is_dir = item.id.kind == Kind::Dir;
+        if out.rel.as_os_str().is_empty() && item.name == ".git" {
+            out.exact = false;
+        } else if let Some((name, &entry)) = dir.files.get_key_value(&item.name) {
+            matched.push(name);
+            if index.entries[entry].is_plain(item.id.kind) {
+                out.present.push(Present {
+                    entry,
+                    name: item.name,
+                    id: item.id,
+                    stream: item.stream,
+                });
             }
-        } else if let Some(sub) = dir.dirs.get(&name).filter(|_| ft.is_dir()) {
-            subdirs.push((sub, rel.join(&name)));
+        } else if let Some((name, sub)) = dir.dirs.get_key_value(&item.name).filter(|_| is_dir) {
+            matched.push(name);
+            below.push((
+                out.rel.join(&item.name),
+                sub,
+                crate::fs::is_locked(&item.id),
+            ));
         } else {
-            out.whole = false;
-            out.unknown.push(Unknown {
-                rel: rel.join(&name),
-                is_dir: ft.is_dir(),
-            });
+            strays.push(item);
         }
     }
-    let nested = subdirs
-        .into_par_iter()
-        .map(|(sub, path)| visit(ctx, sub, &path, taint))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for sub in nested {
-        out.whole &= sub.whole;
-        out.ops.extend(sub.ops);
-        out.trusted.extend(sub.trusted);
-        out.doubtful.extend(sub.doubtful);
-        out.unknown.extend(sub.unknown);
-    }
-    if out.ops.is_empty() {
-        return Ok(out);
-    }
-    if MERGE_DIRS && out.whole && !rel.as_os_str().is_empty() {
-        out.ops = vec![Op::CloneDir(rel.to_path_buf())];
-    } else if !rel.as_os_str().is_empty() {
-        out.ops.insert(0, Op::MakeDir(rel.to_path_buf()));
-    }
-    Ok(out)
-}
-
-/// 源里若是没有下载的 LFS 指针，新工作区应当由 git 重新取回真实内容。
-fn is_lfs_pointer(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    if !file
-        .metadata()
-        .is_ok_and(|m| LFS_POINTER_SIZE.contains(&m.len()))
-    {
-        return false;
-    }
-    let mut head = [0u8; LFS_POINTER_HEAD.len()];
-    file.read_exact(&mut head).is_ok() && head == LFS_POINTER_HEAD
-}
-
-/// 把可信文件克隆到 `dst` 并生成对应的索引；返回实际采纳的文件数。
-pub fn place(scan: &mut DonorScan, src: &Path, dst: &Path, index_out: &Path) -> Result<usize> {
-    let ops = std::mem::take(&mut scan.survey.ops);
-    let mut clones = Vec::new();
-    let mut merged = Vec::new();
-    for op in ops {
-        match op {
-            // 父目录总是先于子目录出现。
-            Op::MakeDir(rel) => std::fs::create_dir(dst.join(rel))?,
-            Op::CloneDir(rel) => merged.push(rel),
-            Op::CloneFile(rel) => clones.push(rel),
-        }
-    }
-    let tree = &scan.tree;
-    pool().install(|| -> Result<()> {
-        merged.par_iter().try_for_each(|rel| -> Result<()> {
-            crate::interrupt::check()?;
-            clone_file(&src.join(rel), &dst.join(rel))?;
-            if let Some(dir) = tree.find(rel) {
-                purge_strangers(dir, &dst.join(rel))?;
-            }
-            Ok(())
-        })?;
-        clones.par_iter().try_for_each(|rel| {
-            crate::interrupt::check()?;
-            match clone_file(&src.join(rel), &dst.join(rel)) {
-                // 源文件刚好被删除或改名，稍后由 git 检出。
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => {
-                    other.with_context(|| tr!("克隆 {} 失败", "cannot clone {}", rel.display()))
+    if RENAMES && !strays.is_empty() && matched.len() < dir.files.len() + dir.dirs.len() {
+        // 文件系统不区分大小写和 Unicode 规范化形式，git 照常认为这些文件已跟踪，
+        // 磁盘上的名字却可能是另一种写法。是不是同一个文件由文件系统说了算：
+        // 用索引里的名字去问，得到的若是某个对不上名字的条目，就是它。
+        let matched: HashSet<&OsStr> = matched.into_iter().collect();
+        let missing = dir.files.keys().chain(dir.dirs.keys());
+        for name in missing.filter(|n| !matched.contains(n.as_os_str())) {
+            let Ok(id) = FileId::read(&at.join(name)) else {
+                continue;
+            };
+            let Some(i) = strays.iter().position(|s| s.id.same_object(&id)) else {
+                continue;
+            };
+            let item = &strays[i];
+            if let Some(&entry) = dir.files.get(name) {
+                if index.entries[entry].is_plain(item.id.kind) {
+                    out.present.push(Present {
+                        entry,
+                        name: name.clone(),
+                        id: item.id,
+                        stream: item.stream,
+                    });
                 }
+            } else if let Some(sub) = dir.dirs.get(name).filter(|_| item.id.kind == Kind::Dir) {
+                below.push((out.rel.join(name), sub, crate::fs::is_locked(&item.id)));
+            } else {
+                continue;
             }
-        })
+            strays.swap_remove(i);
+            // 整个克隆会把磁盘上的写法带过去。
+            out.renamed = true;
+            out.exact = false;
+        }
+    }
+    for item in strays {
+        out.exact = false;
+        out.unknown.push(Unknown {
+            rel: out.rel.join(&item.name),
+            is_dir: item.id.kind == Kind::Dir,
+        });
+    }
+    out.exact &= out.present.len() == dir.files.len() && below.len() == dir.dirs.len();
+    Ok((out, below))
+}
+
+/// 检出用的私有目录，以及决定怎样核对的信息。
+pub struct Target<'a> {
+    /// 已经存在的空目录，别人不知道它，之后由 git 补齐其余文件。
+    pub tree: &'a Path,
+    /// 目标工作区私有的 git 目录。
+    pub git_dir: &'a Path,
+    /// 要写入的索引文件。
+    pub index: &'a Path,
+    /// 尚不存在的临时目录。
+    pub scratch: PathBuf,
+    pub rules: &'a Rules,
+    /// 克隆之后再全量核对一次内容。
+    pub verify_content: bool,
+}
+
+/// 把有证据的文件克隆进私有目录并生成对应的索引；返回采纳的文件数。
+pub fn place(
+    git: &Git,
+    state_dir: &Path,
+    scan: &mut DonorScan,
+    donor: &Path,
+    target: &Target,
+) -> Result<usize> {
+    let tree = target.tree;
+    let workspace = Workspace::new(
+        git,
+        target.git_dir,
+        target.scratch.clone(),
+        &scan.index,
+        target.rules,
+    );
+    let trusted = vouched(scan, state_dir, donor, target.rules, &workspace)?;
+    if trusted.is_empty() {
+        return Ok(0);
+    }
+    checkpoint::reach("add.scanned");
+    clone_into(scan, &trusted, donor, tree)?;
+    checkpoint::reach("add.cloned");
+
+    // 反正要全量核对内容时，不必再查映射。
+    let (trusted, complete) = if target.verify_content {
+        (trusted, true)
+    } else {
+        without_mapped(scan, trusted)
+    };
+    let trusted = still_the_same(scan, trusted, donor)?;
+    let mut staged = inspect(scan, &trusted, tree)?;
+    if target.verify_content || !complete {
+        let items = staged.iter().map(|(p, id)| scan.item(p, *id)).collect();
+        let verdicts = evidence::check(tree, target.rules, &workspace, items)?;
+        let mut verdicts = verdicts.into_iter();
+        staged.retain(|_| verdicts.next() == Some(Verdict::Same));
+    }
+    let staged: HashMap<usize, FileId> = staged.iter().map(|(p, id)| (p.entry, *id)).collect();
+    // 没通过的不留下，由 git 从头写出。
+    let rejected: Vec<PathBuf> = scan
+        .present()
+        .filter(|(_, p)| !staged.contains_key(&p.entry))
+        .map(|(f, p)| f.rel.join(&p.name))
+        .collect();
+    sched::each(Channel::Metadata, rejected, |rel| {
+        discard_staged(tree, &rel)
     })?;
 
-    let index = &scan.index;
-    let placed: HashMap<usize, Stat> = pool().install(|| {
-        scan.survey
-            .trusted
-            .par_iter()
-            .filter_map(|&i| {
-                let st = Stat::read(&dst.join(local_path(&index.entries[i].path))).ok()?;
-                index.entries[i].matches_clone(&st).then_some((i, st))
-            })
-            .collect()
-    });
     for i in 0..scan.index.entries.len() {
-        match placed.get(&i) {
-            Some(st) => scan.index.adopt(i, st),
+        match staged.get(&i) {
+            Some(id) => scan.index.adopt(i, &Stat::from(id)),
             None => scan.index.invalidate(i),
         }
     }
-    std::fs::write(index_out, scan.index.serialize())?;
-    Ok(placed.len())
+    super::index::write_locked(target.index, &scan.index.serialize())?;
+    Ok(staged.len())
 }
 
-/// 扫描之后、克隆之前出现在源目录里的新文件会被整目录克隆带过来，在这里剔除。
-fn purge_strangers(dir: &Dir, path: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        match dir.dirs.get(&name) {
-            Some(sub) if entry.file_type()?.is_dir() => purge_strangers(sub, &entry.path())?,
-            _ if dir.files.contains_key(&name) => {}
-            _ => remove_any(&entry.path())?,
+/// 某一时刻各个被跟踪文件的完整身份，用来找出此后被改动的文件。
+///
+/// 只在索引自己看不出改动时才需要：写入后把 mtime 恢复原样，只有 ctime 会变，而 git 在 Windows
+/// 上记的是创建时间，`core.trustctime` 为假时则完全不比较它。
+#[derive(Default)]
+pub struct Before {
+    ids: Option<HashMap<PathBuf, FileId>>,
+    /// 刚刚写入的文件的内容摘要：在时间戳前进之前再改动，身份可能看不出变化。
+    recent: HashMap<PathBuf, u128>,
+}
+
+/// 时间戳的精度：HFS+ 按秒记录，FAT 是两秒；Linux 只在时钟中断时更新，最长约 10 毫秒。
+fn is_recent(id: &FileId, now: SystemTime) -> bool {
+    const SECOND: i64 = 1_000_000_000;
+    let tick = if id.ctime % SECOND == 0 {
+        2 * SECOND
+    } else {
+        SECOND / 50
+    };
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(now.as_nanos()).is_ok_and(|now| now - id.ctime <= tick)
+}
+
+impl Before {
+    /// `ignores_ctime` 是用户的配置。
+    pub fn read(index: &Index, tree: &Path, ignores_ctime: bool) -> Result<Self> {
+        if !cfg!(windows) && !ignores_ctime {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            ids: Some(Self::collect(index, tree)?),
+            recent: HashMap::new(),
+        })
+    }
+
+    /// 记下全部文件，此后的任何改动都能由 [`Self::holds`] 看出，不受时间戳精度影响。
+    pub fn exact(index: &Index, tree: &Path) -> Result<Self> {
+        let ids = Self::collect(index, tree)?;
+        let now = SystemTime::now();
+        let recent = ids.iter().filter(|(_, id)| is_recent(id, now));
+        let recent = recent.map(|(rel, _)| rel.clone()).collect();
+        let recent = sched::map(Channel::Read, recent, |rel: PathBuf| {
+            let content = digest(&tree.join(&rel))?;
+            Ok((rel, content))
+        })?;
+        Ok(Self {
+            ids: Some(ids),
+            recent: recent.into_iter().collect(),
+        })
+    }
+
+    fn collect(index: &Index, tree: &Path) -> Result<HashMap<PathBuf, FileId>> {
+        let dirs = Dir::build(index);
+        let seed = vec![(PathBuf::new(), &dirs)];
+        let found = sched::walk(Channel::Read, seed, |(rel, dir): (PathBuf, &Dir), more| {
+            let mut out = Vec::new();
+            for (name, id) in identities(&tree.join(&rel))? {
+                if id.kind == Kind::Dir {
+                    more.extend(dir.dirs.get(&name).map(|sub| (rel.join(&name), sub)));
+                } else if dir.files.contains_key(&name) {
+                    out.push((rel.join(&name), id));
+                }
+            }
+            Ok(out)
+        })?;
+        Ok(found.into_iter().flatten().collect())
+    }
+
+    /// `tree` 中的 `rel` 刚刚写好，返回它的身份。
+    pub fn note(&mut self, tree: &Path, rel: &Path) -> Result<FileId> {
+        let path = tree.join(rel);
+        let id = FileId::read(&path)?;
+        self.recent.insert(rel.to_path_buf(), digest(&path)?);
+        if let Some(ids) = &mut self.ids {
+            ids.insert(rel.to_path_buf(), id);
+        }
+        Ok(id)
+    }
+
+    /// `root` 中的 `rel` 与记下的完全相同。只用于 [`Self::exact`]。
+    pub fn holds(&self, root: &Path, rel: &Path, now: &FileId) -> bool {
+        self.ids.as_ref().and_then(|ids| ids.get(rel)) == Some(now)
+            && self
+                .recent
+                .get(rel)
+                .is_none_or(|content| digest(&root.join(rel)).is_ok_and(|d| d == *content))
+    }
+
+    /// 索引写好之后再核对一次：作废在此期间又被改动的条目，返回是否需要重写索引。
+    pub fn recheck(&self, index: &mut Index, root: &Path) -> Result<bool> {
+        let Some(before) = &self.ids else {
+            return Ok(false);
+        };
+        let now = Self::collect(index, root)?;
+        let mut found = false;
+        for i in 0..index.entries.len() {
+            let rel = local_path(&index.entries[i].path);
+            if before.get(&rel) != now.get(&rel) {
+                index.invalidate(i);
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    /// 索引自己就能看出改动时总是返回 `true`。
+    fn unchanged(&self, rel: &Path, now: &FileId) -> bool {
+        self.ids
+            .as_ref()
+            .is_none_or(|ids| ids.get(rel) == Some(now))
+    }
+}
+
+/// 内容装入 `root` 之后更新索引：改过名的文件登记新的状态，已被别人改动的条目作废，
+/// 让 git 重新比较内容。`renamed` 是装入之前的身份与内容摘要。
+///
+/// `before` 随之更新为此刻核对过的身份。
+pub fn reconcile(
+    index: &mut Index,
+    root: &Path,
+    before: &mut Before,
+    renamed: &HashMap<PathBuf, (FileId, u128)>,
+) -> Result<()> {
+    let tree = Dir::build(index);
+    let seed = vec![(PathBuf::new(), &tree)];
+    let updates = sched::walk(Channel::Read, seed, |(rel, dir): (PathBuf, &Dir), more| {
+        let mut out = Vec::new();
+        // 读不了的目录保持原有记录，git 自会检查。
+        for (name, now) in identities(&root.join(&rel)).unwrap_or_default() {
+            if now.kind == Kind::Dir {
+                more.extend(dir.dirs.get(&name).map(|sub| (rel.join(&name), sub)));
+                continue;
+            }
+            let Some(&i) = dir.files.get(&name) else {
+                continue;
+            };
+            let entry = &index.entries[i];
+            if !entry.is_plain(now.kind) {
+                continue;
+            }
+            let rel = rel.join(&name);
+            if entry.records(&Stat::from(&now)) && before.unchanged(&rel, &now) {
+                continue;
+            }
+            let path = root.join(&rel);
+            // 摘要前后身份都没变，登记的状态才对应核对过的内容。
+            let same = renamed.get(&rel).is_some_and(|(before, content)| {
+                entry.records(&Stat::from(before))
+                    && before.same_object(&now)
+                    && before.same_except_ctime(&now)
+                    && digest(&path).is_ok_and(|d| d == *content)
+                    && FileId::read(&path).is_ok_and(|again| again == now)
+            });
+            out.push((i, rel, now, same));
+        }
+        Ok(out)
+    })?;
+    for (i, rel, now, same) in updates.into_iter().flatten() {
+        if same {
+            index.adopt(i, &Stat::from(&now));
+        } else {
+            index.invalidate(i);
+        }
+        if let Some(before) = &mut before.ids {
+            before.insert(rel, now);
         }
     }
     Ok(())
+}
+
+/// 去掉此刻被别的程序以可写方式映射着的源文件：经映射写入不更新时间戳，身份看不出改动，
+/// 克隆却已经带上了新内容。第二项为假表示无法查询其他进程，此时只能全部核对内容。
+///
+/// 必须在克隆之后、[`still_the_same`] 之前调用：映射在克隆时还在、此刻已经解除的，
+/// 解除时时间戳已经更新，由后者发现。
+#[cfg(target_os = "macos")]
+fn without_mapped(scan: &DonorScan, trusted: HashSet<usize>) -> (HashSet<usize>, bool) {
+    let key = |p: &Present| (p.id.dev, p.id.ino.0);
+    let wanted = scan
+        .present()
+        .filter(|(_, p)| trusted.contains(&p.entry) && p.id.is_file())
+        .map(|(_, p)| key(p))
+        .collect();
+    let (mapped, complete) = crate::fs::holders::mapped_writable(&wanted);
+    if mapped.is_empty() {
+        return (trusted, complete);
+    }
+    let kept = scan
+        .present()
+        .filter(|(_, p)| trusted.contains(&p.entry) && !mapped.contains(&key(p)))
+        .map(|(_, p)| p.entry)
+        .collect();
+    (kept, complete)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn without_mapped(_: &DonorScan, trusted: HashSet<usize>) -> (HashSet<usize>, bool) {
+    (trusted, true)
+}
+
+/// 内容有证据、且在目标提交中按同样方式检出的条目。
+fn vouched(
+    scan: &DonorScan,
+    state_dir: &Path,
+    donor: &Path,
+    rules: &Rules,
+    workspace: &Workspace,
+) -> Result<HashSet<usize>> {
+    let list: Vec<&Present> = scan
+        .folders
+        .iter()
+        .filter(|f| scan.tainted.is_empty() || !scan.is_tainted(&f.rel))
+        .flat_map(|f| &f.present)
+        .filter(|p| p.id.kind != Kind::Symlink || rules.real_symlinks())
+        // 克隆会带上锁定标志，这样的文件装不进目标，也删不掉；交给 git 写出。
+        .filter(|p| !crate::fs::is_locked(&p.id))
+        .collect();
+    let items = list.iter().map(|p| scan.item(p, p.id)).collect();
+    let ok = evidence::vouch(state_dir, donor, rules, workspace, items)?;
+    Ok(list
+        .iter()
+        .zip(ok)
+        .filter(|(_, ok)| *ok)
+        .map(|(p, _)| p.entry)
+        .collect())
+}
+
+/// 把可信的条目克隆到私有目录 `tree`。
+fn clone_into(scan: &DonorScan, trusted: &HashSet<usize>, donor: &Path, tree: &Path) -> Result<()> {
+    let at: HashMap<&Path, usize> = scan
+        .folders
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.rel.as_path(), i))
+        .collect();
+    let parent = |f: &Folder| f.rel.parent().and_then(|p| at.get(p)).copied();
+    // 自下而上：整棵子树都可信时，一次克隆整个目录。
+    let mut whole: Vec<bool> = scan
+        .folders
+        .iter()
+        .map(|f| {
+            MERGE_DIRS
+                && f.exact
+                && !f.locked
+                && f.present.iter().all(|p| trusted.contains(&p.entry))
+        })
+        .collect();
+    // 根目录已经存在，不能整个克隆。
+    if let Some(&root) = at.get(Path::new("")) {
+        whole[root] = false;
+    }
+    let mut useful = vec![false; scan.folders.len()];
+    for (i, f) in scan.folders.iter().enumerate().rev() {
+        useful[i] |= f.present.iter().any(|p| trusted.contains(&p.entry));
+        if let Some(up) = parent(f) {
+            whole[up] &= whole[i];
+            useful[up] |= useful[i];
+        }
+    }
+    let mut work = Vec::new();
+    for (i, f) in scan.folders.iter().enumerate() {
+        let is_root = f.rel.as_os_str().is_empty();
+        if !useful[i] || parent(f).is_some_and(|up| whole[up]) {
+            continue;
+        }
+        if whole[i] {
+            work.push(f.rel.clone());
+            continue;
+        }
+        if !is_root {
+            std::fs::create_dir(tree.join(&f.rel))?;
+        }
+        work.extend(
+            f.present
+                .iter()
+                .filter(|p| trusted.contains(&p.entry))
+                .map(|p| f.rel.join(&p.name)),
+        );
+    }
+    sched::each(Channel::Metadata, work, |rel| {
+        match clone_file(&donor.join(&rel), &tree.join(&rel)) {
+            // 刚好被删除或改名，稍后由 git 检出。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other.with_context(|| tr!("克隆 {} 失败", "cannot clone {}", rel.display())),
+        }
+    })
+}
+
+fn identities(dir: &Path) -> Result<HashMap<OsString, FileId>> {
+    match bulk::read_dir(dir) {
+        Ok(found) => Ok(found.into_iter().map(|f| (f.name, f.id)).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 克隆之后源文件的身份仍与核对时相同，才说明克隆的正是核对过的那份内容。
+fn still_the_same(
+    scan: &DonorScan,
+    trusted: HashSet<usize>,
+    donor: &Path,
+) -> Result<HashSet<usize>> {
+    let kept = sched::map(Channel::Read, scan.folders.iter().collect(), |f| {
+        // 没有可采用的文件的目录（包括读不了的）不必再看。
+        if !f.present.iter().any(|p| trusted.contains(&p.entry)) {
+            return Ok(Vec::new());
+        }
+        let now = identities(&donor.join(&f.rel))?;
+        Ok(f.present
+            .iter()
+            .filter(|p| trusted.contains(&p.entry))
+            .filter(|p| match now.get(&p.name) {
+                Some(id) => *id == p.id,
+                // 磁盘上是另一种写法，列目录时对不上名字。
+                None if f.renamed => {
+                    FileId::read(&donor.join(&f.rel).join(&p.name)).is_ok_and(|id| id == p.id)
+                }
+                None => false,
+            })
+            .map(|p| p.entry)
+            .collect::<Vec<_>>())
+    })?;
+    Ok(kept.into_iter().flatten().collect())
+}
+
+/// 读取暂存区中的身份，并剔除随整目录克隆混进来的其他文件。
+fn inspect<'a>(
+    scan: &'a DonorScan,
+    trusted: &HashSet<usize>,
+    tree: &Path,
+) -> Result<Vec<(&'a Present, FileId)>> {
+    let parts = sched::map(
+        Channel::Read,
+        scan.folders.iter().collect(),
+        |f: &Folder| {
+            let at = tree.join(&f.rel);
+            let now = identities(&at)?;
+            if let Some(dir) = scan.tree.find(&f.rel) {
+                for (name, id) in &now {
+                    let known = if id.kind == Kind::Dir {
+                        dir.dirs.contains_key(name)
+                    } else {
+                        dir.files.contains_key(name)
+                    };
+                    if !known {
+                        discard_staged(&at, Path::new(name))?;
+                    }
+                }
+            }
+            Ok(f.present
+                .iter()
+                .filter(|p| trusted.contains(&p.entry))
+                .filter_map(|p| Some((p, *now.get(&p.name)?)))
+                // 克隆保留类型、大小与修改时间。
+                .filter(|(p, id)| {
+                    (id.kind, id.size, id.mtime) == (p.id.kind, p.id.size, p.id.mtime)
+                })
+                .collect::<Vec<_>>())
+        },
+    )?;
+    Ok(parts.into_iter().flatten().collect())
+}
+
+/// 文件内容或链接目标的摘要。
+pub fn digest(path: &Path) -> Result<u128> {
+    use std::io::Read;
+    if path.symlink_metadata()?.file_type().is_symlink() {
+        let target = std::fs::read_link(path)?;
+        return Ok(xxhash_rust::xxh3::xxh3_128(
+            target.as_os_str().as_encoded_bytes(),
+        ));
+    }
+    let mut data = Vec::new();
+    open_nofollow(path)?.read_to_end(&mut data)?;
+    Ok(xxhash_rust::xxh3::xxh3_128(&data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn coarse_timestamps_stay_recent_for_longer() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut id = FileId::read(file.path()).unwrap();
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        id.ctime = 5_000_000_000;
+        assert!(is_recent(&id, at(5_900)) && !is_recent(&id, at(7_001)));
+        id.ctime = 5_000_000_001;
+        assert!(is_recent(&id, at(5_010)) && !is_recent(&id, at(5_100)));
+        // 时间来自别处、比本机快。
+        assert!(is_recent(&id, at(4_000)));
+    }
+
+    #[test]
+    fn exact_records_notice_edits_the_timestamps_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, rel) = (dir.path().join("f"), Path::new("f"));
+        std::fs::write(&path, "aaa").unwrap();
+        let mut before = Before {
+            ids: Some(HashMap::new()),
+            ..Before::default()
+        };
+        let id = before.note(dir.path(), rel).unwrap();
+        assert!(before.holds(dir.path(), rel, &id));
+        std::fs::write(&path, "bbb").unwrap();
+        // 假定身份看不出变化。
+        assert!(!before.holds(dir.path(), rel, &id));
+    }
 }

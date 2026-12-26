@@ -2,16 +2,18 @@
 //! 真正的删除始终由 git 执行。
 
 use super::add::{config_root, filled_at, Outcome};
-use super::baseline;
+use super::baseline::{self, Turn};
 use super::populate::release_overlays;
 use crate::config::Config;
+use crate::evidence::store;
 use crate::fs::canonical;
 use crate::git::baseline::Baseline;
 use crate::git::cmd::{exit_code, run as run_cmd, succeeds};
 use crate::git::donor::{wanted, Donor};
 use crate::git::repo::resolve_git_dir;
 use crate::git::{Git, Repo, Worktree};
-use crate::ui;
+use crate::txn::leaving::{self, Leaving};
+use crate::{checkpoint, txn, ui};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -22,20 +24,30 @@ use std::time::{Duration, SystemTime};
 /// `warm`：显式要求（或禁止）把缓存反哺给热基线；`None` 按配置和时机自动决定。
 pub fn run(git: &Git, args: &[OsString], warm: Option<bool>) -> Result<Outcome> {
     let repo = Repo::from_user_context(git).ok();
+    if let Some(repo) = &repo {
+        txn::tidy(repo);
+    }
+    // 一直持有到 git 删完为止。
+    let mut leaving = None;
     if let (Some(repo), Some((name, force))) = (&repo, parse(args)) {
         if let Some(tree) = resolve(repo, &git.effective_cwd()?, name) {
-            before_removal(repo, &tree, force, warm)?;
+            leaving = before_removal(repo, &tree, force, warm)?;
         }
     }
     // git 动手之前会先遍历登记信息。删除本身可能很久，期间不占锁，以免挡住别人创建。
     if let Some(repo) = &repo {
         repo.await_registrations();
     }
+    checkpoint::reach("remove.leaving");
     let status = git
         .as_user()
         .args(["worktree", "remove"])
         .args(args)
         .status()?;
+    drop(leaving);
+    if let Some(repo) = &repo {
+        store::sweep(&repo.state_dir());
+    }
     Ok(Outcome::Done(exit_code(status)))
 }
 
@@ -70,12 +82,18 @@ fn resolve(repo: &Repo, cwd: &Path, name: &OsStr) -> Option<Worktree> {
     }
 }
 
-fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>) -> Result<()> {
+/// 移交缓存、释放挂载。返回的标记要一直持有到 git 删完为止。
+fn before_removal(
+    repo: &Repo,
+    tree: &Worktree,
+    force: usize,
+    warm: Option<bool>,
+) -> Result<Option<Leaving>> {
     let dirty = is_dirty(repo, &tree.root);
     let locked = resolve_git_dir(&tree.root).is_some_and(|d| d.join("locked").exists());
     // git 会拒绝这次删除，此时不能先动缓存和挂载。
     if (dirty && force == 0) || (locked && force < 2) {
-        return Ok(());
+        return Ok(None);
     }
     let cfg = Config::load(config_root(repo).as_deref());
     let harvest = match warm {
@@ -83,7 +101,13 @@ fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>
         None => cfg.enabled && cfg.warm_baseline && !dirty && worth_harvesting(repo, &cfg, tree),
     };
     if harvest {
-        match baseline::refresh(repo, &cfg, Some(&tree.root)) {
+        // 只有明确要求移交时才值得为别的重建排队。
+        let still_worth = || worth_harvesting(repo, &cfg, tree);
+        let turn = match warm {
+            Some(true) => Turn::Wait,
+            _ => Turn::Yield(&still_worth),
+        };
+        match baseline::hand_over(repo, &cfg, &tree.root, &turn) {
             Ok(b) => ui::note(&tr!(
                 "已更新热基线（{}）",
                 "warm baseline updated ({})",
@@ -101,6 +125,9 @@ fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>
             )),
         }
     }
+    // 移交期间它还完好，别的命令照样可以从它克隆。从这里起它随时会被删掉：之后开始的
+    // 命令不再把它选作来源，已经在读它的等它们读完。
+    let leaving = leaving::mark(repo, tree);
     let root = canonical(&tree.root);
     release_overlays(repo, |m| canonical(&m.worktree) == root).with_context(|| {
         pick(
@@ -108,7 +135,7 @@ fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>
             "cache mounts are still in use, so the worktree was not removed",
         )
     })?;
-    Ok(())
+    Ok(leaving)
 }
 
 fn is_dirty(repo: &Repo, root: &Path) -> bool {
@@ -201,6 +228,7 @@ pub fn prune(git: &Git, args: &[OsString]) -> Result<Outcome> {
     let dry_run = args.iter().any(|a| a == "-n" || a == "--dry-run");
     if status.success() && !dry_run {
         if let Ok(repo) = Repo::from_user_context(git) {
+            store::sweep(&repo.state_dir());
             let freed = release_overlays(&repo, |m| !m.worktree.join(".git").exists())?;
             if freed > 0 {
                 ui::note(&tr!(

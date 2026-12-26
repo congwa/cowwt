@@ -45,6 +45,567 @@ fn removal_harvests_caches_into_the_baseline() {
     assert!(!repo.join(".git/cowwt/baseline.json").exists());
 }
 
+/// 进程或它的某个线程此刻是否被调到了后台优先级；这个平台上查不了时为 `None`。
+fn lowered(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        // 系统不让查询另一个进程的调度类别，但后台类别的调度优先级固定压到 4。
+        let out = Command::new("ps")
+            .args(["-o", "pri=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let priority: i64 = text(&out.stdout).trim().parse().ok()?;
+        Some(priority <= 4)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: 只读取本进程的优先级。
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } as i64;
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        let nice = |stat: String| -> Option<i64> {
+            // 第 19 项；进程名里可能有空格，从右括号之后数起。
+            let rest = stat.rsplit_once(')')?.1;
+            rest.split_whitespace().nth(16)?.parse().ok()
+        };
+        Some(threads.flatten().any(|t| {
+            std::fs::read_to_string(t.path().join("stat"))
+                .ok()
+                .and_then(nice)
+                .is_some_and(|n| n > own)
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// 移除工作区时用户正等着命令返回：移交缓存与新建一样按普通优先级做完，
+/// 不放到后台优先级里慢慢来。
+#[test]
+fn removal_hands_caches_over_without_lowering_its_priority() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    // 显式重建基线没有人等着，照旧在后台优先级：以此确认这里查得出来。
+    let run = sb.pause_at(&repo, "cowwt", &["baseline", "refresh"], "add.caching");
+    let explicit = lowered(run.id());
+    ok(&run.resume());
+    ok(&sb.cowwt(&repo, &["baseline", "clear"]));
+
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    settle();
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+    let run = sb.pause_at(
+        &repo,
+        "git",
+        &["worktree", "remove", "../wt"],
+        "add.caching",
+    );
+    let waiting = lowered(run.id());
+    let out = run.resume();
+    assert_eq!(text(&ok(&out).stdout), "");
+    assert!(!wt.exists());
+    let status = text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(status.contains("node_modules"), "{status}");
+    if let (Some(explicit), Some(waiting)) = (explicit, waiting) {
+        assert!(explicit, "显式重建基线应在后台优先级");
+        assert!(!waiting, "移除工作区时不应调到后台优先级");
+    }
+}
+
+/// 基线正被别的命令重建时，移除不排队等它：这一次不移交，照常删除，也不出声。
+/// 排队只会让后来的把基线从头再建一遍，而最后留下来的只有一份。
+/// 明确要求移交（`--warm`）的照旧等待。
+#[test]
+fn removal_does_not_queue_for_a_busy_baseline() {
+    let limit = std::time::Duration::from_secs(60);
+    for holder in ["remove", "refresh"] {
+        let sb = Sandbox::new();
+        if !sb.supports_cow() {
+            return;
+        }
+        let repo = sb.repo("repo");
+        write(&repo.join("node_modules/old/i.js"), "old");
+        for name in ["one", "two", "three"] {
+            ok(&sb.git(&repo, &["worktree", "add", &format!("../{name}")]));
+        }
+        settle();
+        for name in ["one", "two", "three"] {
+            let cache = sb.root.join(name).join("node_modules").join(name);
+            write(&cache.join("i.js"), name);
+        }
+        // 停在重建基线的途中：此时它独占着基线。
+        let busy = match holder {
+            "remove" => sb.pause_at(
+                &repo,
+                "git",
+                &["worktree", "remove", "../one"],
+                "add.caching",
+            ),
+            _ => sb.pause_at(&repo, "cowwt", &["baseline", "refresh"], "add.caching"),
+        };
+
+        let two = sb.start(&repo, "git", &["worktree", "remove", "../two"]);
+        let out = finish_within(two, limit);
+        assert_eq!(
+            (text(&ok(&out).stdout), text(&out.stderr)),
+            (String::new(), String::new()),
+            "{holder}"
+        );
+        assert!(!sb.root.join("two").exists(), "{holder}");
+
+        let mut asked = sb.start(&repo, "cowwt", &["remove", "--warm", "../three"]);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(asked.try_wait().unwrap().is_none(), "{holder}: 应当在等待");
+        assert!(sb.root.join("three").exists(), "{holder}");
+
+        ok(&busy.resume());
+        ok(&finish_within(asked, limit));
+        assert!(!sb.root.join("three").exists(), "{holder}");
+        // 最后一次移交留了下来；没有移交的那个工作区的缓存不在里面。
+        ok(&sb.git(&repo, &["worktree", "add", "../next"]));
+        let next = sb.root.join("next");
+        assert_eq!(read(&next.join("node_modules/three/i.js")), "three");
+        assert!(!next.join("node_modules/two").exists(), "{holder}");
+        assert_eq!(sb.status(&next), "");
+    }
+}
+
+/// 让正在进行的移交带不进 `node_modules`：克隆前后各改一次，两次尝试都发现源在变化。
+fn spoil(run: Paused, file: &std::path::Path) -> std::process::Output {
+    write(file, "1");
+    let run = run.until("add.cache-recloned");
+    write(file, "2");
+    run.resume()
+}
+
+/// 缓存没能带进新的一代时不切换：换过去就等于把现有基线里的这份缓存丢了。
+#[test]
+fn a_hand_over_that_loses_a_cache_keeps_the_current_baseline() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    // 之后基线是唯一带着缓存的来源。
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    for name in ["auto", "asked"] {
+        ok(&sb.git(&repo, &["worktree", "add", &format!("../{name}")]));
+    }
+    settle();
+    for name in ["auto", "asked"] {
+        let wt = sb.root.join(name);
+        assert_eq!(read(&wt.join("node_modules/old/i.js")), "old");
+        write(&wt.join("node_modules/fresh/i.js"), name);
+    }
+    let kept = |what: &str| {
+        let status = text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+        assert!(status.contains("node_modules"), "{what}: {status}");
+    };
+
+    // 自动移交：不出声，工作区照常删除。
+    let auto = sb.root.join("auto");
+    let args = ["worktree", "remove", "../auto"];
+    let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
+    let out = spoil(run, &auto.join("node_modules/old/i.js"));
+    assert_eq!(
+        (text(&ok(&out).stdout), text(&out.stderr)),
+        (String::new(), String::new())
+    );
+    assert!(!auto.exists());
+    kept("auto");
+
+    // 明确要求移交或重建的：说明原因并以非零退出，工作区留着。
+    let asked = sb.root.join("asked");
+    for args in [
+        &["remove", "--warm", "../asked"][..],
+        &["baseline", "refresh", "--from", "../asked"],
+    ] {
+        let run = sb.pause_at(&repo, "cowwt", args, "add.cache-cloned");
+        let out = spoil(run, &asked.join("node_modules/old/i.js"));
+        assert!(!out.status.success(), "{args:?}");
+        let said = text(&out.stderr);
+        assert!(said.contains("保留现有的热基线"), "{args:?}: {said}");
+        assert!(asked.exists(), "{args:?}");
+        kept(args[0]);
+    }
+
+    ok(&sb.git(&repo, &["worktree", "add", "../next"]));
+    let next = sb.root.join("next");
+    assert_eq!(read(&next.join("node_modules/old/i.js")), "old");
+    assert!(!next.join("node_modules/fresh").exists());
+    assert_eq!(sb.status(&next), "");
+}
+
+/// 基线只是正被新建的工作区读取时，移除等它读完再移交，不把新装的依赖丢掉。
+#[test]
+fn removal_waits_for_readers_of_the_baseline() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    settle();
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+
+    // 停在克隆基线的途中：此时它持着基线的共享锁。
+    let args = ["worktree", "add", "../reader"];
+    let reading = sb.pause_at(&repo, "git", &args, "add.caching");
+    let mut removing = sb.start(&repo, "git", &["worktree", "remove", "../wt"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(removing.try_wait().unwrap().is_none(), "应当在等读取方");
+    ok(&reading.resume());
+    let out = finish_within(removing, std::time::Duration::from_secs(60));
+    assert_eq!(
+        (text(&ok(&out).stdout), text(&out.stderr)),
+        (String::new(), String::new())
+    );
+    assert!(!wt.exists());
+    assert_eq!(
+        read(&sb.root.join("reader/node_modules/old/i.js")),
+        "old",
+        "读取方不受影响"
+    );
+
+    ok(&sb.git(&repo, &["worktree", "add", "../next"]));
+    let next = sb.root.join("next");
+    assert_eq!(read(&next.join("node_modules/fresh/i.js")), "fresh");
+    assert_eq!(sb.status(&next), "");
+}
+
+/// 新建名为 `name` 的工作区时 git 自己说的那一句；除此之外不应再有别的输出。
+fn preparing(name: &str) -> String {
+    format!("Preparing worktree (new branch '{name}')\n")
+}
+
+/// 分支还没有合并的工作区移除时不移交缓存。
+fn unmerged(sb: &Sandbox, wt: &std::path::Path) {
+    write(&wt.join("b.txt"), "b");
+    sb.commit(wt, "ahead");
+}
+
+/// 正在被 git 删除的工作区随时会消失，新建时不把它选作来源。
+#[test]
+fn creation_avoids_a_worktree_that_is_being_removed() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    unmerged(&sb, &wt);
+    // 缓存比主工作区多一项：不看标记的话，选中的会是它。
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+    write(&wt.join("target/debug/out"), "built");
+
+    let args = ["worktree", "remove", "../wt"];
+    let removing = sb.pause_at(&repo, "git", &args, "remove.leaving");
+    let adding = sb.start(&repo, "git", &["worktree", "add", "../new"]);
+    ok(&finish_within(adding, std::time::Duration::from_secs(60)));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("node_modules/old/i.js")), "old");
+    assert!(
+        !new.join("node_modules/fresh").exists(),
+        "取自正在移除的工作区"
+    );
+    assert!(!new.join("target").exists(), "取自正在移除的工作区");
+    assert_eq!(sb.status(&new), "");
+
+    let out = removing.resume();
+    assert_eq!(text(&ok(&out).stderr), "");
+    assert!(!wt.exists());
+    // 标记随移除结束而消失，不留在状态目录里。
+    assert!(!repo.join(".git/cowwt/leaving").exists());
+}
+
+/// 移除被强制终止后，那个工作区可能已经删到一半：只要还登记在册就不再作为来源，
+/// 再次移除它之后不留痕迹。
+#[test]
+fn creation_avoids_a_worktree_whose_removal_was_interrupted() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    for name in ["wt", "other"] {
+        ok(&sb.git(&repo, &["worktree", "add", &format!("../{name}")]));
+        unmerged(&sb, &sb.root.join(name));
+    }
+    let wt = sb.root.join("wt");
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+    write(&wt.join("target/debug/out"), "built");
+
+    let args = ["worktree", "remove", "../wt"];
+    sb.pause_at(&repo, "git", &args, "remove.leaving").kill();
+    assert!(wt.exists());
+    // 别的移除顺带清理遗留文件时，不把这个标记当成垃圾。
+    ok(&sb.git(&repo, &["worktree", "remove", "--force", "../other"]));
+    ok(&sb.git(&repo, &["worktree", "add", "../new"]));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("node_modules/old/i.js")), "old");
+    assert!(!new.join("node_modules/fresh").exists());
+    assert!(!new.join("target").exists());
+    assert_eq!(sb.status(&new), "");
+
+    let out = sb.git(&repo, &["worktree", "remove", "--force", "../wt"]);
+    assert_eq!(text(&ok(&out).stderr), "");
+    assert!(!wt.exists());
+    assert!(!repo.join(".git/cowwt/leaving").exists());
+}
+
+/// 新建正从某个工作区克隆缓存时，移除它的命令等克隆完再让 git 删除。
+#[test]
+fn removal_waits_for_a_creation_that_is_cloning_from_it() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    unmerged(&sb, &wt);
+    // 只有它带着缓存。
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+
+    // 停在选好来源、还没开始克隆的时候。
+    let args = ["worktree", "add", "../new"];
+    let adding = sb.pause_at(&repo, "git", &args, "add.caching");
+    let mut removing = sb.start(&repo, "git", &["worktree", "remove", "../wt"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(removing.try_wait().unwrap().is_none(), "应当在等读取方");
+    assert_eq!(read(&wt.join("node_modules/fresh/i.js")), "fresh");
+    // 这期间开始的新建不再选它，也不为它等待。
+    ok(&sb.git(&repo, &["worktree", "add", "../later"]));
+    assert!(!sb.root.join("later/node_modules").exists());
+
+    let out = adding.resume();
+    assert_eq!(text(&ok(&out).stderr), preparing("new"));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("node_modules/fresh/i.js")), "fresh");
+    assert_eq!(sb.status(&new), "");
+    let out = finish_within(removing, std::time::Duration::from_secs(60));
+    assert_eq!(
+        (text(&ok(&out).stdout), text(&out.stderr)),
+        (String::new(), String::new())
+    );
+    assert!(!wt.exists());
+    assert!(!repo.join(".git/cowwt/leaving").exists());
+}
+
+/// 读取方迟迟不结束时移除不一直等：过了上限照常删除，读取方只是少带那份缓存。
+#[test]
+fn removal_does_not_wait_long_for_a_stalled_reader() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    unmerged(&sb, &wt);
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+
+    let args = ["worktree", "add", "../new"];
+    let adding = sb.pause_at(&repo, "git", &args, "add.caching");
+    let started = std::time::Instant::now();
+    let removing = sb.start(&repo, "git", &["worktree", "remove", "../wt"]);
+    let out = finish_within(removing, std::time::Duration::from_secs(60));
+    assert_eq!(
+        (text(&ok(&out).stdout), text(&out.stderr)),
+        (String::new(), String::new())
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2),
+        "应当等过读取方"
+    );
+    assert!(!wt.exists());
+
+    let out = adding.resume();
+    assert_eq!(text(&ok(&out).stderr), preparing("new"));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("a.txt")), "alpha\n");
+    assert!(!new.join("node_modules").exists());
+    assert_eq!(sb.status(&new), "");
+    assert!(!repo.join(".git/cowwt/leaving").exists());
+}
+
+/// 移交期间那个工作区还完好：这时开始的新建直接从它克隆，不等移交结束，也不空着手回去。
+/// 基线此刻存在与否、占着它的是移交还是别的重建，都一样。
+#[test]
+fn creation_during_a_hand_over_clones_from_the_worktree() {
+    let limit = std::time::Duration::from_secs(60);
+    for case in ["first hand-over", "hand-over", "queued behind a refresh"] {
+        let sb = Sandbox::new();
+        if !sb.supports_cow() {
+            return;
+        }
+        let repo = sb.repo("repo");
+        if case != "first hand-over" {
+            write(&repo.join("node_modules/old/i.js"), "old");
+            ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+            std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+        }
+        ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+        let wt = sb.root.join("wt");
+        settle();
+        write(&wt.join("node_modules/fresh/i.js"), "fresh");
+
+        // 停在重建基线的途中：此时基线被独占着。
+        let (busy, queued) = if case == "queued behind a refresh" {
+            let args = ["baseline", "refresh", "--from", "../wt"];
+            let busy = sb.pause_at(&repo, "cowwt", &args, "add.caching");
+            let mut queued = sb.start(&repo, "cowwt", &["remove", "--warm", "../wt"]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(queued.try_wait().unwrap().is_none(), "{case}: 应当在排队");
+            (busy, Some(queued))
+        } else {
+            let args = ["worktree", "remove", "../wt"];
+            (sb.pause_at(&repo, "git", &args, "add.caching"), None)
+        };
+        let adding = sb.start(&repo, "git", &["worktree", "add", "../during"]);
+        let out = finish_within(adding, limit);
+        assert_eq!(text(&ok(&out).stderr), preparing("during"), "{case}");
+        let during = sb.root.join("during");
+        assert_eq!(
+            read(&during.join("node_modules/fresh/i.js")),
+            "fresh",
+            "{case}"
+        );
+        assert_eq!(sb.status(&during), "", "{case}");
+
+        ok(&busy.resume());
+        if let Some(queued) = queued {
+            ok(&finish_within(queued, limit));
+        }
+        assert!(!wt.exists(), "{case}");
+        ok(&sb.git(&repo, &["worktree", "add", "../after"]));
+        let after = sb.root.join("after");
+        assert_eq!(
+            read(&after.join("node_modules/fresh/i.js")),
+            "fresh",
+            "{case}"
+        );
+        assert_eq!(sb.status(&after), "", "{case}");
+    }
+}
+
+/// 重建时来源里没有的缓存，现有基线里有就接着带上：各个工作区里都没有、只有基线带着时，
+/// `baseline refresh` 不把它清空；被移除的工作区少了某一项时，移交也不把那一项丢掉。
+#[test]
+fn rebuilding_keeps_caches_the_source_does_not_have() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    let caches = || {
+        let status = text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+        let has = |name: &str| status.contains(name);
+        (has("node_modules"), has("target"))
+    };
+
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    assert_eq!(caches(), (true, false), "只有基线带着缓存");
+
+    // 这个工作区删掉了依赖准备重装，但有新的构建产物。
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    settle();
+    assert_eq!(read(&wt.join("node_modules/old/i.js")), "old");
+    std::fs::remove_dir_all(wt.join("node_modules")).unwrap();
+    write(&wt.join("target/debug/app"), "built");
+    let out = sb.git(&repo, &["worktree", "remove", "../wt"]);
+    assert_eq!(text(&ok(&out).stderr), "");
+    assert!(!wt.exists());
+    assert_eq!(caches(), (true, true), "移交");
+
+    ok(&sb.git(&repo, &["worktree", "add", "../next"]));
+    let next = sb.root.join("next");
+    assert_eq!(read(&next.join("node_modules/old/i.js")), "old");
+    assert_eq!(read(&next.join("target/debug/app")), "built");
+    assert_eq!(sb.status(&next), "");
+
+    // 在默认分支上已不被忽略的照旧不带：带过去会变成未跟踪文件。
+    write(
+        &repo.join(".gitignore"),
+        "node_modules/\n.venv/\n.env\n.env.local\n.claude/\n",
+    );
+    sb.commit(&repo, "track target");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    assert_eq!(caches(), (true, false), "不再被忽略");
+    ok(&sb.git(&repo, &["worktree", "add", "-b", "last", "../last"]));
+    let last = sb.root.join("last");
+    assert_eq!(read(&last.join("node_modules/old/i.js")), "old");
+    assert!(!last.join("target").exists());
+    assert_eq!(sb.status(&last), "");
+}
+
+/// 把锁文件换成目录：任何用户都打不开它，包括 root。
+fn unopenable(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    std::fs::create_dir_all(path).unwrap();
+}
+
+/// 登记仓库只是为了卸载时清理，登记不上不该让已经换好的基线算作失败。
+#[test]
+fn a_registry_that_cannot_be_locked_does_not_fail_a_hand_over() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    settle();
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+    unopenable(&sb.home.join(".cowwt/repos.lock"));
+
+    let out = sb.cowwt(&repo, &["remove", "--warm", "../wt"]);
+    assert_eq!(text(&ok(&out).stderr), "");
+    assert!(!wt.exists());
+    let out = sb.cowwt(&repo, &["baseline", "refresh"]);
+    assert!(text(&ok(&out).stdout).contains("node_modules"));
+}
+
+/// 仓库锁文件打不开时没有可收尾的遗留事务，移除照常进行，不为此出声。
+#[test]
+fn a_repository_lock_that_cannot_be_opened_stays_quiet() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    assert!(repo.join(".git/cowwt").is_dir());
+    unopenable(&repo.join(".git/cowwt.lock"));
+
+    let out = sb.git(&repo, &["worktree", "remove", "../wt"]);
+    assert_eq!(
+        (text(&ok(&out).stdout), text(&out.stderr)),
+        (String::new(), String::new())
+    );
+    assert!(!wt.exists());
+}
+
 #[test]
 fn removal_without_new_caches_or_unmerged_does_not_harvest() {
     let sb = Sandbox::new();
@@ -246,9 +807,17 @@ fn wrapper_scripts_do_not_loop() {
     let repo = sb.repo("repo");
     let shim = sb.shims().join("git");
     let wrapper = sb.root.join("wrap/git");
+    let runs = sb.root.join("runs");
+    // 查询仓库与转交各经过两遍：里层认出自己是被转交的，第二遍就改用系统里的 git。
+    // 认不出来会一层套一层，超过次数由脚本报错，不必计时。
+    const LIMIT: usize = 4;
     write(
         &wrapper,
-        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", shim.display()),
+        &format!(
+            "#!/bin/sh\necho x >> '{0}'\n[ $(wc -l < '{0}') -le {LIMIT} ] || exit 9\nexec '{1}' \"$@\"\n",
+            runs.display(),
+            shim.display()
+        ),
     );
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut cmd = Command::new(&shim);
@@ -259,13 +828,12 @@ fn wrapper_scripts_do_not_loop() {
         "/usr/bin".into(),
         "/bin".into(),
     ]);
-    let started = std::time::Instant::now();
     ok(&cmd
         .env("PATH", path.unwrap())
         .args(["worktree", "add", "--no-checkout", "../wt"])
         .output()
         .unwrap());
-    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    assert!(runs.exists(), "没有经过包装脚本");
     assert_eq!(listing(&sb, &repo), 2);
 }
 
@@ -305,10 +873,8 @@ fn interruption_rolls_back_completely() {
     assert_eq!(status.code(), Some(130));
     assert!(!sb.root.join("wt").exists());
     assert_eq!(listing(&sb, &repo), 1);
-    assert_eq!(
-        text(&sb.native(&repo, &["branch", "--list", "doomed"]).stdout),
-        ""
-    );
+    // 与原生 git 一样保留分支。
+    ok(&sb.native(&repo, &["rev-parse", "--verify", "refs/heads/doomed"]));
 }
 
 #[cfg(unix)]
@@ -326,10 +892,8 @@ fn failed_checkout_rolls_back() {
     assert_eq!(out.status.code(), Some(128), "{}", text(&out.stderr));
     assert!(!sb.root.join("wt").exists());
     assert_eq!(listing(&sb, &repo), 1);
-    assert_eq!(
-        text(&sb.native(&repo, &["branch", "--list", "doomed"]).stdout),
-        ""
-    );
+    // 与原生 git 一样保留分支。
+    ok(&sb.native(&repo, &["rev-parse", "--verify", "refs/heads/doomed"]));
 }
 
 #[test]

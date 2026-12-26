@@ -32,7 +32,22 @@ warm_baseline = true
 # Where `cowwt add -b <branch>` puts the worktree when no path is given, relative to the main worktree.
 worktree_dir = "../{repo}.worktrees/{branch}"
 
+# 怎样证明克隆的内容正确：
+# How cloned content is proven correct:
+# "stat"    每个文件核对一次内容，之后凭文件身份判断有没有变过
+#           Check each file's content once, then rely on its identity to tell whether it changed
+# "content" 每次克隆后再核对全部内容，能发现通过内存映射进行的改写，速度较慢
+#           Also check all content after every clone. Catches writes made through memory maps; slower
+verify = "stat"
+
+# 单个 cowwt 进程的工作线程上限，0 表示自动。
+# Maximum number of worker threads per cowwt process; 0 means automatic.
+jobs = 0
+
 [copy_ignored]
+# .env 这类单个文件取自哪里："main" 主工作区；"current" 执行命令时所在的工作区。
+# Where single files such as .env come from: "main" is the main worktree, "current" is the worktree you run the command in.
+local_from = "main"
 # 不含斜杠的名字匹配任意层级；含斜杠的从仓库根开始匹配；支持 * ? **。
 # Names without a slash match at any depth; names with a slash match from the repository root; * ? ** are supported.
 include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]

@@ -115,12 +115,20 @@ COWWT_BYPASS=1 git worktree add ../raw
 | `git cow add -b feat/pay` | 创建工作区，可省略路径 |
 | `git cow add --strict …` / `--warm …` | 单次指定是否带入缓存 |
 | `git cow remove --warm <路径>` | 删除前把缓存移交给热基线 |
+| `git cow add --verify …` | 克隆后再核对一次全部文件的内容 |
 | `git cow compact --all` | 让已有的工作区与主工作区共享相同内容 |
+| `git cow recover list` / `restore` / `drop` | 查看、放回或删除 cowwt 保留下来的文件 |
 | `git cow baseline refresh` / `status` / `clear` | 管理热基线 |
 | `git cow stats` | 查看各工作区的占用与共享情况 |
 | `git cow doctor` | 检查环境，说明为什么没有走写时复制 |
 
-`compact` 会替换文件，请在没有程序读写目标工作区时运行。
+### 事后共享
+
+`compact` 默认以后台优先级运行，有工作区正在创建时会暂停。`--fast` 用普通优先级，`--dry-run` 只显示将处理的数量与大小。
+
+编辑器或开发服务器开着时也可以运行，被别的程序打开着的文件（只读打开的也算）会跳过并计入“使用中”，关掉它们之后再运行一次即可。读不了的目录会跳过并列出，放在另一个卷上的缓存也会跳过，都不算出错。macOS 上查不到其他用户和 root 的进程打开了哪些文件：有用 `sudo` 启动的进程在运行时，文件会跳过并计入“使用中”，不另外提示，等它结束后的下一次运行会处理；确认它不碰工作区、想立刻去重时，可设置环境变量 `COWWT_IGNORE_UNLISTED=1`；以 root 运行的后台服务（例如容器）如果正在写入工作区，请先停下来。在不允许查询其他进程的沙箱里运行时，全部文件同样计入“使用中”；上一次去重如果被强制终止，也要回到不受限制的环境里再运行一次才会收尾。
+
+处理期间恰好有程序保存同一个文件时，两个版本都会保留，命令以退出码 3 结束。用 `cowwt recover list` 查看，`cowwt recover restore <编号>` 放回；原位置已有文件时放在旁边，不会覆盖。
 
 ### 热基线
 
@@ -139,7 +147,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 
 只有同时命中 `include`、并且确实被 git 忽略的内容才会被带入。仓库里的 `.worktreeinclude`（`.gitignore` 写法）同样有效，会追加到 `include`。
 
-默认会带入 `.env` 与 `.env.local`。如果不希望密钥出现在每个工作区里，请从 `include` 中去掉它们。
+默认会带入 `.env` 与 `.env.local`，它们取自主工作区；设置 `local_from = "current"` 则取自执行命令时所在的工作区。如果不希望密钥出现在每个工作区里，请从 `include` 中去掉它们。
 
 | 环境变量 | 作用 |
 | --- | --- |
@@ -173,7 +181,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 cowwt uninstall
 ```
 
-它会移除 shim、启动文件中的标记块、git 全局配置、hook 和热基线。你在安装之后对这些文件做的其他修改会保留，所有工作区都不受影响。随后用安装时的方式删除程序本身，例如 `npm uninstall -g cowwt`。
+它会移除 shim、启动文件中的标记块、git 全局配置、hook 和热基线。你在安装之后对这些文件做的其他修改会保留，所有工作区都不受影响。有 cowwt 操作正在某个仓库中运行时，不清理该仓库并以 1 退出，等它结束后再运行一次即可。随后用安装时的方式删除程序本身，例如 `npm uninstall -g cowwt`。
 
 请先运行 `cowwt uninstall` 再删除程序。顺序颠倒也不会影响 git：失效的 shim 会被跳过；但如果启用过 `--claude-hook`，需要手动从 Claude Code 的设置里删掉它。
 
@@ -186,8 +194,10 @@ mise install
 ```
 
 ```bash
-cargo test --workspace
+cargo test --workspace --features cowwt-cli/checkpoints
 ```
+
+`checkpoints` 特性启用并发与崩溃测试需要的暂停点，不加它时这两组测试不会编译。
 
 设置 `COWWT_TEST_DIR` 可以让集成测试在指定的卷上运行，例如 Btrfs 或 Dev Drive。设计说明见 [docs/architecture.md](docs/architecture.md)，发布流程见 [docs/releasing.md](docs/releasing.md)。
 

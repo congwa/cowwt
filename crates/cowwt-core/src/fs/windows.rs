@@ -112,13 +112,17 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
             ),
         ));
     }
-    let from = File::open(src)?;
+    clone_handle(&File::open(src)?, dst)
+}
+
+pub fn clone_handle(from: &File, dst: &Path) -> io::Result<()> {
+    let meta = from.metadata()?;
     let to = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(dst)?;
-    let result = clone_extents(&from, &to, &meta, dst);
+    let result = clone_extents(from, &to, &meta, dst);
     drop(to);
     let result = result.and_then(|()| std::fs::set_permissions(dst, meta.permissions()));
     if result.is_err() {
@@ -136,32 +140,43 @@ fn clone_extents(from: &File, to: &File, meta: &std::fs::Metadata, dst: &Path) -
 
     let len = meta.len();
     to.set_len(len)?;
-    let cluster = cluster_size(dst)?.max(1);
     let mut offset = 0;
     while offset < len {
-        let remaining = len - offset;
-        let count = remaining.min(CHUNK);
-        // 末尾分片向上取整到簇边界，内核按文件长度截断。
-        let aligned = if count == remaining {
-            count.div_ceil(cluster) * cluster
-        } else {
-            count
-        };
-        let request = DUPLICATE_EXTENTS_DATA {
-            FileHandle: from.as_raw_handle() as _,
-            SourceFileOffset: offset as i64,
-            TargetFileOffset: offset as i64,
-            ByteCount: aligned as i64,
-        };
-        ioctl(
-            to,
-            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-            bytes_of(&request),
-            &mut [],
-        )?;
+        let count = (len - offset).min(CHUNK);
+        share_range(from, to, dst, offset, count, len)?;
         offset += count;
     }
     to.set_times(std::fs::FileTimes::new().set_modified(meta.modified()?))
+}
+
+/// 让 `to` 的一段改用 `from` 相同位置的数据块。`size` 是两者共同的文件长度。
+pub fn share_range(
+    from: &File,
+    to: &File,
+    to_path: &Path,
+    offset: u64,
+    count: u64,
+    size: u64,
+) -> io::Result<()> {
+    let cluster = cluster_size(to_path)?.max(1);
+    // 末尾分片向上取整到簇边界，内核按文件长度截断。
+    let aligned = if offset + count == size {
+        count.div_ceil(cluster) * cluster
+    } else {
+        count
+    };
+    let request = DUPLICATE_EXTENTS_DATA {
+        FileHandle: from.as_raw_handle() as _,
+        SourceFileOffset: offset as i64,
+        TargetFileOffset: offset as i64,
+        ByteCount: aligned as i64,
+    };
+    ioctl(
+        to,
+        FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+        bytes_of(&request),
+        &mut [],
+    )
 }
 
 /// 非 ReFS 卷不支持查询完整性信息，说明也不支持块克隆，直接返回错误即可。

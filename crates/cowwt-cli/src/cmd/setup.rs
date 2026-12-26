@@ -599,7 +599,7 @@ pub fn uninstall() -> Result<i32> {
     if failed {
         // 保留仓库登记，解决占用后可以再次执行。
         remove_any(&shims_dir())?;
-        eprintln!("{}", pick("部分缓存挂载仍在使用，关闭相关进程后请再次运行 cowwt uninstall。", "Some cache mounts are still in use. Close the processes using them and run cowwt uninstall again."));
+        eprintln!("{}", pick("部分仓库没有清理。等正在运行的 cowwt 操作结束、关闭使用缓存挂载的进程后，请再次运行 cowwt uninstall。", "Some repositories were not cleaned up. Wait for running cowwt operations to finish, close the processes using cache mounts, and run cowwt uninstall again."));
         return Ok(1);
     }
     remove_home()?;

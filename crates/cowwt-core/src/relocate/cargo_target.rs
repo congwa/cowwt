@@ -6,7 +6,6 @@
 
 use super::{Cache, Move, Relocator};
 use crate::config::Relocate;
-use crate::fs::{remove_any, rewrite_preserving};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -50,7 +49,7 @@ impl Relocator for CargoTarget {
             if bakes_in_source_path(&String::from_utf8_lossy(&text), cache.mv, &target_only) {
                 stale.extend(unit_fingerprint(rel, &legacy));
             }
-            rewrite_preserving(&cache.dst.join(rel), &new)?;
+            cache.write(rel, &new)?;
             changed += 1;
         }
 
@@ -63,7 +62,7 @@ impl Relocator for CargoTarget {
         }
 
         for rel in &stale {
-            remove_any(&cache.dst.join(rel))?;
+            cache.remove(rel)?;
         }
         Ok(changed + stale.len())
     }
@@ -193,7 +192,7 @@ fn relocate_script_output(
         };
         if let Some(new) = cache.mv.rewrite(&text) {
             dirty |= refers_to_source(&text);
-            rewrite_preserving(&cache.dst.join(rel), &new)?;
+            cache.write(rel, &new)?;
             changed += 1;
         }
     }

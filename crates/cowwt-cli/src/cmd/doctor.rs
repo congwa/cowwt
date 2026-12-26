@@ -11,6 +11,7 @@ use cowwt_core::git::donor::Donor;
 use cowwt_core::git::hooks::{supports_config_hooks, HOOK_NAME};
 use cowwt_core::git::{Git, Repo};
 use cowwt_core::ops::add::config_root;
+use cowwt_core::ops::recover;
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use std::path::{Path, PathBuf};
@@ -82,6 +83,9 @@ pub fn run(args: &DoctorArgs) -> Result<i32> {
 
     let git = Git::discover(&[])?;
     let cwd = std::env::current_dir()?;
+    if args.verify_content {
+        return verify_content(&Repo::at(&git, &cwd)?);
+    }
     Line::info(pick("版本", "Version"), env!("CARGO_PKG_VERSION"));
     Line::info(pick("数据目录", "Data directory"), home().display());
     if let Some(text) = super::npm::status() {
@@ -111,6 +115,71 @@ pub fn run(args: &DoctorArgs) -> Result<i32> {
         ),
     }
     Ok(0)
+}
+
+/// 只读检查，发现问题时退出码为 1。
+fn verify_content(repo: &Repo) -> Result<i32> {
+    let mut found = false;
+    for tree in repo.worktrees()?.iter().filter(|w| !w.bare) {
+        let name = tree.root.display().to_string();
+        let list = recover::silently_changed(repo, tree)?;
+        if list.is_empty() {
+            Line::ok(&name, pick("没有发现问题", "no problems found"));
+            continue;
+        }
+        found = true;
+        Line::bad(
+            &name,
+            tr!(
+                "{} 个文件的内容与 git 的记录不同，但 git status 不会显示。确认不需要其中的改动后，可删除这些文件再运行 git checkout -- <文件>",
+                "{} files differ from what git recorded, but git status does not show them. If you do not need the changes, delete the files and run git checkout -- <file>",
+                list.len()
+            ),
+        );
+        for path in list {
+            println!("    {}", path.display());
+        }
+    }
+    Ok(i32::from(found))
+}
+
+/// 被强制终止的操作与保留的文件。
+fn check_leftovers(repo: &Repo) {
+    let name = pick("未完成的操作", "Unfinished operations");
+    let pending = recover::abandoned(repo);
+    if pending > 0 {
+        for note in recover::recover_abandoned(repo) {
+            Line::bad(name, note);
+        }
+        let left = recover::abandoned(repo);
+        Line::info(
+            name,
+            tr!(
+                "发现 {pending} 个，已收尾 {} 个",
+                "{pending} found, {} finished",
+                pending - left.min(pending)
+            ),
+        );
+    }
+    let name = pick("保留的文件", "Kept files");
+    let kept = recover::list(repo).unwrap_or_else(|e| {
+        Line::bad(name, format!("{e:#}"));
+        Vec::new()
+    });
+    if !kept.is_empty() {
+        Line::bad(
+            name,
+            tr!(
+                "{} 组，运行 cowwt recover list 查看",
+                "{} groups. Run cowwt recover list to see them",
+                kept.len()
+            ),
+        );
+    }
+    Line::info(
+        pick("去重方式", "Compact method"),
+        cowwt_core::share::protocol(),
+    );
 }
 
 fn check_shim() {
@@ -213,6 +282,7 @@ fn check_repo(repo: &Repo) -> Result<()> {
         ),
     };
     Line::info(pick("仓库模式", "Repository mode"), mode);
+    check_leftovers(repo);
     match Baseline::current(repo) {
         Some(b) => Line::info(
             pick("热基线", "Warm baseline"),

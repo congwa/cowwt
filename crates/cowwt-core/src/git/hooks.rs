@@ -1,6 +1,7 @@
 //! 执行用户的 `post-checkout` hook，保持与原生 `git worktree add` 相同的参数与环境。
 
 use super::cmd::Git;
+use crate::fs::Anchor;
 use anyhow::Result;
 use std::path::Path;
 
@@ -11,52 +12,85 @@ pub const SKIP_ENV: &str = "COWWT_SKIP_HOOK";
 
 const EVENT: &str = "post-checkout";
 
+/// 刚创建好的工作区。hook 只在这个目录里执行，它的路径换成别人的目录也不会跑错地方。
+pub struct Site<'a> {
+    pub dir: &'a Anchor,
+    /// 该工作区私有的 git 目录。
+    pub git_dir: &'a Path,
+}
+
 /// 返回 hook 的退出码；没有 hook 时为 0。
-pub fn run_post_checkout(git: &Git, worktree: &Path, commit: &str) -> Result<i32> {
+///
+/// 执行第一个 hook 的前一刻询问 `ready`，它返回 `false` 时不执行，结果为 `None`。
+pub fn run_post_checkout(
+    git: &Git,
+    site: &Site,
+    commit: &str,
+    ready: &dyn Fn() -> bool,
+) -> Result<Option<i32>> {
     let null_oid = "0".repeat(commit.len());
-    imp::run(git, worktree, &[&null_oid, commit, "1"])
+    imp::run(git, site, &[&null_oid, commit, "1"], ready)
 }
 
 /// git 的 `git hook run` 会向 hook 泄漏 `GIT_DIR`，而原生 worktree add 不会，因此在 Unix 上自行执行。
 #[cfg(unix)]
 mod imp {
     use super::super::cmd::{self, capture_text, exit_code, Git};
-    use super::{EVENT, HOOK_NAME, SKIP_ENV};
+    use super::{Site, EVENT, HOOK_NAME, SKIP_ENV};
     use anyhow::{Context, Result};
     use cowwt_git_shim::lang::pick;
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::process::{Command, Stdio};
 
-    pub fn run(git: &Git, worktree: &Path, args: &[&str]) -> Result<i32> {
-        let mut code = 0;
-        for command in configured(git, worktree)? {
+    /// 指明 git 目录，不从路径重新发现仓库。
+    fn ask(git: &Git, site: &Site) -> Command {
+        git.detached(site.git_dir, site.dir.path(), &site.git_dir.join("index"))
+    }
+
+    pub fn run(
+        git: &Git,
+        site: &Site,
+        args: &[&str],
+        ready: &dyn Fn() -> bool,
+    ) -> Result<Option<i32>> {
+        let mut commands = Vec::new();
+        for command in configured(git, site)? {
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg(format!("{command} \"$@\""))
                 .arg(&command)
                 .args(args);
-            code = code.max(spawn(cmd, worktree)?);
+            commands.push(cmd);
         }
-        let path = capture_text(git.at(worktree).args([
+        let path = capture_text(ask(git, site).args([
             "rev-parse",
             "--git-path",
             &format!("hooks/{EVENT}"),
         ]))?;
-        let script = worktree.join(path);
+        let script = site.dir.path().join(path);
         let runnable = script
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
         if runnable {
             let mut cmd = Command::new(&script);
             cmd.args(args);
-            code = code.max(spawn(cmd, worktree)?);
+            commands.push(cmd);
         }
-        Ok(code)
+        if commands.is_empty() {
+            return Ok(Some(0));
+        }
+        if !ready() {
+            return Ok(None);
+        }
+        let mut code = 0;
+        for cmd in commands {
+            code = code.max(spawn(cmd, site)?);
+        }
+        Ok(Some(code))
     }
 
-    fn spawn(mut cmd: Command, worktree: &Path) -> Result<i32> {
+    fn spawn(mut cmd: Command, site: &Site) -> Result<i32> {
         for name in [
             "GIT_DIR",
             "GIT_WORK_TREE",
@@ -67,8 +101,8 @@ mod imp {
         }
         // 与 git 一致：hook 的 stdout 并入 stderr。
         let stderr = std::io::stderr();
+        site.dir.enter(&mut cmd)?;
         let status = cmd
-            .current_dir(worktree)
             .env(SKIP_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::from(
@@ -81,7 +115,7 @@ mod imp {
             Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) => {
                 let mut sh = Command::new("sh");
                 sh.arg(cmd.get_program()).args(cmd.get_args());
-                spawn(sh, worktree)
+                spawn(sh, site)
             }
             Err(e) => Err(e).with_context(|| {
                 pick(
@@ -93,12 +127,9 @@ mod imp {
     }
 
     /// 配置式 hook（`hook.<name>.event`）对应的命令，不含 cowwt 自己。
-    fn configured(git: &Git, worktree: &Path) -> Result<Vec<String>> {
+    fn configured(git: &Git, site: &Site) -> Result<Vec<String>> {
         // 没有匹配项时 git config 退出码为 1，属于正常情况。
-        let out = cmd::run(
-            git.at(worktree)
-                .args(["config", "-z", "--get-regexp", r"^hook\."]),
-        )?;
+        let out = cmd::run(ask(git, site).args(["config", "-z", "--get-regexp", r"^hook\."]))?;
         let out = String::from_utf8_lossy(&out.stdout);
         let mut names: Vec<String> = Vec::new();
         let mut commands = HashMap::new();
@@ -127,32 +158,40 @@ mod imp {
             }
         }
         names.retain(|n| !disabled.contains(n));
-        if names.is_empty() || !supported(git, worktree) {
+        if names.is_empty() || !supported(git, site) {
             return Ok(Vec::new());
         }
         Ok(names.iter().filter_map(|n| commands.remove(n)).collect())
     }
 
     /// 旧版 git 会忽略这些配置，此时我们也不能执行它们。
-    fn supported(git: &Git, worktree: &Path) -> bool {
-        cmd::succeeds(git.at(worktree).args(["hook", "list", EVENT]))
+    fn supported(git: &Git, site: &Site) -> bool {
+        cmd::succeeds(ask(git, site).args(["hook", "list", EVENT]))
     }
 }
 
 #[cfg(not(unix))]
 mod imp {
     use super::super::cmd::{exit_code, Git};
-    use super::{EVENT, SKIP_ENV};
+    use super::{Site, EVENT, SKIP_ENV};
     use anyhow::Result;
-    use std::path::Path;
 
-    pub fn run(git: &Git, worktree: &Path, args: &[&str]) -> Result<i32> {
-        let mut cmd = git.at(worktree);
+    pub fn run(
+        git: &Git,
+        site: &Site,
+        args: &[&str],
+        ready: &dyn Fn() -> bool,
+    ) -> Result<Option<i32>> {
+        if !ready() {
+            return Ok(None);
+        }
+        // 目录句柄打开期间别人无法移动它，路径始终有效。
+        let mut cmd = git.at(site.dir.path());
         cmd.env_remove(cowwt_git_shim::BYPASS_ENV)
             .env(SKIP_ENV, "1")
             .args(["hook", "run", "--ignore-missing", EVENT, "--"])
             .args(args);
-        Ok(exit_code(cmd.status()?))
+        Ok(Some(exit_code(cmd.status()?)))
     }
 }
 

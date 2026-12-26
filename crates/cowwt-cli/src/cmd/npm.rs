@@ -194,7 +194,8 @@ pub fn refresh() {
     let result = source.copy().and_then(|()| Ok(relink_shim()?));
     match result {
         Ok(()) => ui::detail(&tr!("已更新到 npm 包中的版本 {}", "updated to version {} from the npm package", source.version)),
-        Err(e) => ui::warn(&tr!("未能更新到 npm 包中的版本 {}，继续使用当前版本: {e:#}", "could not update to version {} from the npm package; still using the current version: {e:#}",
+        // 每条 git 命令都会走到这里：当前版本照常可用，不为此打扰用户。
+        Err(e) => ui::detail(&tr!("未能更新到 npm 包中的版本 {}，继续使用当前版本: {e:#}", "could not update to version {} from the npm package; still using the current version: {e:#}",
             source.version
         )),
     }

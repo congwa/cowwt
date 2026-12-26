@@ -22,12 +22,20 @@ if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
   fail "标签 $tag 已存在，同一版本不能重复发布"
 fi
 
+# 把更新记录中“未发布”一节改成这个版本，release.yml 会把它放进 GitHub Release。
+if grep -q '^## 未发布 / Unreleased$' CHANGELOG.md; then
+  sed "s|^## 未发布 / Unreleased\$|## $version|" CHANGELOG.md >CHANGELOG.md.new
+  mv CHANGELOG.md.new CHANGELOG.md
+fi
+
 current="$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
 if [ "$current" != "$version" ]; then
   sed "/^\[workspace.package\]/,/^\$/s/^version = \".*\"/version = \"$version\"/" Cargo.toml >Cargo.toml.new
   mv Cargo.toml.new Cargo.toml
   cargo update --workspace --quiet
-  git commit --quiet -m "发布 $version" Cargo.toml Cargo.lock
+fi
+if [ -n "$(git status --porcelain)" ]; then
+  git commit --quiet -m "发布 $version" Cargo.toml Cargo.lock CHANGELOG.md
 fi
 git tag "$tag"
 git push --quiet --atomic origin main "$tag"

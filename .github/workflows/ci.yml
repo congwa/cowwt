@@ -23,24 +23,32 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal -c clippy,rustfmt && rustup default 1.100.1
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features cowwt-cli/checkpoints -- -D warnings
 
   macos:
     runs-on: macos-latest
+    # 这种机器上常驻着用 sudo 启动的进程，它们不碰测试用的目录。
+    env:
+      COWWT_IGNORE_UNLISTED: 1
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
-      - name: 准备独立 APFS 卷与 HFS+ 卷
+      - name: 准备独立 APFS 卷、HFS+ 卷与 exFAT 卷
         run: |
           hdiutil create -size 2g -fs APFS -volname apfs2 -type SPARSE apfs2
           hdiutil create -size 2g -fs HFS+ -volname hfs2 -type SPARSE hfs2
+          hdiutil create -size 256m -fs ExFAT -volname exfat2 -type SPARSE exfat2
           hdiutil attach -nobrowse apfs2.sparseimage
           hdiutil attach -nobrowse hfs2.sparseimage
+          hdiutil attach -nobrowse exfat2.sparseimage
+      # exFAT 卷不支持不覆盖的改名，只用于确认这种卷上交给 git 处理。
       - name: 系统卷
-        run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 cargo test --workspace --no-fail-fast
+        run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 COWWT_TEST_PLAIN_DIR=/Volumes/exfat2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
+      # 它以 nosuid 挂载，单元测试的临时目录也放进去。
       - name: 独立 APFS 卷
-        run: COWWT_TEST_DIR=/Volumes/apfs2 cargo test -p cowwt-cli --no-fail-fast
+        run: TMPDIR=/Volumes/apfs2 COWWT_TEST_DIR=/Volumes/apfs2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
       - name: 不支持写时复制的 HFS+ 卷
-        run: COWWT_TEST_DIR=/Volumes/hfs2 cargo test -p cowwt-cli --no-fail-fast
+        run: COWWT_TEST_DIR=/Volumes/hfs2 cargo test -p cowwt-cli --features checkpoints --no-fail-fast
       - name: npm 安装流程
         run: node npm/test.mjs target/debug/cowwt
 
@@ -64,7 +72,7 @@ jobs:
           sudo mkdir -p /mnt/cow
           sudo mount -o loop disk.img /mnt/cow
           sudo chown "$USER" /mnt/cow
-      - run: COWWT_TEST_DIR=/mnt/cow cargo test --workspace --no-fail-fast
+      - run: COWWT_TEST_DIR=/mnt/cow cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
       - name: npm 安装流程
         run: COWWT_TEST_DIR=/mnt/cow node npm/test.mjs target/debug/cowwt
 
@@ -83,7 +91,7 @@ jobs:
           "create vdisk file=`"$vhd`" maximum=61440 type=expandable`nselect vdisk file=`"$vhd`"`nattach vdisk`ncreate partition primary`nassign letter=V" | diskpart
           if ('${{ matrix.fs }}' -eq 'ReFS') { Format-Volume -DriveLetter V -DevDrive -Force } else { Format-Volume -DriveLetter V -FileSystem NTFS -Force }
           New-Item -ItemType Directory V:\cow
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
         env:
           COWWT_TEST_DIR: V:\cow
       - name: npm 安装流程
