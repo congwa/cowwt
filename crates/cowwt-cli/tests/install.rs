@@ -372,6 +372,17 @@ fn npm_install_keeps_an_independent_copy() {
         read(&record)
     );
 
+    // 包升级到一半、新版本装不上时，继续用当前版本，不为此输出提示。
+    let manifest = exe.ancestors().nth(2).unwrap().join("package.json");
+    let before = read(&manifest);
+    write(&manifest, &before.replace(version, "99.0.0"));
+    let upgrading = sb.repo("upgrading");
+    let out = sb.git(&upgrading, &["worktree", "add", "../u"]);
+    let said = text(&ok(&out).stderr);
+    assert!(!said.contains("警告"), "{said}");
+    assert!(read(&record).contains(version), "{}", read(&record));
+    write(&manifest, &before);
+
     // 包没有了，接管照常工作，也能用副本重新启用。
     std::fs::remove_dir_all(&base).unwrap();
     let repo = sb.repo("repo");

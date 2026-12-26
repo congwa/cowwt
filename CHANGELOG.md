@@ -17,6 +17,7 @@
 - macOS 上 `compact` 把只读打开或只读映射着的文件也计入“使用中”并跳过；只为接收变更通知而打开的不算。
 - 在不允许查询其他进程的沙箱里，macOS 上的 `compact` 把全部文件计入“使用中”并跳过，不再当作没有程序在用；确认没有别的程序在用时可设置 `COWWT_IGNORE_UNLISTED=1`。
 - exFAT、FAT 等不支持“不覆盖改名”的卷上，新建工作区完全交给 git，不加速也不带入缓存。
+- `.env` 或缓存带不进新工作区时（读不了、目标里已存在、在新工作区里没有被忽略、正在被别的程序改写）不再输出警告，原因只在 `COWWT_VERBOSE=1` 时输出；npm 包升级后副本更新不了时也一样。
 
 **修复**
 
@@ -54,6 +55,8 @@
 - 在不允许查询其他进程的沙箱里，不再收尾被强制终止的去重并把整批相同的副本放进保留区；回到不受限制的环境后照常收尾。
 - macOS 上新建工作区与 `compact --fast` 查询其他进程改为多线程进行，为此花的时间不到原来的一半；这些线程与其他工作线程一样受 `jobs`、单进程上限与全机合计上限约束。
 - 缓存目录在另一个卷上时，`compact` 把其中的文件计入“不支持”，不再逐个报错并以 1 退出。
+- `~/.cowwt/run` 里的锁文件打不开时（主目录只读，或文件属于别的用户），`compact` 不再一直等待。
+- 开发服务器正在改写 `node_modules/.cache`、`.next/cache` 这类临时目录时，新建工作区不带这些目录，其余缓存照常带入，不再整个放弃。
 - 创建过程在占用新工作区索引的瞬间被强制终止时，不再留下空的 `index.lock`。
 - 建立热基线期间主工作区的索引发生变化时，缓存不再被漏掉。
 - 仓库里缺少某个对象时，需要换行或编码转换的文件不再与别的文件的内容相比较。
@@ -91,6 +94,9 @@
 - When the main worktree has a tracked directory that cannot be read, only that directory is left to git; the other files are still cloned, and `.env` and caches are still brought along.
 - On macOS, files whose names are spelled differently on disk than in git (accented letters stored in decomposed form, or a change of case only) are cloned and shared like any other file.
 - On macOS, `compact` no longer reports two versions when the replaced copy is only mapped privately by another program, which cannot change the file.
+- `compact` no longer waits forever when the lock files in `~/.cowwt/run` cannot be opened, because the home directory is read-only or the files belong to another user.
+- Caches and `.env` that cannot be brought along no longer print a warning; the reason is shown with `COWWT_VERBOSE=1`. The same goes for a copy that cannot be updated after an npm upgrade.
+- While a development server rewrites temporary directories such as `node_modules/.cache` or `.next/cache`, new worktrees get the rest of the cache instead of none of it.
 - On macOS, the threads that look at other processes obey `jobs`, the per-process limit and the machine-wide limit like all other worker threads.
 - Worktrees created after changing line-ending settings or filters match plain git, also when `core.attributesFile` is a relative path.
 - Moving a new worktree away while it is being created no longer affects uncommitted changes in the main worktree, or another worktree created at the same path.

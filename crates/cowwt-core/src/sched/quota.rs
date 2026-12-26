@@ -124,7 +124,8 @@ pub fn foreground() -> Foreground {
 pub fn yield_to_foreground() -> Result<()> {
     let path = run_dir().join("foreground.lock");
     // 锁文件不存在说明还没有过前台操作。
-    while path.exists() && FileLock::within(&path, true, Duration::ZERO).is_none() {
+    // 打不开标记文件（主目录只读、文件属于别的用户）不等于有前台操作，此时不等待。
+    while path.exists() && matches!(FileLock::attempt(&path, true), Ok(None)) {
         stand();
         crate::interrupt::check()?;
         std::thread::sleep(YIELD_POLL);
@@ -141,14 +142,18 @@ pub fn compact_turn(volume: u64, on_wait: impl FnOnce()) -> Result<Option<FileLo
     if std::fs::create_dir_all(run_dir()).is_err() {
         return Ok(None);
     }
-    if let Some(lock) = FileLock::within(&path, true, Duration::ZERO) {
-        return Ok(Some(lock));
-    }
-    on_wait();
+    // 锁文件打不开（主目录只读、文件属于别的用户）时同样无从协调，不排队。
+    let mut told = Some(on_wait);
     loop {
-        if let Some(lock) = FileLock::within(&path, true, Duration::from_secs(1)) {
-            return Ok(Some(lock));
+        match FileLock::attempt(&path, true) {
+            Ok(Some(lock)) => return Ok(Some(lock)),
+            Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+        if let Some(tell) = told.take() {
+            tell();
         }
         crate::interrupt::check()?;
+        std::thread::sleep(YIELD_POLL);
     }
 }

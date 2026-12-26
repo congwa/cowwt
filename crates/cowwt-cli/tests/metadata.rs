@@ -388,3 +388,29 @@ fn names_spelled_differently_on_disk_are_still_shared() {
     assert!(said.contains("新共享 41 个文件"), "{said}");
     check(&plain);
 }
+
+/// `.env` 与缓存只是顺带带入：读不了时跳过，不输出提示，也不影响新工作区。
+#[cfg(unix)]
+#[test]
+fn caches_that_cannot_be_read_are_skipped_quietly() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    if !sb.supports_cow() || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/pkg/index.js"), "x");
+    write(&repo.join(".env"), "SECRET=1\n");
+    let hidden = [repo.join(".env"), repo.join("node_modules/pkg")];
+    for path in &hidden {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let wt = sb.root.join("wt");
+    let out = sb.git(&repo, &["worktree", "add", "-b", "w", wt.to_str().unwrap()]);
+    std::fs::set_permissions(&hidden[0], std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&hidden[1], std::fs::Permissions::from_mode(0o755)).unwrap();
+    let said = text(&ok(&out).stdout) + &text(&out.stderr);
+    assert!(!said.contains("警告"), "{said}");
+    assert_eq!(sb.status(&wt), "");
+    assert!(!wt.join(".env").exists() && !wt.join("node_modules").exists());
+}

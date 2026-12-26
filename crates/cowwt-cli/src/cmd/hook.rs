@@ -55,7 +55,8 @@ fn fill_here(from: Option<PathBuf>) {
     match result {
         Ok(report) if !report.is_empty() => ui::note(&report.summary()),
         Ok(_) => {}
-        Err(e) => ui::warn(&tr!(
+        // 缓存只是锦上添花，带不进去不打扰用户。
+        Err(e) => ui::detail(&tr!(
             "未能带入缓存: {e:#}",
             "could not bring caches along: {e:#}"
         )),

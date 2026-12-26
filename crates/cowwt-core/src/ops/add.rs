@@ -599,7 +599,7 @@ impl Work<'_> {
             Ok(found) => Ok(Some(found)),
             Err(e) => {
                 interrupt::check()?;
-                ui::warn(&tr!(
+                ui::detail(&tr!(
                     "未能带入缓存: {e:#}",
                     "could not bring caches along: {e:#}"
                 ));

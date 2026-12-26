@@ -461,7 +461,7 @@ pub fn install_caches(
             match asked {
                 Ok(new) => judged = Some(new),
                 Err(e) => {
-                    ui::warn(&tr!(
+                    ui::detail(&tr!(
                         "未能带入缓存: {e:#}",
                         "could not bring caches along: {e:#}"
                     ));
@@ -476,7 +476,7 @@ pub fn install_caches(
         judged = Some(current);
         if !allowed {
             let name = slashed(&item.rel);
-            ui::warn(&tr!(
+            ui::detail(&tr!(
                 "{name} 在新工作区中没有被忽略，未带入",
                 "{name} is not ignored in the new worktree and was not brought along"
             ));
@@ -508,7 +508,7 @@ pub fn install_caches(
 
 fn occupied(rel: &Path) {
     let name = slashed(rel);
-    ui::warn(&tr!(
+    ui::detail(&tr!(
         "{name} 已存在，未带入",
         "{name} already exists and was left as it is"
     ));
@@ -517,7 +517,7 @@ fn occupied(rel: &Path) {
 fn failed(rel: &Path, e: &anyhow::Error) -> Result<()> {
     interrupt::check()?;
     let name = slashed(rel);
-    ui::warn(&tr!(
+    ui::detail(&tr!(
         "未能带入缓存 {name}: {e:#}",
         "could not bring along the cache {name}: {e:#}"
     ));
@@ -620,14 +620,42 @@ fn mount_dir(job: &CacheJob, rel: &Path, scan: &TreeScan) -> Result<Installed> {
     Ok(Installed::Yes)
 }
 
+/// 这些名字的目录里是工具随时改写的临时内容，少了它们只是重新生成。
+const VOLATILE: [&str; 3] = [".cache", "cache", ".vite"];
+
 /// 克隆整个目录，并确认期间源没有变化：否则得到的可能是几个时刻混在一起的内容。
+/// 变化只出在 [`VOLATILE`] 目录里时（开发服务器开着就是这样），不带这些目录再来一次。
 fn steady_copy(
     src: &Path,
     staged: &Path,
     skip: &(dyn Fn(&Path) -> bool + Sync),
     placement: &Placement,
 ) -> Result<TreeScan> {
+    let volatile = match try_copy(src, staged, skip, placement)? {
+        Ok(scan) => return Ok(scan),
+        Err(volatile) => volatile,
+    };
+    if !volatile.is_empty() {
+        let skip = |inner: &Path| skip(inner) || volatile.contains(inner);
+        if let Ok(scan) = try_copy(src, staged, &skip, placement)? {
+            return Ok(scan);
+        }
+    }
+    bail!(pick(
+        "源目录正在被其他程序修改",
+        "another program is modifying the source directory"
+    ))
+}
+
+/// 一直在变化时返回这些变化所在的 [`VOLATILE`] 目录；有变化出在别处时返回空集。
+fn try_copy(
+    src: &Path,
+    staged: &Path,
+    skip: &(dyn Fn(&Path) -> bool + Sync),
+    placement: &Placement,
+) -> Result<std::result::Result<TreeScan, HashSet<PathBuf>>> {
     let mut before = scan_tree(src, skip)?;
+    let mut volatile = Some(HashSet::new());
     for attempt in 1..=ATTEMPTS {
         let copied = match placement {
             Placement::FullCopy => fs::copy_tree(src, staged, &before),
@@ -641,16 +669,70 @@ fn steady_copy(
         let after = scan_tree(src, skip)?;
         let steady = same_tree(&before, &after);
         match copied {
-            Ok(()) if steady => return Ok(before),
+            Ok(()) if steady => return Ok(Ok(before)),
             Err(e) if steady || attempt == ATTEMPTS => return Err(e),
             _ => txn::discard_staged(staged, Path::new(""))?,
         }
+        for rel in changed(&before, &after) {
+            match (volatile_root(rel), &mut volatile) {
+                (Some(root), Some(all)) => {
+                    all.insert(root);
+                }
+                _ => volatile = None,
+            }
+        }
         before = after;
     }
-    bail!(pick(
-        "源目录正在被其他程序修改",
-        "another program is modifying the source directory"
-    ))
+    Ok(Err(volatile.unwrap_or_default()))
+}
+
+/// 两次扫描之间增加、消失或改动过的条目。
+fn changed<'a>(a: &'a TreeScan, b: &'a TreeScan) -> Vec<&'a Path> {
+    fn one_way<'a>(a: &'a TreeScan, b: &TreeScan, out: &mut Vec<&'a Path>) {
+        let files: HashMap<&Path, &FileId> =
+            b.files.iter().map(PathBuf::as_path).zip(&b.ids).collect();
+        let dirs: HashSet<&Path> = b.dirs.iter().map(PathBuf::as_path).collect();
+        let links: HashSet<&(PathBuf, PathBuf)> = b.links.iter().collect();
+        let moved = a.files.iter().zip(&a.ids);
+        out.extend(
+            moved
+                .filter(|(rel, id)| files.get(rel.as_path()) != Some(id))
+                .map(|(rel, _)| rel.as_path()),
+        );
+        out.extend(
+            a.dirs
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|d| !dirs.contains(d)),
+        );
+        out.extend(
+            a.links
+                .iter()
+                .filter(|l| !links.contains(l))
+                .map(|l| l.0.as_path()),
+        );
+    }
+    let mut out = Vec::new();
+    one_way(a, b, &mut out);
+    one_way(b, a, &mut out);
+    out
+}
+
+/// `rel` 所在的最外层 [`VOLATILE`] 目录。
+fn volatile_root(rel: &Path) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for part in rel.parent()?.components() {
+        at.push(part);
+        if VOLATILE.iter().any(|name| part.as_os_str() == *name) {
+            return Some(at);
+        }
+    }
+    // 这个目录自己整个出现或消失。
+    let own = rel.file_name()?;
+    VOLATILE
+        .iter()
+        .any(|name| own == *name)
+        .then(|| rel.to_path_buf())
 }
 
 fn same_tree(a: &TreeScan, b: &TreeScan) -> bool {

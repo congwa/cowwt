@@ -266,7 +266,8 @@ fn caches_created_by_others_are_left_alone() {
         let wt = sb.root.join(format!("wt{i}"));
         write(&wt.join(rel), "theirs\n");
         let out = run.resume();
-        assert!(log(&out).contains("已存在，未带入"), "{}", log(&out));
+        // 缓存只是锦上添花，没带进去不打扰用户。
+        assert!(!log(&out).contains("警告"), "{}", log(&out));
         assert_eq!(read(&wt.join(rel)), "theirs\n");
         assert!(!wt.join("node_modules/a").exists());
         ok(&out);
@@ -295,7 +296,22 @@ fn a_cache_that_changes_while_cloning() {
         assert_eq!(read(&file), "new\n");
     }
 
-    // 一直在变化：放弃，并说明原因。
+    // 一直在变化，但只出在工具随时改写的临时目录里：不带这个目录，其余照常带入。
+    let args = ["worktree", "add", "--detach", "../served"];
+    let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
+    write(&repo.join("node_modules/.cache/loader/a.json"), "1\n");
+    let run = run.until("add.cache-recloned");
+    write(&repo.join("node_modules/.cache/loader/a.json"), "22\n");
+    write(&repo.join("node_modules/.cache/loader/b.json"), "1\n");
+    let out = run.resume();
+    assert!(!log(ok(&out)).contains("警告"), "{}", log(&out));
+    let served = sb.root.join("served");
+    assert_eq!(read(&served.join("node_modules/p7/index.js")), "old\n");
+    assert!(!served.join("node_modules/.cache").exists());
+    assert_eq!(sb.status(&served), "");
+    std::fs::remove_dir_all(repo.join("node_modules/.cache")).unwrap();
+
+    // 别处一直在变化：放弃，不打扰用户。
     let args = ["worktree", "add", "--detach", "../busy"];
     let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
     write(&repo.join("node_modules/p3/index.js"), "1\n");
@@ -303,11 +319,7 @@ fn a_cache_that_changes_while_cloning() {
     write(&repo.join("node_modules/p3/index.js"), "2\n");
     let out = run.resume();
     ok(&out);
-    assert!(
-        log(&out).contains("未能带入缓存 node_modules"),
-        "{}",
-        log(&out)
-    );
+    assert!(!log(&out).contains("警告"), "{}", log(&out));
     assert!(!sb.root.join("busy/node_modules").exists());
     assert_eq!(sb.status(&sb.root.join("busy")), "");
     assert!(leftovers(&sb.root).is_empty());
@@ -1396,4 +1408,70 @@ fn an_unreadable_tracked_directory_does_not_stop_compact() {
         }
     }
     assert_eq!(sb.status(&wt), "");
+}
+
+/// 锁文件打不开（主目录只读、文件属于别的用户）不等于有人占着：去重不能为此一直等下去。
+#[cfg(unix)]
+#[test]
+fn compact_does_not_wait_for_locks_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    if !sb.supports_cow() || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let repo = sb.repo("repo");
+    for name in ["a", "b", "c"] {
+        ok(&sb.native(
+            &repo,
+            &["worktree", "add", "--detach", &format!("../{name}")],
+        ));
+    }
+    settle();
+    // 各运行一次，留下排队用的锁文件与前台标记。
+    ok(&sb.cowwt(&repo, &["compact", "--fast", "../a"]));
+    ok(&sb.git(&repo, &["worktree", "add", "--detach", "../d"]));
+    let run = sb.home.join(".cowwt/run");
+    let files = |wanted: &str| -> Vec<std::path::PathBuf> {
+        let all = std::fs::read_dir(&run).unwrap().flatten();
+        all.map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(wanted))
+            .collect()
+    };
+    for (wanted, args, tree) in [
+        ("compact-", &["compact", "--fast", "../b"][..], "b"),
+        ("foreground", &["compact", "../c"][..], "c"),
+    ] {
+        let locks = files(wanted);
+        assert!(!locks.is_empty(), "{wanted}");
+        for lock in &locks {
+            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let mut cmd = std::process::Command::new(EXE);
+        sb.env(&mut cmd, &repo);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let started = std::time::Instant::now();
+        let finished = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(60) {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        if !finished {
+            child.kill().unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        for lock in &locks {
+            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(finished, "{wanted}: 一直在等待");
+        let said = text(&ok(&out).stdout);
+        assert!(said.contains("新共享 40 个文件"), "{said}");
+        assert_eq!(sb.status(&sb.root.join(tree)), "");
+    }
 }
