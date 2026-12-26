@@ -252,36 +252,8 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
     // 查不到的进程可能正打开着这些文件，换走之后它写入的内容就丢了，因此根本不去动。
     let strangers = holders::strangers();
     let volume = FileId::read(&stage)?.dev;
-    let skipped = pairs
-        .iter()
-        .filter(|p| strangers.may_hold_file(&p.to_id, &root.join(&p.rel)))
-        .count();
-    if skipped > 0 {
-        let pids: Vec<String> = strangers
-            .near
-            .iter()
-            .map(|pid| format!("{pid} {}", holders::name(*pid)))
-            .collect();
-        crate::ui::warn(&if strangers.blind {
-            tr!(
-                "当前环境不允许查询其他进程（例如在沙箱里运行），无法确认这些文件是否正被别的程序打开，已跳过 {skipped} 个；换到不受限制的终端里运行，或在确认没有别的程序在用这些文件后设置 {}=1",
-                "this environment does not allow looking at other processes (a sandbox, for example), so there is no telling whether another program has these files open, and {skipped} files were skipped. Run from an unrestricted terminal, or set {}=1 once you are sure no other program is using these files",
-                holders::TRUST
-            )
-        } else if pids.is_empty() {
-            tr!(
-                "有其他用户的进程在运行，无法确认它们是否打开着别人也能写入的文件，已跳过 {skipped} 个",
-                "processes of other users are running and may have files open that others can write to, so {skipped} files were skipped"
-            )
-        } else {
-            tr!(
-                "有以其他用户身份运行的进程（例如用 sudo 启动的，进程号 {}），无法确认它们是否打开着这里的文件，已跳过 {skipped} 个；等它们结束后再运行，或在确认它们不会碰这里的文件后设置 {}=1",
-                "processes are running as another user (started with sudo, for example; PID {}), and they may have these files open, so {skipped} files were skipped. Run again after they exit, or set {}=1 once you are sure they do not touch these files",
-                pids.join(", "),
-                holders::TRUST
-            )
-        });
-    }
+    // 查不到的进程可能打开着的文件不处理、也不提示，计入“使用中”：那些进程结束之后，
+    // 下一次运行自然会处理。
     // 主要是读取与比较内容。
     let prepared = sched::map(Channel::Read, items, |(slot, pair)| {
         if strangers.may_hold_file(&pair.to_id, &root.join(&pair.rel)) {

@@ -171,13 +171,6 @@ fn trusted() -> bool {
     *TRUSTED.get_or_init(|| std::env::var_os(TRUST).is_some_and(|v| v == "1"))
 }
 
-/// 进程的程序名，用于提示。
-pub fn name(pid: i32) -> String {
-    let path = program(pid);
-    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    String::from_utf8_lossy(name).into_owned()
-}
-
 /// 此刻无法查询的进程。
 pub fn strangers() -> Strangers {
     let mut out = Strangers::default();

@@ -1103,11 +1103,8 @@ fn compact_does_not_guess_inside_a_sandbox() {
             log(&out)
         );
         assert!(text(&out.stdout).contains("使用中 40 个"), "{}", log(&out));
-        assert!(
-            text(&out.stderr).contains("不允许查询其他进程"),
-            "{}",
-            log(&out)
-        );
+        // 不打扰用户：换到不受限制的环境里，下一次运行自然会处理。
+        assert_eq!(text(&out.stderr), "", "{}", log(&out));
     }
     held.write_all(b"saved by the holder\n").unwrap();
     assert!(read(&path).ends_with("saved by the holder\n"));
@@ -1205,12 +1202,28 @@ struct Volume(PathBuf);
 impl Volume {
     /// 在 `at` 上挂一个新的 APFS 卷；机器不允许时返回 `None`。
     fn mount(image: &Path, at: &Path) -> Option<Self> {
+        // 系统的磁盘映像服务偶尔不响应，不能让整套测试等下去。
         let run = |args: &[&str]| {
-            std::process::Command::new("/usr/bin/hdiutil")
+            let mut tool = std::process::Command::new("/usr/bin/hdiutil")
                 .args(args)
-                .output()
-                .is_ok_and(|o| o.status.success())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if let Some(status) = tool.try_wait().ok()? {
+                    return status.success().then_some(());
+                }
+                if std::time::Instant::now() > limit {
+                    let _ = tool.kill();
+                    let _ = tool.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         };
+        let run = |args: &[&str]| run(args).is_some();
         let (image, at) = (image.to_str().unwrap(), at.to_str().unwrap());
         let made = run(&[
             "create", "-quiet", "-size", "20m", "-fs", "APFS", "-volname", "cowwt", image,

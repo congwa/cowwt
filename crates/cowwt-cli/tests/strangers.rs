@@ -51,15 +51,19 @@ fn files_held_by_a_process_of_another_user_are_not_replaced() {
             .output()
             .unwrap()
     };
-    let named = format!("{} sudo", holder.id());
     let out = compact();
     let report = format!("{}{}", text(&out.stdout), text(&out.stderr));
     holder.stdin.take().unwrap().write_all(b"go\n").unwrap();
     assert!(holder.wait().unwrap().success());
 
     ok(&out);
+    // 全部跳过并计入“使用中”，不打扰用户：那个进程结束之后，下一次运行自然会处理。
     assert!(
-        report.contains(&named) && report.contains("新共享 0 个文件"),
+        report.contains("新共享 0 个文件") && report.contains("使用中 40 个"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("警告") && !report.contains("sudo"),
         "{report}"
     );
     assert_eq!(file.metadata().unwrap().ino(), inode, "文件被换掉了");
@@ -71,8 +75,8 @@ fn files_held_by_a_process_of_another_user_are_not_replaced() {
     ok(&sb.native(&wt, &["checkout", "-q", "--", "src/m1/f1.txt"]));
     let out = compact();
     let report = format!("{}{}", text(&ok(&out).stdout), text(&out.stderr));
-    assert!(!report.contains(&named), "{report}");
-    if !report.contains("sudo") {
+    assert!(!report.contains("警告"), "{report}");
+    if cowwt_core::fs::holders::strangers().near.is_empty() {
         assert!(!report.contains("新共享 0 个文件"), "{report}");
     }
     // 用户担保之后，即使有这类进程也照常去重。
