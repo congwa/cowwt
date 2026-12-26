@@ -95,7 +95,7 @@ Operations that change worktrees or cowwt state hold `.git/cowwt.lock` in shared
 5. **Path relocation**. Absolute paths in caches are changed to the new worktree. A cache that cannot be relocated is discarded entirely, because it could end up modifying the source directory.
 6. **Concurrency safety**. Baselines are built in generations and switched atomically. Readers hold a shared lock and writers hold an exclusive lock. Registering a worktree is locked too: git itself takes no lock there, so when several worktrees are created at once, one process can fail on a registration another has only half written. Creations handed over to git unchanged also hold the lock while registering and release it right after. A removal first waits for registrations in progress, but holds no lock while deleting. The wait is capped at 10 seconds, after which cowwt proceeds the way plain git would.
 7. **Clean output**. stdout matches plain git; messages go only to stderr.
-8. **Restrained resource use**. All cowwt processes together use at most half of the cores for worker threads. `compact` and baseline refreshes run at background priority, only one `compact` runs per volume, and it pauses while a worktree is being created.
+8. **Restrained resource use**. All cowwt processes together use at most half of the cores for worker threads. `compact` and `baseline refresh` run at background priority (the hand-over while removing a worktree runs at normal priority, because the user is waiting for that command), only one `compact` runs per volume, and it pauses while a worktree is being created.
 
 ## Guarantees and limits
 

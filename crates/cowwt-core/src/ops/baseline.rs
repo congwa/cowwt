@@ -15,7 +15,7 @@ use crate::git::cmd::capture;
 use crate::git::donor::{self, Donor};
 use crate::git::tracked::{self, Target};
 use crate::git::{Repo, Worktree};
-use crate::sched::{self, priority};
+use crate::sched::{self, priority, quota};
 use crate::txn::{self, Txn};
 use anyhow::{bail, Context, Result};
 use cowwt_git_shim::lang::pick;
@@ -28,6 +28,15 @@ use std::time::SystemTime;
 pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
     sched::set_jobs(cfg.jobs);
     priority::background(|| refresh_now(repo, cfg, from))
+}
+
+/// 移除工作区之前把它的缓存移交给基线。调用方正等着这条命令返回，所以与新建一样
+/// 按普通优先级尽快做完，不放到后台优先级里慢慢来。
+pub fn hand_over(repo: &Repo, cfg: &Config, from: &Path) -> Result<Baseline> {
+    sched::set_jobs(cfg.jobs);
+    sched::set_eager(true);
+    let _foreground = quota::foreground();
+    refresh_now(repo, cfg, Some(from))
 }
 
 fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {

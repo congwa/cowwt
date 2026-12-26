@@ -6,6 +6,7 @@ use super::{
 };
 use crate::sched::{self, Channel};
 use anyhow::Result;
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -40,6 +41,23 @@ impl TreeScan {
         self.skipped_dir |= other.skipped_dir;
         self.locked.extend(other.locked);
         self.unreadable.extend(other.unreadable);
+    }
+
+    /// 去掉 `roots` 中各目录及其下的全部条目。
+    pub fn without(&mut self, roots: &HashSet<PathBuf>) {
+        let gone = |rel: &Path| roots.iter().any(|root| rel.starts_with(root));
+        let keep: Vec<bool> = self.files.iter().map(|rel| !gone(rel)).collect();
+        fn pick<T>(items: &mut Vec<T>, keep: &[bool]) {
+            let mut at = keep.iter();
+            items.retain(|_| *at.next().unwrap_or(&true));
+        }
+        pick(&mut self.files, &keep);
+        pick(&mut self.ids, &keep);
+        pick(&mut self.streams, &keep);
+        self.dirs.retain(|rel| !gone(rel));
+        self.links.retain(|(rel, _)| !gone(rel));
+        self.skipped.retain(|rel| !gone(rel));
+        self.locked.retain(|rel| !gone(rel));
     }
 
     /// 普通文件与链接的数量。

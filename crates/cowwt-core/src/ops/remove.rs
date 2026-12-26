@@ -90,7 +90,7 @@ fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>
         None => cfg.enabled && cfg.warm_baseline && !dirty && worth_harvesting(repo, &cfg, tree),
     };
     if harvest {
-        match baseline::refresh(repo, &cfg, Some(&tree.root)) {
+        match baseline::hand_over(repo, &cfg, &tree.root) {
             Ok(b) => ui::note(&tr!(
                 "已更新热基线（{}）",
                 "warm baseline updated ({})",

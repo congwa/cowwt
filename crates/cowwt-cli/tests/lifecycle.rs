@@ -45,6 +45,80 @@ fn removal_harvests_caches_into_the_baseline() {
     assert!(!repo.join(".git/cowwt/baseline.json").exists());
 }
 
+/// 进程或它的某个线程此刻是否被调到了后台优先级；这个平台上查不了时为 `None`。
+fn lowered(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        // 系统不让查询另一个进程的调度类别，但后台类别的调度优先级固定压到 4。
+        let out = Command::new("ps")
+            .args(["-o", "pri=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let priority: i64 = text(&out.stdout).trim().parse().ok()?;
+        Some(priority <= 4)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: 只读取本进程的优先级。
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } as i64;
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        let nice = |stat: String| -> Option<i64> {
+            // 第 19 项；进程名里可能有空格，从右括号之后数起。
+            let rest = stat.rsplit_once(')')?.1;
+            rest.split_whitespace().nth(16)?.parse().ok()
+        };
+        Some(threads.flatten().any(|t| {
+            std::fs::read_to_string(t.path().join("stat"))
+                .ok()
+                .and_then(nice)
+                .is_some_and(|n| n > own)
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// 移除工作区时用户正等着命令返回：移交缓存与新建一样按普通优先级做完，
+/// 不放到后台优先级里慢慢来。
+#[test]
+fn removal_hands_caches_over_without_lowering_its_priority() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    // 显式重建基线没有人等着，照旧在后台优先级：以此确认这里查得出来。
+    let run = sb.pause_at(&repo, "cowwt", &["baseline", "refresh"], "add.caching");
+    let explicit = lowered(run.id());
+    ok(&run.resume());
+    ok(&sb.cowwt(&repo, &["baseline", "clear"]));
+
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    settle();
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+    let run = sb.pause_at(
+        &repo,
+        "git",
+        &["worktree", "remove", "../wt"],
+        "add.caching",
+    );
+    let waiting = lowered(run.id());
+    let out = run.resume();
+    assert_eq!(text(&ok(&out).stdout), "");
+    assert!(!wt.exists());
+    let status = text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(status.contains("node_modules"), "{status}");
+    if let (Some(explicit), Some(waiting)) = (explicit, waiting) {
+        assert!(explicit, "显式重建基线应在后台优先级");
+        assert!(!waiting, "移除工作区时不应调到后台优先级");
+    }
+}
+
 #[test]
 fn removal_without_new_caches_or_unmerged_does_not_harvest() {
     let sb = Sandbox::new();

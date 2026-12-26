@@ -244,6 +244,26 @@ impl Paused {
         self.child.wait_with_output().unwrap()
     }
 
+    /// 继续执行到结束，并确认途中没有再经过 `point`。
+    pub fn resume_avoiding(mut self, point: &str) -> Output {
+        let hold = self.points.path().join(format!("{point}.hold"));
+        let reached = self.points.path().join(format!("{point}.reached"));
+        std::fs::write(&hold, "").unwrap();
+        std::fs::remove_file(self.hold()).unwrap();
+        let mut passed = false;
+        while self.child.try_wait().unwrap().is_none() {
+            if reached.exists() {
+                // 放行，让它照常结束，再报告。
+                passed = true;
+                let _ = std::fs::remove_file(&hold);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let out = self.child.wait_with_output().unwrap();
+        assert!(!passed, "不应经过 {point}:\n{}", text(&out.stderr));
+        out
+    }
+
     /// 强制终止（Unix 上为 `SIGKILL`），没有任何收尾机会。
     pub fn kill(mut self) {
         self.child.kill().unwrap();

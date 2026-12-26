@@ -296,19 +296,26 @@ fn a_cache_that_changes_while_cloning() {
         assert_eq!(read(&file), "new\n");
     }
 
-    // 一直在变化，但只出在工具随时改写的临时目录里：不带这个目录，其余照常带入。
+    // 变化只出在工具随时改写的临时目录里（开发服务器开着就是这样）：其余部分前后一致，
+    // 去掉这个目录就能用，不必把整个目录再克隆一遍。
+    write(&repo.join("node_modules/.cache/loader/kept.json"), "0\n");
+    write(&repo.join("node_modules/p9/.cache/t.json"), "0\n");
     let args = ["worktree", "add", "--detach", "../served"];
     let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
     write(&repo.join("node_modules/.cache/loader/a.json"), "1\n");
-    let run = run.until("add.cache-recloned");
-    write(&repo.join("node_modules/.cache/loader/a.json"), "22\n");
-    write(&repo.join("node_modules/.cache/loader/b.json"), "1\n");
-    let out = run.resume();
+    std::fs::remove_file(repo.join("node_modules/.cache/loader/kept.json")).unwrap();
+    let out = run.resume_avoiding("add.cache-recloned");
     assert!(!log(ok(&out)).contains("警告"), "{}", log(&out));
     let served = sb.root.join("served");
-    assert_eq!(read(&served.join("node_modules/p7/index.js")), "old\n");
+    for i in 0..50 {
+        let file = served.join(format!("node_modules/p{i}/index.js"));
+        assert!(file.is_file(), "{}", file.display());
+    }
     assert!(!served.join("node_modules/.cache").exists());
+    // 没有变化的临时目录照常带入。
+    assert_eq!(read(&served.join("node_modules/p9/.cache/t.json")), "0\n");
     assert_eq!(sb.status(&served), "");
+    assert!(leftovers(&sb.root).is_empty());
     std::fs::remove_dir_all(repo.join("node_modules/.cache")).unwrap();
 
     // 别处一直在变化：放弃，不打扰用户。
