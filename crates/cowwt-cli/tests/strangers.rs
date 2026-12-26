@@ -101,3 +101,72 @@ fn files_held_by_a_process_of_another_user_are_not_replaced() {
         "{report}"
     );
 }
+
+/// 去重被强制终止后，收尾时有这样的进程在运行：文件都换回原样，换下来的副本无法确认
+/// 有没有被打开，保留下来，但不能说成文件出现了两个版本。
+#[cfg(feature = "checkpoints")]
+#[test]
+fn a_recovery_beside_such_a_process_reports_no_conflict() {
+    let sudo = Command::new("sudo")
+        .args(["-n", "true"])
+        .stderr(Stdio::null())
+        .status();
+    let sb = Sandbox::new();
+    if !sudo.is_ok_and(|s| s.success()) || !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    ok(&sb.native(&repo, &["worktree", "add", "--detach", "../wt"]));
+    let wt = sb.root.join("wt");
+    let before = snapshot(&wt);
+    // 交换的时候没有这样的进程；机器上常驻的那些由开关担保。
+    let mut cmd = Command::new(EXE);
+    sb.env(&mut cmd, &repo);
+    let points = tempfile::tempdir_in(&sb.root).unwrap();
+    std::fs::write(points.path().join("compact.swapped.hold"), "").unwrap();
+    let mut compact = cmd
+        .env("COWWT_IGNORE_UNLISTED", "1")
+        .env("COWWT_CHECKPOINT_DIR", points.path())
+        .args(["compact", "--fast", wt.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let reached = points.path().join("compact.swapped.reached");
+    for _ in 0..600 {
+        if reached.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(reached.exists(), "没有停在交换之后");
+    compact.kill().unwrap();
+    compact.wait().unwrap();
+
+    let mut holder = Command::new("sudo")
+        .args(["-n", "sh", "-c", "echo ready; read line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let mut cmd = Command::new(EXE);
+    sb.env(&mut cmd, &repo);
+    let out = cmd
+        .env_remove("COWWT_IGNORE_UNLISTED")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
+
+    let report = format!("{}{}", text(&ok(&out).stdout), text(&out.stderr));
+    assert!(snapshot(&wt) == before, "收尾之后内容必须完整");
+    assert!(!report.contains("两个版本"), "{report}");
+    assert!(report.contains("已保留"), "{report}");
+    assert!(sb.state(&repo).join("recovered").exists());
+    assert_eq!(sb.status(&wt), "");
+}

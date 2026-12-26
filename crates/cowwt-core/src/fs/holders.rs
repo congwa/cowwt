@@ -103,6 +103,14 @@ impl Strangers {
         !self.near.is_empty() || (self.others && mode & 0o022 != 0)
     }
 
+    /// 同上，另外考虑属主与 ACL：属主是别人，或 ACL 可能授予了别人写入权限的文件，
+    /// 权限位看不出来。`path` 是这个文件此刻所在的位置。
+    pub fn may_hold_file(&self, id: &super::FileId, path: &std::path::Path) -> bool {
+        // SAFETY: 不涉及内存。
+        let me = unsafe { libc::getuid() };
+        self.may_hold(id.mode) || (self.others && (id.uid != me || super::meta::has_acl(path)))
+    }
+
     fn note(&mut self, pid: i32, me: u32) {
         let Some(info) = brief(pid) else {
             return;
@@ -249,8 +257,14 @@ pub struct Held {
 }
 
 impl Held {
-    pub fn contains(&self, id: &super::FileId) -> bool {
-        self.files.contains(&(id.dev, id.ino.0)) || self.strangers.may_hold(id.mode)
+    /// 查到有进程持有，或无法排除。`path` 是这个文件此刻所在的位置。
+    pub fn contains(&self, id: &super::FileId, path: &std::path::Path) -> bool {
+        self.known(id) || self.strangers.may_hold_file(id, path)
+    }
+
+    /// 确实查到有进程持有。
+    pub fn known(&self, id: &super::FileId) -> bool {
+        self.files.contains(&(id.dev, id.ino.0))
     }
 }
 
@@ -285,6 +299,7 @@ pub fn writable(wanted: &HashSet<Key>, own: &HashSet<i32>) -> Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::FileId;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
@@ -351,5 +366,29 @@ mod tests {
             others: true,
         };
         assert!(others.may_hold(0o664) && !others.may_hold(0o644));
+
+        // 权限位看不出来的两种情况：属主是别人，或 ACL 授予了别人写入权限。
+        let tmp = tempfile::tempdir().unwrap();
+        let (plain, shared) = (tmp.path().join("plain"), tmp.path().join("shared"));
+        for path in [&plain, &shared] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let granted = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow write"])
+            .arg(&shared)
+            .status()
+            .unwrap();
+        assert!(granted.success());
+        let id = FileId::read(&plain).unwrap();
+        assert_eq!(id.mode & 0o022, 0);
+        assert!(!others.may_hold_file(&id, &plain));
+        assert!(others.may_hold_file(&FileId::read(&shared).unwrap(), &shared));
+        let foreign = FileId {
+            uid: id.uid + 1,
+            ..id
+        };
+        assert!(others.may_hold_file(&foreign, &plain));
+        // 没有其他用户的进程时，这些都不妨碍去重。
+        assert!(!Strangers::default().may_hold_file(&foreign, &shared));
     }
 }

@@ -101,6 +101,11 @@ fn acl(file: &File) -> Vec<u8> {
     }
 }
 
+/// 文件带有 ACL；读不了时按有处理。
+pub fn has_acl(path: &Path) -> bool {
+    super::open_nofollow(path).map_or(true, |file| !acl(&file).is_empty())
+}
+
 /// 完整的权限位。[`FileId`] 不含 setuid 与 setgid。
 fn mode(file: &File) -> io::Result<u32> {
     Ok(file.metadata()?.permissions().mode() & 0o7777)

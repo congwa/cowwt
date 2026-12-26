@@ -152,7 +152,6 @@ fn settle(
     let _shield = interrupt::shield();
     let held = holders::writable(&keys(batch.iter().map(|s| &s.old)), &HashSet::new());
     checkpoint::reach("compact.judging");
-    let is_held = |id: &FileId, held: &holders::Held| held.contains(id);
 
     // 第一轮：无人持有且毫无变化的旧文件可以删除，其余换回。
     let first = sched::map(Channel::Metadata, batch.iter().collect(), |s| {
@@ -173,7 +172,7 @@ fn settle(
             // 没有换成，或者已经换回，留给第二轮判定替换品能否删除。
             return Ok(None);
         }
-        if !is_held(&s.old, &held) && unchanged(&staged, &s.old, s).is_some() {
+        if !held.contains(&s.old, &staged) && unchanged(&staged, &s.old, s).is_some() {
             remove_any(&staged)?;
             let outcome = if is_at(&path, &s.clone) {
                 Outcome::Shared
@@ -204,16 +203,31 @@ fn settle(
         .collect();
     let held = holders::writable(&keys(returned.iter().map(|s| &s.clone)), &HashSet::new());
     let mut second = HashMap::new();
+    let mut unsure = 0usize;
     for s in returned {
         let staged = stage.join(s.slot.to_string());
-        let outcome = if !is_held(&s.clone, &held) && unchanged(&staged, &s.clone, s).is_some() {
+        let same = unchanged(&staged, &s.clone, s).is_some();
+        let outcome = if same && !held.contains(&s.clone, &staged) {
             remove_any(&staged)?;
             Outcome::Busy
         } else {
             recovered::keep(repo, id, root, &s.rel, &staged)?;
-            Outcome::Conflict
+            if same && !held.known(&s.clone) {
+                // 没有查到谁打开过它，内容也与原文件相同，只是无法排除查不到的进程：
+                // 保留下来，但这不是两个版本。
+                unsure += 1;
+                Outcome::Busy
+            } else {
+                Outcome::Conflict
+            }
         };
         second.insert(s.slot, outcome);
+    }
+    if unsure > 0 {
+        crate::ui::warn(&tr!(
+            "有以其他用户身份运行的进程，无法确认 {unsure} 个文件的副本是否被它们打开，已保留；内容与原文件相同，可用 cowwt recover list 查看",
+            "processes are running as another user, so {unsure} copies that they may have open were kept. They are identical to the original files; run cowwt recover list to see them"
+        ));
     }
     Ok(batch
         .iter()
@@ -231,7 +245,7 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
     let strangers = holders::strangers();
     let skipped = pairs
         .iter()
-        .filter(|p| strangers.may_hold(p.to_id.mode))
+        .filter(|p| strangers.may_hold_file(&p.to_id, &root.join(&p.rel)))
         .count();
     if skipped > 0 {
         let pids: Vec<String> = strangers
@@ -255,7 +269,7 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
     }
     // 主要是读取与比较内容。
     let prepared = sched::map(Channel::Read, items, |(slot, pair)| {
-        if strangers.may_hold(pair.to_id.mode) {
+        if strangers.may_hold_file(&pair.to_id, &root.join(&pair.rel)) {
             return Ok(Ok(Err(Outcome::Busy)));
         }
         let result = prepare(slot, pair, root, &stage);
