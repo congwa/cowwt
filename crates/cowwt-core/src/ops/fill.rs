@@ -69,6 +69,7 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         worktrees: &worktree_roots(&trees),
         dirs,
         local,
+        missed: Default::default(),
     };
     let ask = || git.detached(&git_dir, &dst, &git_dir.join("index"));
     // 目录没变时，里面的 `.git` 也可能已经换成另一个仓库。

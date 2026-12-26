@@ -7,6 +7,7 @@
 mod active;
 mod install;
 mod journal;
+pub mod leaving;
 pub mod recovered;
 pub mod registration;
 
@@ -268,6 +269,11 @@ pub fn recover_abandoned(repo: &Repo) -> Vec<String> {
     }
     match enter(repo) {
         Ok(_active) => settle_all(repo),
+        // 拿不到锁就无从收尾。没有遗留时这与用户要做的事无关，不为此出声。
+        Err(e) if abandoned(repo) == 0 => {
+            crate::ui::detail(&format!("{e:#}"));
+            Vec::new()
+        }
         Err(e) => vec![format!("{e:#}")],
     }
 }

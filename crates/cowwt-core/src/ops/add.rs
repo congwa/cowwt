@@ -589,6 +589,7 @@ impl Work<'_> {
                     worktrees: &self.roots,
                     dirs,
                     local,
+                    missed: Default::default(),
                 };
                 let ask = || repo.git.detached(self.mine.dir(), present, index);
                 let ready = prepare_caches(&job, stage, &ask)?;

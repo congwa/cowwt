@@ -11,6 +11,7 @@ use crate::config::{Config, LocalFrom};
 use crate::fs::{can_clone, canonical};
 use crate::lock::FileLock;
 use crate::pattern::Match;
+use crate::txn::leaving;
 use cowwt_git_shim::tr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -117,23 +118,36 @@ pub fn select(
     cfg: &Config,
     want_caches: bool,
 ) -> Option<Selected> {
-    let mut lock = None;
-    let mut candidates = Vec::new();
-    if cfg.warm_baseline && Baseline::current(repo).is_some() {
-        lock = baseline::read_lock(repo);
-        // 加锁前后可能刚好切换了一代，重新读取。
-        if let (Some(_), Some(b)) = (&lock, Baseline::current(repo)) {
-            candidates.push(Donor::from_baseline(repo, &b));
-        }
-    }
     let excluded = canonical(dst);
+    // 正在被移除的工作区随时会消失，不能作为来源。
+    let departing = leaving::departing(repo);
     let mut trees: Vec<Donor> = trees
         .iter()
+        .filter(|w| !departing.contains(w))
         .filter_map(Donor::from_worktree)
         .filter(|d| d.index.is_file() && canonical(&d.root) != excluded)
         .collect();
     // 稳定排序：与目标提交一致的在前，其余保持 git 的列出顺序（主工作区最先）。
     trees.sort_by_key(|d| d.head != target);
+
+    let mut lock = None;
+    let mut candidates = Vec::new();
+    if cfg.warm_baseline && Baseline::current(repo).is_some() {
+        lock = baseline::read_lock(repo);
+        // 基线正在重建。占着它的若是某个移除的移交，几秒就结束；别处又都没有缓存时，
+        // 等它比空着手回去划算。
+        let only_source = || {
+            let has_caches = |d: &Donor| cache_score(&d.root, cfg) > 0;
+            !trees.iter().take(MAX_CANDIDATES).any(has_caches)
+        };
+        if lock.is_none() && want_caches && !departing.is_empty() && only_source() {
+            lock = baseline::read_lock_during(repo, || !leaving::departing(repo).is_empty());
+        }
+        // 加锁前后可能刚好切换了一代，重新读取。
+        if let (Some(_), Some(b)) = (&lock, Baseline::current(repo)) {
+            candidates.push(Donor::from_baseline(repo, &b));
+        }
+    }
     candidates.extend(trees);
     candidates.truncate(MAX_CANDIDATES);
     candidates.retain(|d| d.shares_storage_with(dst));

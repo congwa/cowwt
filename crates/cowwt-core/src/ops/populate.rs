@@ -17,6 +17,7 @@ use crate::{checkpoint, interrupt, ui};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -357,6 +358,15 @@ pub struct CacheJob<'a> {
     pub worktrees: &'a [PathBuf],
     pub dirs: Option<Dirs>,
     pub local: Option<Local>,
+    /// 源里有、这一次却没能带入的条目：克隆失败、源在变化、正在构建。
+    /// 按规则本来就不带的（没有被忽略、目标里已有）不算。
+    pub missed: RefCell<Vec<String>>,
+}
+
+impl CacheJob<'_> {
+    fn miss(&self, rel: &Path) {
+        self.missed.borrow_mut().push(slashed(rel));
+    }
 }
 
 /// 已在暂存区里准备好、可以直接装入的一项。
@@ -412,7 +422,10 @@ pub fn prepare_caches(job: &CacheJob, stage: &Path, ask: Ask) -> Result<Vec<Read
         };
         match done {
             Ok(found) => ready.extend(found),
-            Err(e) => failed(&item.rel, &e)?,
+            Err(e) => {
+                job.miss(&item.rel);
+                failed(&item.rel, &e)?;
+            }
         }
     }
     Ok(ready)
@@ -461,6 +474,9 @@ pub fn install_caches(
             match asked {
                 Ok(new) => judged = Some(new),
                 Err(e) => {
+                    for item in &left {
+                        job.miss(&item.rel);
+                    }
                     ui::detail(&tr!(
                         "未能带入缓存: {e:#}",
                         "could not bring caches along: {e:#}"
@@ -499,7 +515,10 @@ pub fn install_caches(
                 }
             }
             Ok(Installed::Occupied) => occupied(&item.rel),
-            Err(e) => failed(&item.rel, &e)?,
+            Err(e) => {
+                job.miss(&item.rel);
+                failed(&item.rel, &e)?;
+            }
         }
         checkpoint::reach("add.cache-installed");
     }
@@ -541,6 +560,7 @@ fn prepare_dir(
     let building = || {
         let found = is_building(&src);
         if found {
+            job.miss(rel);
             ui::detail(&tr!(
                 "{} 正在构建中，跳过",
                 "{} is being built, skipped",

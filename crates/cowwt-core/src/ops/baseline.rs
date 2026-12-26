@@ -9,15 +9,17 @@ use crate::config::{Config, Fallback, Verify};
 use crate::evidence::Rules;
 use crate::fs::{canonical, unique_sibling, Anchor};
 use crate::git::baseline::{
-    generations, prune_generations, state_file, try_write_lock, write_lock, Baseline, FORMAT,
+    generations, prune_generations, state_file, write_lock, write_lock_after_readers, Baseline,
+    FORMAT,
 };
 use crate::git::cmd::capture;
 use crate::git::donor::{self, Donor};
 use crate::git::tracked::{self, Target};
 use crate::git::{Repo, Worktree};
 use crate::sched::{self, priority, quota};
+use crate::txn::leaving;
 use crate::txn::{self, Txn};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use std::path::Path;
@@ -27,34 +29,50 @@ use std::time::SystemTime;
 /// 以后台优先级运行。
 pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
     sched::set_jobs(cfg.jobs);
-    priority::background(|| refresh_now(repo, cfg, from, true))
+    priority::background(|| refresh_now(repo, cfg, from, &Turn::Wait))
+}
+
+/// 基线正被别的命令占着时怎么办。
+pub enum Turn<'a> {
+    /// 一直等到轮到自己。
+    Wait,
+    /// 别的命令正在重建基线就放弃：排队只会把基线从头再建一遍，而最后留下来的只有一份。
+    /// 占用方都只是在读取时等它们读完，等过之后用所给的判断再确认一次还值不值得做。
+    Yield(&'a dyn Fn() -> bool),
 }
 
 /// 移除工作区之前把它的缓存移交给基线。调用方正等着这条命令返回，所以与新建一样
 /// 按普通优先级尽快做完，不放到后台优先级里慢慢来。
-///
-/// `wait` 为假时不排队：基线正被别的命令读取或重建就放弃这一次。几个工作区同时移除时，
-/// 排在后面的只会把基线从头再建一遍，而最后留下来的只有一份。
-pub fn hand_over(repo: &Repo, cfg: &Config, from: &Path, wait: bool) -> Result<Baseline> {
+pub fn hand_over(repo: &Repo, cfg: &Config, from: &Path, turn: &Turn) -> Result<Baseline> {
     sched::set_jobs(cfg.jobs);
     sched::set_eager(true);
     let _foreground = quota::foreground();
-    refresh_now(repo, cfg, Some(from), wait)
+    refresh_now(repo, cfg, Some(from), turn)
 }
 
-fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, wait: bool) -> Result<Baseline> {
+fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, turn: &Turn) -> Result<Baseline> {
     let _active = txn::enter(repo)?;
     txn::tidy(repo);
     let trees = repo.worktrees()?;
-    let _lock = if wait {
-        write_lock(repo)?
-    } else {
-        try_write_lock(repo)?.with_context(|| {
-            pick(
-                "热基线正在被其他命令使用",
-                "the warm baseline is in use by another command",
-            )
-        })?
+    let _lock = match turn {
+        Turn::Wait => write_lock(repo)?,
+        Turn::Yield(still_worth) => {
+            let (lock, waited) = write_lock_after_readers(repo)?.with_context(|| {
+                pick(
+                    "热基线正在被其他命令使用",
+                    "the warm baseline is in use by another command",
+                )
+            })?;
+            // 等待期间，别的移除可能已经把基线换成了更新的。
+            ensure!(
+                !waited || still_worth(),
+                pick(
+                    "热基线已经由其他命令更新",
+                    "the warm baseline has already been updated by another command"
+                )
+            );
+            lock
+        }
     };
     let seed = match from {
         Some(path) => Some(worktree_donor(&trees, path)?),
@@ -72,17 +90,34 @@ fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, wait: bool) -> Re
     let tree = dir.join("tree");
     std::fs::create_dir_all(&tree)?;
     let result = build(repo, cfg, &trees, seed, &commit, &dir, &tree);
-    match result {
-        Ok(baseline) => {
-            baseline.activate(repo, &overlays_in_use(repo))?;
-            register_repo(repo)?;
-            Ok(baseline)
-        }
+    let (baseline, missed) = match result {
+        Ok(built) => built,
         Err(e) => {
             let _ = txn::discard_state(repo, &dir);
-            Err(e)
+            return Err(e);
         }
+    };
+    // 源里有、这一次却没带进来的缓存，如果现有基线里有，换过去就等于把它丢了。
+    let lost: Vec<String> = Baseline::current(repo)
+        .map(|old| old.caches)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| missed.contains(c) && !baseline.caches.contains(c))
+        .collect();
+    if !lost.is_empty() {
+        let _ = txn::discard_state(repo, &dir);
+        let names = lost.join(pick("、", ", "));
+        bail!(tr!(
+            "{names} 没能带入（原因可用 COWWT_VERBOSE=1 查看），保留现有的热基线",
+            "could not bring along {names} (see why with COWWT_VERBOSE=1), so the current warm baseline is kept"
+        ));
     }
+    baseline.activate(repo, &overlays_in_use(repo))?;
+    // 卸载时据此清理仓库里的状态；登记不上不影响已经换好的基线。
+    if let Err(e) = register_repo(repo) {
+        crate::ui::detail(&format!("{e:#}"));
+    }
+    Ok(baseline)
 }
 
 fn worktree_donor(trees: &[Worktree], path: &Path) -> Result<Donor> {
@@ -108,7 +143,7 @@ fn build(
     commit: &str,
     dir: &Path,
     tree: &Path,
-) -> Result<Baseline> {
+) -> Result<(Baseline, Vec<String>)> {
     let git = &repo.git;
     let index = dir.join("index");
     // 当前已持有独占锁，不能再把旧基线列为候选（那需要共享锁）。
@@ -120,7 +155,7 @@ fn build(
         Some(d) => Some(d),
         None => donor::select(repo, trees, commit, tree, &without_baseline, true)
             .map(|s| s.donor)
-            .or_else(|| largest_cache(trees, cfg)),
+            .or_else(|| largest_cache(repo, trees, cfg)),
     };
     let donor = donor.with_context(|| {
         pick(
@@ -187,6 +222,7 @@ fn build(
             },
         }),
         local: None,
+        missed: Default::default(),
     };
     let ask = || git.detached(&repo.common_dir, tree, &index);
     let ready = prepare_caches(&job, txn.stage(), &ask)?;
@@ -203,7 +239,8 @@ fn build(
         &mut report,
     )?;
     txn.finish();
-    Ok(Baseline {
+    let missed = job.missed.take();
+    let baseline = Baseline {
         format: FORMAT,
         generation: dir
             .file_name()
@@ -215,12 +252,15 @@ fn build(
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs(),
         caches: report.placed,
-    })
+    };
+    Ok((baseline, missed))
 }
 
-fn largest_cache(trees: &[Worktree], cfg: &Config) -> Option<Donor> {
+fn largest_cache(repo: &Repo, trees: &[Worktree], cfg: &Config) -> Option<Donor> {
+    let departing = leaving::departing(repo);
     trees
         .iter()
+        .filter(|w| !departing.contains(w))
         .filter_map(Donor::from_worktree)
         .max_by_key(|d| donor::cache_score(&d.root, cfg))
 }
