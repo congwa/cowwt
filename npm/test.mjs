@@ -163,8 +163,12 @@ try {
   const manifest = join(packageDir, 'package.json');
   const original = readFileSync(manifest, 'utf8');
   writeFileSync(manifest, original.replace(`"version": "${oldVersion}"`, '"version": "99.0.0"'));
-  assert.match(git(['worktree', 'add', '../wt4']), /未能更新到 npm 包中的版本 99\.0\.0/);
+  // 命令照常用原来的版本完成，不为此打扰用户；原因只在详细模式下给出。
+  assert.doesNotMatch(git(['worktree', 'add', '../wt4']), /cowwt:/);
   assert.ok(existsSync(join(root, 'wt4', '.env')));
+  assert.equal(copyVersion(), `cowwt ${oldVersion}`);
+  const verbose = { extra: { COWWT_VERBOSE: '1' } };
+  assert.match(git(['worktree', 'add', '../wt4v'], verbose), /未能更新到 npm 包中的版本 99\.0\.0/);
   assert.equal(copyVersion(), `cowwt ${oldVersion}`);
   writeFileSync(manifest, original);
 
