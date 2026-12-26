@@ -58,7 +58,8 @@
 - `~/.cowwt/run` 里的锁文件打不开时（主目录只读，或文件属于别的用户），`compact` 不再一直等待。
 - 同时移除几个工作区，或 `baseline refresh` 正在运行时，移除不再排队等着更新热基线：这一次不移交缓存，照常删除。`git cow remove --warm` 照旧等待。热基线只是正被新建的工作区读取时，移除会等它读完（最多 3 秒）再移交。
 - 缓存没能带进新的热基线时（来源里还有程序在写，或来源在途中被移除），保留现有的热基线，不再换成一份没有缓存的。自动移交不为此出声；`baseline refresh` 与 `git cow remove --warm` 说明原因并以非零退出。
-- 新建工作区不再把正在被移除的工作区选作缓存来源。只有热基线带着缓存、而它正被那次移除更新时，新建会等更新结束（最多 10 秒）再用它。
+- 移除工作区与新建同时进行时，新建不再空着手回去，也不为此等待。移交缓存期间那个工作区还完好，新建直接从它克隆；git 开始删除之后新建不再选它，移除被强制终止后也一样。新建正从某个工作区克隆缓存时，移除它的命令等克隆完（最多 3 秒）再删除。
+- 重建热基线时，来源里没有而现有热基线里有的缓存会接着带上：各个工作区里都没有缓存时，`baseline refresh` 不再把热基线清空；被移除的工作区少了某项缓存时，也不再把那一项丢掉。在默认分支上已不被忽略的照旧不带。要去掉某项缓存，先运行 `baseline clear`。
 - `~/.cowwt/repos.lock` 打不开时，`baseline refresh` 与 `git cow remove --warm` 不再把已经更新好的热基线报成失败。
 - 仓库里的 `.git/cowwt.lock` 打不开时，移除工作区不再每次都输出警告；确有没收尾的操作时才提示。
 - 开发服务器正在改写 `node_modules/.cache`、`.next/cache` 这类临时目录时，新建工作区不带这些目录，其余缓存照常带入，不再整个放弃，耗时也与平时相同。
@@ -102,7 +103,8 @@
 - `compact` no longer waits forever when the lock files in `~/.cowwt/run` cannot be opened, because the home directory is read-only or the files belong to another user.
 - Removing several worktrees at once, or removing one while `baseline refresh` is running, no longer queues up to update the warm baseline: that removal skips the hand-over and deletes as usual. `git cow remove --warm` still waits. When the warm baseline is only being read by worktrees under creation, the removal waits for them (3 seconds at most) and then hands over.
 - When a cache cannot be brought into the new warm baseline (a program is still writing to the source, or the source is removed on the way), the current warm baseline is kept instead of being replaced by one without that cache. The automatic hand-over stays quiet about it; `baseline refresh` and `git cow remove --warm` say why and exit non-zero.
-- New worktrees no longer take their caches from a worktree that is being removed. When only the warm baseline has caches and that removal is updating it, creation waits for the update (10 seconds at most) and then uses it.
+- Creating a worktree while another is being removed no longer ends up without caches, and does not wait for the removal. While the caches are handed over the worktree is still intact, so creation clones straight from it; once git starts deleting it, creation no longer picks it, and neither after a removal that was killed. When a creation is cloning caches from a worktree, the command removing it waits for the clone (3 seconds at most) before deleting.
+- Rebuilding the warm baseline now carries over caches the source does not have but the current baseline does: `baseline refresh` no longer empties the baseline when no worktree has caches, and removing a worktree that lacks one of the caches no longer drops it. Caches that are no longer ignored on the default branch are still left out. To drop a cache, run `baseline clear` first.
 - `baseline refresh` and `git cow remove --warm` no longer report a warm baseline that was updated as a failure when `~/.cowwt/repos.lock` cannot be opened.
 - Removing a worktree no longer prints a warning every time when `.git/cowwt.lock` in the repository cannot be opened; it only does when an operation was left unfinished.
 - Caches and `.env` that cannot be brought along no longer print a warning; the reason is shown with `COWWT_VERBOSE=1`. The same goes for a copy that cannot be updated after an npm upgrade.

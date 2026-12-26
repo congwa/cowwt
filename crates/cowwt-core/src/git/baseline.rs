@@ -86,31 +86,12 @@ fn lock_file(repo: &Repo) -> PathBuf {
 const READERS: Duration = Duration::from_secs(3);
 /// 等读取方期间两次尝试的间隔。
 const POLL: Duration = Duration::from_millis(5);
-/// 移除工作区时的移交按普通优先级进行，几秒就结束；新建工作区最多为它等这么久。
-const HAND_OVER: Duration = Duration::from_secs(10);
-/// 等移交期间两次尝试的间隔。
-const HAND_OVER_POLL: Duration = Duration::from_millis(20);
 
 /// 作为克隆源读取基线期间持有，防止它被并发的重建清理掉。
-/// 正在重建时返回 `None`：`baseline refresh` 以后台优先级运行，不值得为它等待。
+/// 正在重建时返回 `None`，不为它等待：`baseline refresh` 以后台优先级运行；移除工作区时的
+/// 移交则在结束之后才给那个工作区加上移除标记，这期间它自己仍然可以作为来源。
 pub fn read_lock(repo: &Repo) -> Option<FileLock> {
     FileLock::within(&lock_file(repo), false, Duration::ZERO)
-}
-
-/// 同 [`read_lock`]，但在 `handing_over` 为真期间等重建结束，有上限。
-/// 占着基线的若不是移交而是 `baseline refresh`，那次移除一结束就不再等。
-pub fn read_lock_during(repo: &Repo, handing_over: impl Fn() -> bool) -> Option<FileLock> {
-    let deadline = Instant::now() + HAND_OVER;
-    loop {
-        if let Some(lock) = read_lock(repo) {
-            return Some(lock);
-        }
-        if Instant::now() >= deadline || crate::interrupt::requested() || !handing_over() {
-            // 移交可能恰好在两次查看之间结束。
-            return read_lock(repo);
-        }
-        std::thread::sleep(HAND_OVER_POLL);
-    }
 }
 
 pub fn write_lock(repo: &Repo) -> std::io::Result<FileLock> {

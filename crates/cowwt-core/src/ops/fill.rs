@@ -50,7 +50,7 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
     let _active = txn::enter(&repo)?;
     txn::tidy(&repo);
 
-    let selected = donor::select(&repo, &trees, &head, &dst, &cfg, true);
+    let mut selected = donor::select(&repo, &trees, &head, &dst, &cfg, true);
     let scan = selected
         .as_ref()
         .map(|sel| tracked::scan_readable(git, &sel.donor, repo.hash, None, &repo.state_dir()))
@@ -76,6 +76,10 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
     let intact =
         || target.in_place() && resolve_git_dir(&dst).is_some_and(|d| canonical(&d) == git_dir);
     let ready = prepare_caches(&job, txn.stage(), &ask)?;
+    // 来源工作区里的内容已经克隆完，不让移除它的命令多等。
+    if let Some(sel) = &mut selected {
+        sel.finished_reading();
+    }
     interrupt::check()?;
     let complete = install_caches(
         &job,

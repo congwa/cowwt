@@ -13,7 +13,7 @@ use crate::git::donor::{wanted, Donor};
 use crate::git::repo::resolve_git_dir;
 use crate::git::{Git, Repo, Worktree};
 use crate::txn::leaving::{self, Leaving};
-use crate::{txn, ui};
+use crate::{checkpoint, txn, ui};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -38,6 +38,7 @@ pub fn run(git: &Git, args: &[OsString], warm: Option<bool>) -> Result<Outcome> 
     if let Some(repo) = &repo {
         repo.await_registrations();
     }
+    checkpoint::reach("remove.leaving");
     let status = git
         .as_user()
         .args(["worktree", "remove"])
@@ -94,8 +95,6 @@ fn before_removal(
     if (dirty && force == 0) || (locked && force < 2) {
         return Ok(None);
     }
-    // 从这里起它随时会被删掉，别的命令不应再把它选作克隆来源。
-    let leaving = leaving::mark(repo, tree);
     let cfg = Config::load(config_root(repo).as_deref());
     let harvest = match warm {
         Some(explicit) => explicit,
@@ -126,6 +125,9 @@ fn before_removal(
             )),
         }
     }
+    // 移交期间它还完好，别的命令照样可以从它克隆。从这里起它随时会被删掉：之后开始的
+    // 命令不再把它选作来源，已经在读它的等它们读完。
+    let leaving = leaving::mark(repo, tree);
     let root = canonical(&tree.root);
     release_overlays(repo, |m| canonical(&m.worktree) == root).with_context(|| {
         pick(

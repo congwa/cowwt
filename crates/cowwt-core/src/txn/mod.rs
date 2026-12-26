@@ -417,4 +417,5 @@ pub fn tidy(repo: &Repo) {
     for note in recover_abandoned(repo) {
         crate::ui::warn(&note);
     }
+    leaving::sweep(repo);
 }

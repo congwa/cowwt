@@ -11,7 +11,7 @@ use crate::config::{Config, LocalFrom};
 use crate::fs::{can_clone, canonical};
 use crate::lock::FileLock;
 use crate::pattern::Match;
-use crate::txn::leaving;
+use crate::txn::leaving::{self, Reading};
 use cowwt_git_shim::tr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -103,10 +103,31 @@ pub fn checkout_config_in(path: &Path) -> bool {
     })
 }
 
-/// 选中的源，以及读取基线期间必须持有的共享锁。
+/// 选中的源，以及读取它期间必须持有的锁。
 pub struct Selected {
     pub donor: Donor,
+    /// 源为基线时的共享锁。
     _lock: Option<FileLock>,
+    /// 源为工作区时留下的记号，移除它的命令会等这个记号放开。
+    reading: Option<Reading>,
+}
+
+impl Selected {
+    /// 直接以 `tree` 为源。它正在被移除、或不能作为来源时返回 `None`。
+    pub fn worktree(repo: &Repo, tree: &Worktree) -> Option<Self> {
+        let donor = Donor::from_worktree(tree)?;
+        let reading = leaving::read(repo, tree)?;
+        Some(Self {
+            donor,
+            _lock: None,
+            reading: Some(reading),
+        })
+    }
+
+    /// 源工作区里的内容已经克隆完，不必再让移除它的命令等着。
+    pub fn finished_reading(&mut self) {
+        self.reading = None;
+    }
 }
 
 /// 为目标提交选源。`dst` 用来实测能否共享存储，不会被选中；`trees` 是已经列出的工作区。
@@ -119,58 +140,53 @@ pub fn select(
     want_caches: bool,
 ) -> Option<Selected> {
     let excluded = canonical(dst);
-    // 正在被移除的工作区随时会消失，不能作为来源。
-    let departing = leaving::departing(repo);
-    let mut trees: Vec<Donor> = trees
+    let mut trees: Vec<(&Worktree, Donor)> = trees
         .iter()
-        .filter(|w| !departing.contains(w))
-        .filter_map(Donor::from_worktree)
-        .filter(|d| d.index.is_file() && canonical(&d.root) != excluded)
+        .filter_map(|w| Some((w, Donor::from_worktree(w)?)))
+        .filter(|(_, d)| d.index.is_file() && canonical(&d.root) != excluded)
         .collect();
     // 稳定排序：与目标提交一致的在前，其余保持 git 的列出顺序（主工作区最先）。
-    trees.sort_by_key(|d| d.head != target);
+    trees.sort_by_key(|(_, d)| d.head != target);
+    // 正在被移除的工作区随时会消失，不能作为来源；其余的先留下记号，移除它们的命令
+    // 会等到读完。要在查看基线之前做：移交结束后才加移除标记，所以这里看到某个工作区
+    // 带着标记时，占着基线的那次移交已经结束，随后一定读得到基线。
+    let mut candidates: Vec<(Donor, Option<Reading>)> = trees
+        .into_iter()
+        .filter_map(|(w, d)| Some((d, Some(leaving::read(repo, w)?))))
+        .take(MAX_CANDIDATES)
+        .collect();
 
     let mut lock = None;
-    let mut candidates = Vec::new();
     if cfg.warm_baseline && Baseline::current(repo).is_some() {
         lock = baseline::read_lock(repo);
-        // 基线正在重建。占着它的若是某个移除的移交，几秒就结束；别处又都没有缓存时，
-        // 等它比空着手回去划算。
-        let only_source = || {
-            let has_caches = |d: &Donor| cache_score(&d.root, cfg) > 0;
-            !trees.iter().take(MAX_CANDIDATES).any(has_caches)
-        };
-        if lock.is_none() && want_caches && !departing.is_empty() && only_source() {
-            lock = baseline::read_lock_during(repo, || !leaving::departing(repo).is_empty());
-        }
         // 加锁前后可能刚好切换了一代，重新读取。
         if let (Some(_), Some(b)) = (&lock, Baseline::current(repo)) {
-            candidates.push(Donor::from_baseline(repo, &b));
+            candidates.insert(0, (Donor::from_baseline(repo, &b), None));
         }
     }
-    candidates.extend(trees);
     candidates.truncate(MAX_CANDIDATES);
-    candidates.retain(|d| d.shares_storage_with(dst));
+    candidates.retain(|(d, _)| d.shares_storage_with(dst));
 
-    let heads: Vec<&str> = candidates.iter().map(|d| d.head.as_str()).collect();
+    let heads: Vec<&str> = candidates.iter().map(|(d, _)| d.head.as_str()).collect();
     let changed = changed_paths(repo, &heads, target);
-    let (_, _, donor) = candidates
+    let (_, _, (donor, reading)) = candidates
         .into_iter()
         .zip(changed)
-        .filter_map(|(donor, changed)| {
+        .filter_map(|(candidate, changed)| {
             let changed = changed?;
             let caches = if want_caches {
-                cache_score(&donor.root, cfg)
+                cache_score(&candidate.0.root, cfg)
             } else {
                 0
             };
-            Some((caches, std::cmp::Reverse(changed.len()), donor))
+            Some((caches, std::cmp::Reverse(changed.len()), candidate))
         })
         // 分数相同时取靠前的。
         .reduce(|a, b| if (b.0, b.1) > (a.0, a.1) { b } else { a })?;
     Some(Selected {
         _lock: lock.filter(|_| donor.is_baseline()),
         donor,
+        reading,
     })
 }
 

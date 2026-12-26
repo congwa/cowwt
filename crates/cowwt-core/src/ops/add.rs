@@ -544,7 +544,7 @@ impl Work<'_> {
         out.intact = self.intact() && self.mine.same_head(self.repo)?;
         if out.intact && self.txn.is_some() && self.cfg.mode == Mode::Warm {
             let git_dir = self.mine.dir();
-            let selected = donor::select(
+            let mut selected = donor::select(
                 self.repo,
                 self.trees,
                 self.mine.commit(),
@@ -562,6 +562,10 @@ impl Work<'_> {
                 root,
                 &git_dir.join("index"),
             )?;
+            // 来源工作区里的内容已经克隆完，不让移除它的命令多等。
+            if let Some(sel) = &mut selected {
+                sel.finished_reading();
+            }
             self.install_caches(caches, &mut out)?;
         }
         Ok(out)
@@ -645,7 +649,7 @@ impl Work<'_> {
         let commit = self.created.head.as_deref().unwrap_or_default();
         let warm = self.cfg.mode == Mode::Warm;
         let index = txn.stage().join("index");
-        let selected = donor::select(repo, self.trees, commit, dst, self.cfg, warm);
+        let mut selected = donor::select(repo, self.trees, commit, dst, self.cfg, warm);
         let mut scan = None;
         if let Some(sel) = &selected {
             match tracked::scan_readable(
@@ -735,6 +739,10 @@ impl Work<'_> {
         } else {
             None
         };
+        // 来源工作区里的内容已经克隆完，不让移除它的命令多等。
+        if let Some(sel) = &mut selected {
+            sel.finished_reading();
+        }
 
         let mut data = std::fs::read(&index)?;
         // 解析不了的格式原样写入，git 会自行核对内容。

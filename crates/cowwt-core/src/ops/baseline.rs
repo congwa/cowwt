@@ -13,16 +13,15 @@ use crate::git::baseline::{
     FORMAT,
 };
 use crate::git::cmd::capture;
-use crate::git::donor::{self, Donor};
-use crate::git::tracked::{self, Target};
+use crate::git::donor::{self, Donor, Selected};
+use crate::git::tracked::{self, Target, Unknown};
 use crate::git::{Repo, Worktree};
 use crate::sched::{self, priority, quota};
-use crate::txn::leaving;
 use crate::txn::{self, Txn};
 use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// 用 `from`（缺省自动选择缓存最全的工作区）重建基线，源码固定在默认分支。
@@ -75,14 +74,14 @@ fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, turn: &Turn) -> R
         }
     };
     let seed = match from {
-        Some(path) => Some(worktree_donor(&trees, path)?),
+        Some(path) => Some(worktree_donor(repo, &trees, path)?),
         None => None,
     };
     let commit = repo
         .default_branches()
         .last()
         .and_then(|r| repo.commit(r))
-        .or_else(|| seed.as_ref().map(|d| d.head.clone()))
+        .or_else(|| seed.as_ref().map(|s| s.donor.head.clone()))
         .or_else(|| repo.commit("HEAD"))
         .with_context(|| pick("仓库还没有任何提交", "the repository has no commits yet"))?;
 
@@ -97,7 +96,7 @@ fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, turn: &Turn) -> R
             return Err(e);
         }
     };
-    // 源里有、这一次却没带进来的缓存，如果现有基线里有，换过去就等于把它丢了。
+    // 没带进来的缓存如果现有基线里有，换过去就等于把它丢了。
     let lost: Vec<String> = Baseline::current(repo)
         .map(|old| old.caches)
         .unwrap_or_default()
@@ -120,26 +119,32 @@ fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, turn: &Turn) -> R
     Ok(baseline)
 }
 
-fn worktree_donor(trees: &[Worktree], path: &Path) -> Result<Donor> {
+fn worktree_donor(repo: &Repo, trees: &[Worktree], path: &Path) -> Result<Selected> {
     let wanted = canonical(path);
-    trees
+    let tree = trees
         .iter()
-        .filter_map(Donor::from_worktree)
-        .find(|d| canonical(&d.root) == wanted)
+        .find(|w| Donor::from_worktree(w).is_some() && canonical(&w.root) == wanted)
         .with_context(|| {
             tr!(
                 "{} 不是该仓库的工作区",
                 "{} is not a worktree of this repository",
                 path.display()
             )
-        })
+        })?;
+    Selected::worktree(repo, tree).with_context(|| {
+        tr!(
+            "{} 正在被移除，或上一次移除没有完成",
+            "{} is being removed, or an earlier removal of it did not finish",
+            path.display()
+        )
+    })
 }
 
 fn build(
     repo: &Repo,
     cfg: &Config,
     trees: &[Worktree],
-    seed: Option<Donor>,
+    seed: Option<Selected>,
     commit: &str,
     dir: &Path,
     tree: &Path,
@@ -151,18 +156,21 @@ fn build(
         warm_baseline: false,
         ..cfg.clone()
     };
-    let donor = match seed {
-        Some(d) => Some(d),
+    let selected = match seed {
+        Some(s) => Some(s),
         None => donor::select(repo, trees, commit, tree, &without_baseline, true)
-            .map(|s| s.donor)
             .or_else(|| largest_cache(repo, trees, cfg)),
     };
-    let donor = donor.with_context(|| {
+    let mut selected = selected.with_context(|| {
         pick(
             "没有可用作来源的工作区",
             "no worktree can be used as the source",
         )
     })?;
+    // 选源时已经避开正在被移除的工作区。重建可能以后台优先级进行很久，不让移除来源的
+    // 命令为它等着：来源中途被删时这一次带不进来，现有的基线照旧保留。
+    selected.finished_reading();
+    let donor = selected.donor;
     let can_clone = donor.shares_storage_with(tree);
     if !can_clone && cfg.fallback != Fallback::Overlay {
         bail!(pick("该卷不支持写时复制，热基线会占用完整空间；如需在 Linux 上叠加共享，请设置 fallback = \"overlay\"", "this volume does not support copy-on-write, so a warm baseline would take up its full size. To share it through an overlay on Linux, set fallback = \"overlay\""));
@@ -215,31 +223,62 @@ fn build(
         dirs: Some(Dirs {
             unknown: scan.unknown().to_vec(),
             root: donor.root,
-            placement: if can_clone {
-                Placement::Clone
-            } else {
-                Placement::FullCopy
-            },
+            placement: placement(can_clone),
         }),
         local: None,
         missed: Default::default(),
     };
     let ask = || git.detached(&repo.common_dir, tree, &index);
-    let ready = prepare_caches(&job, txn.stage(), &ask)?;
-    crate::interrupt::check()?;
-    install_caches(
-        &job,
-        ready,
-        &repo.common_dir,
+    let target = Anchor::open(tree)?;
+    let mut bring = |job: &CacheJob, stage: &Path| -> Result<()> {
+        let ready = prepare_caches(job, stage, &ask)?;
+        crate::interrupt::check()?;
         // 询问用的是基线自己的索引，主工作区的索引怎么变都与它无关。
-        &index,
-        &Anchor::open(tree)?,
-        &|| true,
-        &ask,
-        &mut report,
-    )?;
+        let git_dir = &repo.common_dir;
+        install_caches(
+            job,
+            ready,
+            git_dir,
+            &index,
+            &target,
+            &|| true,
+            &ask,
+            &mut report,
+        )?;
+        Ok(())
+    };
+    bring(&job, txn.stage())?;
+    let mut missed = job.missed.take();
+    // 来源里没有、现有的一代里有的缓存接着带上：只是这个工作区里没有，不代表以后新建的
+    // 工作区用不着。来源里有却没带进来的不用旧的顶替，留给调用方决定要不要切换。
+    // 当前持有独占锁，读现有的一代是安全的。
+    if let Some(old) = Baseline::current(repo) {
+        let root = old.tree(repo);
+        let unknown: Vec<Unknown> = old
+            .caches
+            .iter()
+            .filter(|c| !missed.contains(c))
+            .map(PathBuf::from)
+            .filter(|rel| root.join(rel).is_dir() && !tree.join(rel).exists())
+            .map(|rel| Unknown { rel, is_dir: true })
+            .collect();
+        if !unknown.is_empty() {
+            let stage = txn.stage().join("kept");
+            std::fs::create_dir(&stage)?;
+            let kept = CacheJob {
+                dirs: Some(Dirs {
+                    unknown,
+                    root,
+                    placement: placement(can_clone),
+                }),
+                missed: Default::default(),
+                ..job
+            };
+            bring(&kept, &stage)?;
+            missed.extend(kept.missed.take());
+        }
+    }
     txn.finish();
-    let missed = job.missed.take();
     let baseline = Baseline {
         format: FORMAT,
         generation: dir
@@ -256,13 +295,19 @@ fn build(
     Ok((baseline, missed))
 }
 
-fn largest_cache(repo: &Repo, trees: &[Worktree], cfg: &Config) -> Option<Donor> {
-    let departing = leaving::departing(repo);
-    trees
-        .iter()
-        .filter(|w| !departing.contains(w))
-        .filter_map(Donor::from_worktree)
-        .max_by_key(|d| donor::cache_score(&d.root, cfg))
+fn placement(can_clone: bool) -> Placement {
+    if can_clone {
+        Placement::Clone
+    } else {
+        Placement::FullCopy
+    }
+}
+
+/// 缓存最多的工作区；正在被移除的不算。
+fn largest_cache(repo: &Repo, trees: &[Worktree], cfg: &Config) -> Option<Selected> {
+    let mut trees: Vec<&Worktree> = trees.iter().filter(|w| !w.bare).collect();
+    trees.sort_by_cached_key(|w| std::cmp::Reverse(donor::cache_score(&w.root, cfg)));
+    trees.into_iter().find_map(|w| Selected::worktree(repo, w))
 }
 
 /// 删除当前基线。仍被叠加挂载引用的旧代会保留到挂载释放之后。
