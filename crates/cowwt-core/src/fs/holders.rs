@@ -4,6 +4,7 @@
 //! 因此另外找出这些进程里可能碰到用户文件的那一部分，见 [`Strangers`]。在沙箱里运行时
 //! 连本用户的进程也可能不许查询，此时一律按无法确认处理。
 
+use crate::sched::{self, Channel};
 use std::collections::HashSet;
 
 type Key = (u64, u64);
@@ -17,8 +18,9 @@ const REGION_FILES: i32 = 22;
 const REGION_ALL: i32 = 8;
 const PROT_WRITE: u32 = 2;
 const FWRITE: u32 = 2;
-/// 同时查询的线程数上限：瓶颈在系统调用上，再多也不会更快。
-const WORKERS: usize = 8;
+/// 写时复制的私有映射：对它的写入只留在那个进程自己的内存里，到不了文件。
+/// 每一页都已经被写过的私有映射，系统报告的值与共享映射相同，仍按能改写文件对待。
+const SM_COW: u32 = 1;
 /// 只为接收变更通知而打开，不能读写，也不妨碍文件被换掉。
 const O_EVTONLY: u32 = 0x8000;
 
@@ -304,10 +306,11 @@ fn mappings(pid: i32, wanted: &HashSet<Key>, found: &mut Found) {
             return;
         }
         let key = (u64::from(info.u32(96)), info.u64(104));
-        // 目前只读、但之后可以改成可写的映射同样能改写文件。
-        let writable = (info.u32(0) | info.u32(4)) & PROT_WRITE != 0;
         if wanted.contains(&key) {
-            found.add(key, writable);
+            // 目前只读、但之后可以改成可写的映射同样能改写文件；私有映射的保护位里
+            // 总带着写入，却改不了文件。
+            let writable = (info.u32(0) | info.u32(4)) & PROT_WRITE != 0;
+            found.add(key, writable && !private(pid, flavor, &info));
         }
         let next = info.u64(80).saturating_add(info.u64(88));
         if next <= at {
@@ -315,6 +318,28 @@ fn mappings(pid: i32, wanted: &HashSet<Key>, found: &mut Found) {
         }
         at = next;
     }
+}
+
+/// `info` 描述的映射是不是写时复制的私有映射。查不出来时按不是处理。
+fn private(pid: i32, flavor: i32, info: &Buffer<REGION_INFO>) -> bool {
+    if flavor == REGION_ALL {
+        return info.u32(60) == SM_COW;
+    }
+    // 只列文件映射的查询不填共享方式，对这一个区域再问一次。
+    let at = info.u64(80);
+    let mut full = Buffer([0u8; REGION_INFO]);
+    // SAFETY: 缓冲区大小与 `struct proc_regionwithpathinfo` 一致。
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            REGION_ALL,
+            at,
+            (&raw mut full).cast(),
+            REGION_INFO as i32,
+        )
+    };
+    let same = full.u64(80) == at && (full.u32(96), full.u64(104)) == (info.u32(96), info.u64(104));
+    n > 0 && same && full.u32(60) == SM_COW
 }
 
 /// 哪些文件仍被打开或映射着。
@@ -391,17 +416,16 @@ pub fn mapped_writable(wanted: &HashSet<Key>) -> (HashSet<Key>, bool) {
 }
 
 /// 对每个进程执行一次 `visit`，汇总结果。进程很多，逐个查询的时间几乎全花在系统调用上，
-/// 因此分给几个线程。枚举途中派生的子进程会继承描述符，重复到不再出现新进程为止。
+/// 因此交给调度器分给几个线程：线程数受配置、单进程上限与跨进程配额约束。
+/// 枚举途中派生的子进程会继承描述符，重复到不再出现新进程为止。
 fn survey(visit: impl Fn(i32, &mut Found, &mut Strangers, u32) + Sync) -> (Found, Strangers) {
     let mut seen = HashSet::new();
     // SAFETY: 不涉及内存。
     let me = unsafe { libc::getuid() };
     let (mut found, mut strangers) = (Found::default(), Strangers::default());
-    let run = |pids: &[i32]| {
+    let one = |pid: i32| {
         let mut out = (Found::default(), Strangers::default());
-        for &pid in pids {
-            visit(pid, &mut out.0, &mut out.1, me);
-        }
+        visit(pid, &mut out.0, &mut out.1, me);
         out
     };
     loop {
@@ -416,35 +440,9 @@ fn survey(visit: impl Fn(i32, &mut Found, &mut Strangers, u32) + Sync) -> (Found
         if fresh.is_empty() {
             return (found, strangers);
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(WORKERS)
-            .min(fresh.len() / 16 + 1);
-        // 轮流分配：相邻的进程号往往属于同一个程序，映射数量相近。
-        let mut shares = vec![Vec::new(); workers];
-        for (i, pid) in fresh.into_iter().enumerate() {
-            shares[i % workers].push(pid);
-        }
-        let parts: Vec<(Found, Strangers)> = if workers == 1 {
-            vec![run(&shares[0])]
-        } else {
-            std::thread::scope(|scope| {
-                let tasks: Vec<_> = shares.iter().map(|s| scope.spawn(|| run(s))).collect();
-                tasks
-                    .into_iter()
-                    .map(|task| {
-                        // 少查了一部分进程，只能当作什么都看不到。
-                        task.join().unwrap_or_else(|_| {
-                            let blind = Strangers {
-                                blind: true,
-                                ..Strangers::default()
-                            };
-                            (Found::default(), blind)
-                        })
-                    })
-                    .collect()
-            })
-        };
+        let parts = sched::map(Channel::Read, fresh.clone(), |pid| Ok(one(pid)))
+            // 调度器只会因为被要求停下而失败；这里的结论关系到文件能不能动，照样查完。
+            .unwrap_or_else(|_| fresh.into_iter().map(one).collect());
         for (part, unknown) in parts {
             found.any.extend(part.any);
             found.writers.extend(part.writers);
@@ -513,6 +511,69 @@ mod tests {
             unsafe { libc::munmap(at, 16384) };
         }
         assert!(mapped_writable(&wanted).0.is_empty());
+    }
+
+    /// 私有映射的保护位里总带着写入，对它的写入却到不了文件：算持有者，不算写入者。
+    #[test]
+    fn private_mappings_cannot_change_the_file() {
+        const LEN: usize = 16384 * 8;
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |n: &str| {
+            let p = tmp.path().join(n);
+            std::fs::write(&p, vec![b'x'; LEN]).unwrap();
+            let m = p.metadata().unwrap();
+            (p, (m.dev(), m.ino()))
+        };
+        let (viewed, v) = make("viewed");
+        let (copied, c) = make("copied");
+        let (shared, s) = make("shared");
+        let map = |path, write: bool, flags| {
+            let file = std::fs::File::options().read(true).write(write).open(path);
+            let prot = libc::PROT_READ | if write { libc::PROT_WRITE } else { 0 };
+            // SAFETY: 映射长度与文件一致，测试结束前解除。
+            let at = unsafe {
+                let fd = file.as_ref().unwrap().as_raw_fd();
+                libc::mmap(std::ptr::null_mut(), LEN, prot, flags, fd, 0)
+            };
+            assert_ne!(at, libc::MAP_FAILED);
+            at
+        };
+        let maps = [
+            map(viewed, false, libc::MAP_PRIVATE),
+            map(copied, true, libc::MAP_PRIVATE),
+            // 只有一个进程在用的共享映射，系统报告的共享方式与私有映射相近，不能混淆。
+            map(shared, true, libc::MAP_SHARED),
+        ];
+        // SAFETY: 第二个映射可写，写入只留在本进程的内存里。
+        unsafe { maps[1].cast::<u8>().write(b'y') };
+        let wanted = HashSet::from([v, c, s]);
+        let held = in_use(&wanted, &HashSet::new());
+        assert_eq!(held.files, wanted);
+        assert_eq!(held.writers, HashSet::from([s]));
+        assert_eq!(mapped_writable(&wanted).0, HashSet::from([s]));
+        for at in maps {
+            // SAFETY: 与上面的映射配对。
+            unsafe { libc::munmap(at, LEN) };
+        }
+    }
+
+    /// 查询用的线程同样受配置与调度器的上限约束。
+    #[test]
+    fn the_survey_obeys_the_thread_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let peak = |jobs| {
+            let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            sched::set_jobs(jobs);
+            survey(|_, _, _, _| {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                now.fetch_sub(1, Ordering::SeqCst);
+            });
+            sched::set_jobs(0);
+            most.into_inner()
+        };
+        assert!((1..=4).contains(&peak(0)));
+        assert_eq!(peak(1), 1);
     }
 
     /// 查询被拒绝与进程已经退出是两回事：前者意味着什么都看不到。

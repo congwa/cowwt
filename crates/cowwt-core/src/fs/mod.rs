@@ -129,6 +129,8 @@ pub fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
         return copy_link(src, dst);
     }
     std::fs::copy(src, dst)?;
+    // 系统的拷贝会把锁定标志一并带过来，带着它连修改时间都设不了。
+    unlock(dst)?;
     if let Ok(mtime) = meta.modified() {
         set_mtime(dst, mtime)?;
     }
@@ -367,5 +369,29 @@ mod tests {
         assert!(is_locked(&FileId::read(&dir.join("inner/link")).unwrap()));
         remove_any(&dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    /// 系统的拷贝会把锁定标志带到副本上；副本是新的，不能带着它。
+    #[test]
+    fn a_copy_of_a_locked_file_is_not_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::write(&src, "x").unwrap();
+        let flags = |how: &str| {
+            let done = std::process::Command::new("/usr/bin/chflags")
+                .arg(how)
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(done.success());
+        };
+        flags("uchg");
+        let copied = copy_file(&src, &dst);
+        let locked = FileId::read(&dst).map(|id| is_locked(&id));
+        flags("nouchg");
+        let _ = unlock(&dst);
+        copied.unwrap();
+        assert!(!locked.unwrap());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"x");
     }
 }

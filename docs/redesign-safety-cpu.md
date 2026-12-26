@@ -371,7 +371,7 @@ Linux 与 Windows 原地去重不换 inode，不需要这一步。
 - `bulk.rs`：批量扫描；`tree.rs` 的 `scan_tree` 改用它。
 - `rename.rs`：不覆盖改名、交换；`anchor.rs`：打开着的目录，装入与执行 hook 都相对它进行。
 - `meta.rs`：扩展属性、ACL、标志、创建时间的复制与核对。
-- `holders.rs`（macOS）：一次性枚举本用户进程的句柄与内存映射，并找出查不到、却可能持有用户文件的进程。
+- `holders.rs`（macOS）：一次性枚举本用户进程的句柄与内存映射，并找出查不到、却可能持有用户文件的进程。枚举经调度器分给工作线程，同样受 `jobs`、单进程上限与跨进程配额约束；写时复制的私有映射算持有者，不算写入者。
 - 克隆接口增加“从已打开的句柄克隆”；`clone_tree`、`copy_tree` 只写暂存区，删除其中的失败清理。
 
 **`cowwt-core/src/evidence/`**

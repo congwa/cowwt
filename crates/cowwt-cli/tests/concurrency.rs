@@ -1296,9 +1296,28 @@ fn a_reader_of_the_replacement_is_not_a_conflict() {
     // 在检查之后打开，交换照常进行；之后发现它被打开着，于是换回。
     let old = std::fs::File::open(&path).unwrap();
     let run = run.until("compact.swapped");
-    // 此刻路径上是替换品。
+    // 此刻路径上是替换品。git、clangd 这类程序读文件时用的是只读的私有映射，
+    // 它的保护位里带着写入，却改不了文件。
     let replacement = std::fs::File::open(&path).unwrap();
+    let view = {
+        use std::os::fd::AsRawFd;
+        let fd = replacement.as_raw_fd();
+        // SAFETY: 长度不超过文件大小，测试结束前解除。
+        unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        }
+    };
+    assert_ne!(view, libc::MAP_FAILED);
     let out = run.resume();
+    // SAFETY: 与上面的映射配对。
+    unsafe { libc::munmap(view, 4096) };
     assert_eq!(out.status.code(), Some(0), "{}", log(&out));
     assert!(!log(&out).contains("冲突"), "{}", log(&out));
     assert!(text(&out.stdout).contains("使用中 1 个"), "{}", log(&out));

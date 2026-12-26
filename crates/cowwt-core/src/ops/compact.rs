@@ -126,7 +126,7 @@ fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, DonorScan)> {
         )
     })?;
     // 读不了的目录只是没法去重，不妨碍其余文件。
-    let scan = tracked::scan_readable(&repo.git, &donor, repo.hash, &repo.state_dir())?;
+    let scan = tracked::scan_readable(&repo.git, &donor, repo.hash, None, &repo.state_dir())?;
     Ok((donor, scan))
 }
 

@@ -554,7 +554,8 @@ impl Work<'_> {
             );
             let scan = selected.as_ref().and_then(|sel| {
                 let state = self.repo.state_dir();
-                tracked::scan(&self.repo.git, &sel.donor, self.repo.hash, None, &state).ok()
+                tracked::scan_readable(&self.repo.git, &sel.donor, self.repo.hash, None, &state)
+                    .ok()
             });
             let caches = self.caches(
                 selected.as_ref().zip(scan.as_ref()),
@@ -646,7 +647,7 @@ impl Work<'_> {
         let selected = donor::select(repo, self.trees, commit, dst, self.cfg, warm);
         let mut scan = None;
         if let Some(sel) = &selected {
-            match tracked::scan(
+            match tracked::scan_readable(
                 &repo.git,
                 &sel.donor,
                 repo.hash,

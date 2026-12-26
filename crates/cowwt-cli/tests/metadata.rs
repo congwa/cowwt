@@ -289,3 +289,102 @@ fn locked_folders_and_links_do_not_lock_a_new_worktree() {
     assert!(!said.contains("未能"), "{said}");
     assert_eq!(stray(), 0);
 }
+
+/// 源里有读不了的已跟踪目录时，只有它自己交给 git 写出，`.env` 与缓存照常带入。
+#[cfg(unix)]
+#[test]
+fn an_unreadable_source_directory_does_not_cost_the_caches() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    if !sb.supports_cow() || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/pkg/index.js"), &"x".repeat(9000));
+    write(&repo.join(".env"), "SECRET=1\n");
+    let dir = repo.join("src/m1");
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    std::fs::set_permissions(&dir, mode(0o000)).unwrap();
+    let wt = sb.root.join("wt");
+    let out = sb.git(&repo, &["worktree", "add", "-b", "w", wt.to_str().unwrap()]);
+    std::fs::set_permissions(&dir, mode(0o755)).unwrap();
+    let said = text(&ok(&out).stdout) + &text(&out.stderr);
+    assert!(!said.contains("警告"), "{said}");
+    assert_eq!(sb.status(&wt), "");
+    assert_eq!(read(&wt.join(".env")), "SECRET=1\n");
+    assert!(wt.join("node_modules/pkg/index.js").exists());
+    // 读得了的目录照常克隆，读不了的那个由 git 写出，内容同样正确。
+    assert!(sb.cloned(&repo.join("src/m2/f2.txt"), &wt.join("src/m2/f2.txt")));
+    assert_eq!(
+        read(&wt.join("src/m1/f1.txt")),
+        read(&repo.join("src/m1/f1.txt"))
+    );
+}
+
+/// 文件系统不区分文件名的大小写与 Unicode 规范化形式：磁盘上的写法与索引不同的文件，
+/// git 照常认为已跟踪，新建与去重也要照常共享，新工作区里用索引里的名字。
+#[cfg(target_os = "macos")]
+#[test]
+fn names_spelled_differently_on_disk_are_still_shared() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    // “é” 的分解形式：e 加组合用的重音符。索引里记的是合成形式。
+    let (split, joined) = ("cafe\u{301}", "caf\u{e9}");
+    let body = "accent\n".repeat(2000);
+    write(&repo.join(split).join("re\u{301}sume\u{301}.txt"), &body);
+    sb.commit(&repo, "accents");
+    let tracked = text(&ok(&sb.native(&repo, &["ls-files", "-z", "--", joined])).stdout);
+    if tracked.is_empty() {
+        // 这里的 git 没有按合成形式记录，无从构造这种差别。
+        return;
+    }
+    // 只改大小写：目录和文件各一个。
+    for (from, to) in [("src/m1/f1.txt", "src/m1/F1.TXT"), ("src/m2", "src/M2")] {
+        let tmp = repo.join(format!("{from}.tmp"));
+        std::fs::rename(repo.join(from), &tmp).unwrap();
+        std::fs::rename(&tmp, repo.join(to)).unwrap();
+    }
+    if !sb.status(&repo).is_empty() {
+        // 区分大小写的卷上这是真的改名。
+        return;
+    }
+    settle();
+    let names = |dir: &Path| -> Vec<Vec<u8>> {
+        let mut all: Vec<Vec<u8>> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+            .collect();
+        all.sort();
+        all
+    };
+    let check = |wt: &Path| {
+        assert_eq!(sb.status(wt), "");
+        let accent = format!("{joined}/r\u{e9}sum\u{e9}.txt");
+        for rel in ["src/m1/f1.txt", "src/m2/f2.txt", "src/m3/f3.txt", &accent] {
+            assert!(sb.cloned(&repo.join(rel), &wt.join(rel)), "{rel}");
+        }
+        // 新工作区里是索引里的写法。
+        assert!(names(wt).contains(&OsStr::new(joined).as_bytes().to_vec()));
+        assert!(names(&wt.join("src")).contains(&b"m2".to_vec()));
+        assert!(names(&wt.join("src/m1")).contains(&b"f1.txt".to_vec()));
+    };
+    let wt = sb.root.join("wt");
+    ok(&sb.git(&repo, &["worktree", "add", "-b", "w", wt.to_str().unwrap()]));
+    check(&wt);
+    // 由原生 git 建出来的工作区，去重时同样能配上对。
+    let plain = sb.root.join("plain");
+    ok(&sb.native(
+        &repo,
+        &["worktree", "add", "-b", "p", plain.to_str().unwrap()],
+    ));
+    settle();
+    let out = sb.cowwt(&repo, &["compact", "--fast", plain.to_str().unwrap()]);
+    let said = text(&ok(&out).stdout);
+    assert!(said.contains("新共享 41 个文件"), "{said}");
+    check(&plain);
+}

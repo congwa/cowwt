@@ -112,7 +112,7 @@ fn build(
         bail!(pick("该卷不支持写时复制，热基线会占用完整空间；如需在 Linux 上叠加共享，请设置 fallback = \"overlay\"", "this volume does not support copy-on-write, so a warm baseline would take up its full size. To share it through an overlay on Linux, set fallback = \"overlay\""));
     }
 
-    let mut scan = tracked::scan(git, &donor, repo.hash, Some(commit), &repo.state_dir())?;
+    let mut scan = tracked::scan_readable(git, &donor, repo.hash, Some(commit), &repo.state_dir())?;
     let txn = Txn::beside(repo, tree)?;
     // 基线不是工作区，属性文件的相对路径以来源工作区为准。
     let home = canonical(&donor.root);

@@ -95,7 +95,8 @@ pub fn sources(
     here: Option<&Path>,
     selected: Option<(&Donor, &[Unknown])>,
 ) -> Result<(Option<Dirs>, Option<Local>)> {
-    let scan = |d: &Donor| tracked::scan(&repo.git, d, repo.hash, None, &repo.state_dir());
+    // 读不了的目录只影响它自己，不妨碍带入别处的缓存。
+    let scan = |d: &Donor| tracked::scan_readable(&repo.git, d, repo.hash, None, &repo.state_dir());
     let dirs = match selected {
         Some((donor, unknown)) => Some(Dirs {
             root: donor.root.clone(),

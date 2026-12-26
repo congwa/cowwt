@@ -53,7 +53,7 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
     let selected = donor::select(&repo, &trees, &head, &dst, &cfg, true);
     let scan = selected
         .as_ref()
-        .map(|sel| tracked::scan(git, &sel.donor, repo.hash, None, &repo.state_dir()))
+        .map(|sel| tracked::scan_readable(git, &sel.donor, repo.hash, None, &repo.state_dir()))
         .transpose()?;
     let from = selected.as_ref().zip(scan.as_ref());
     let from = from.map(|(sel, scan)| (&sel.donor, scan.unknown()));

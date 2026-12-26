@@ -19,6 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 内容会影响其他文件检出结果的文件。
 const RULE_FILES: [&str; 2] = [".gitattributes", ".lfsconfig"];
+/// 文件系统通常不区分文件名的大小写与 Unicode 规范化形式的平台。
+const RENAMES: bool = cfg!(target_os = "macos");
+
 /// 只有支持目录级克隆的平台才值得把整目录合并成一次操作。
 const MERGE_DIRS: bool = cfg!(target_os = "macos");
 
@@ -90,6 +93,9 @@ struct Folder {
     exact: bool,
     /// 目录本身带有锁定标志：整个克隆会把标志带过去。
     locked: bool,
+    /// 有条目在磁盘上的名字与索引里的写法不同（大小写或 Unicode 规范化形式），
+    /// 这里一律用索引里的名字。
+    renamed: bool,
     unknown: Vec<Unknown>,
     /// 这个目录读不了的原因；其中的内容不在清单里。
     unreadable: Option<String>,
@@ -189,15 +195,16 @@ pub fn scan(
     scan_with(git, donor, hash, target, scratch, false)
 }
 
-/// 同 [`scan`]，但读不了的目录只记入 [`DonorScan::unreadable`]，其余照常列出。
-/// 用于只挑选文件、不需要完整清单的场合。
+/// 同 [`scan`]，但读不了的目录只记入 [`DonorScan::unreadable`]，其余照常列出：
+/// 那里的文件不会被采用，由 git 写出。
 pub fn scan_readable(
     git: &Git,
     donor: &Donor,
     hash: HashKind,
+    target: Option<&str>,
     scratch: &Path,
 ) -> Result<DonorScan> {
-    scan_with(git, donor, hash, None, scratch, true)
+    scan_with(git, donor, hash, target, scratch, true)
 }
 
 fn scan_with(
@@ -363,6 +370,7 @@ fn visit<'a>(
         present: Vec::new(),
         exact: true,
         locked,
+        renamed: false,
         unknown: Vec::new(),
         unreadable: None,
     };
@@ -379,11 +387,15 @@ fn visit<'a>(
             return Err(e).with_context(|| tr!("无法读取 {}", "cannot read {}", at.display()))
         }
     };
+    // 索引里已经对上的名字，以及磁盘上对不上任何名字的条目。
+    let mut matched: Vec<&OsStr> = Vec::new();
+    let mut strays = Vec::new();
     for item in found {
         let is_dir = item.id.kind == Kind::Dir;
         if out.rel.as_os_str().is_empty() && item.name == ".git" {
             out.exact = false;
-        } else if let Some(&entry) = dir.files.get(&item.name) {
+        } else if let Some((name, &entry)) = dir.files.get_key_value(&item.name) {
+            matched.push(name);
             if index.entries[entry].is_plain(item.id.kind) {
                 out.present.push(Present {
                     entry,
@@ -392,19 +404,57 @@ fn visit<'a>(
                     stream: item.stream,
                 });
             }
-        } else if let Some(sub) = dir.dirs.get(&item.name).filter(|_| is_dir) {
+        } else if let Some((name, sub)) = dir.dirs.get_key_value(&item.name).filter(|_| is_dir) {
+            matched.push(name);
             below.push((
                 out.rel.join(&item.name),
                 sub,
                 crate::fs::is_locked(&item.id),
             ));
         } else {
-            out.exact = false;
-            out.unknown.push(Unknown {
-                rel: out.rel.join(&item.name),
-                is_dir,
-            });
+            strays.push(item);
         }
+    }
+    if RENAMES && !strays.is_empty() && matched.len() < dir.files.len() + dir.dirs.len() {
+        // 文件系统不区分大小写和 Unicode 规范化形式，git 照常认为这些文件已跟踪，
+        // 磁盘上的名字却可能是另一种写法。是不是同一个文件由文件系统说了算：
+        // 用索引里的名字去问，得到的若是某个对不上名字的条目，就是它。
+        let matched: HashSet<&OsStr> = matched.into_iter().collect();
+        let missing = dir.files.keys().chain(dir.dirs.keys());
+        for name in missing.filter(|n| !matched.contains(n.as_os_str())) {
+            let Ok(id) = FileId::read(&at.join(name)) else {
+                continue;
+            };
+            let Some(i) = strays.iter().position(|s| s.id.same_object(&id)) else {
+                continue;
+            };
+            let item = &strays[i];
+            if let Some(&entry) = dir.files.get(name) {
+                if index.entries[entry].is_plain(item.id.kind) {
+                    out.present.push(Present {
+                        entry,
+                        name: name.clone(),
+                        id: item.id,
+                        stream: item.stream,
+                    });
+                }
+            } else if let Some(sub) = dir.dirs.get(name).filter(|_| item.id.kind == Kind::Dir) {
+                below.push((out.rel.join(name), sub, crate::fs::is_locked(&item.id)));
+            } else {
+                continue;
+            }
+            strays.swap_remove(i);
+            // 整个克隆会把磁盘上的写法带过去。
+            out.renamed = true;
+            out.exact = false;
+        }
+    }
+    for item in strays {
+        out.exact = false;
+        out.unknown.push(Unknown {
+            rel: out.rel.join(&item.name),
+            is_dir: item.id.kind == Kind::Dir,
+        });
     }
     out.exact &= out.present.len() == dir.files.len() && below.len() == dir.dirs.len();
     Ok((out, below))
@@ -787,10 +837,22 @@ fn still_the_same(
     donor: &Path,
 ) -> Result<HashSet<usize>> {
     let kept = sched::map(Channel::Read, scan.folders.iter().collect(), |f| {
+        // 没有可采用的文件的目录（包括读不了的）不必再看。
+        if !f.present.iter().any(|p| trusted.contains(&p.entry)) {
+            return Ok(Vec::new());
+        }
         let now = identities(&donor.join(&f.rel))?;
         Ok(f.present
             .iter()
-            .filter(|p| trusted.contains(&p.entry) && now.get(&p.name) == Some(&p.id))
+            .filter(|p| trusted.contains(&p.entry))
+            .filter(|p| match now.get(&p.name) {
+                Some(id) => *id == p.id,
+                // 磁盘上是另一种写法，列目录时对不上名字。
+                None if f.renamed => {
+                    FileId::read(&donor.join(&f.rel).join(&p.name)).is_ok_and(|id| id == p.id)
+                }
+                None => false,
+            })
             .map(|p| p.entry)
             .collect::<Vec<_>>())
     })?;

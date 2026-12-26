@@ -46,10 +46,13 @@
 - macOS 上 `compact` 不再短暂换走已经被别的程序打开的文件；出现两个版本时的提示不再说留在原处的是较新的那个。
 - macOS 上源文件正被别的程序经内存映射改写时，新工作区里不再出现内容不符却显示干净的文件。
 - macOS 上源文件或缓存里有带“已锁定”标志的文件、文件夹或链接时，新建工作区不再失败并留下删不掉的目录，副本不带这个标志，新工作区和热基线的旧版本都能正常删除；带这个标志的 `.env` 等单个文件也能带入；收尾失败的提示指向真正留有内容的目录。
+- macOS 上新工作区在另一个卷上时，带“已锁定”标志的 `.env` 等文件同样能带入，副本不带这个标志。
 - 有读不了的目录时（已跟踪的或缓存里的），`compact` 只跳过并列出该目录，不再让整个工作区乃至全部工作区失败。
-- macOS 上换下来的副本只是被别的程序只读打开着时，`compact` 不再报告出现两个版本。
+- 主工作区里有读不了的已跟踪目录时，新建工作区只把该目录交给 git 写出，其余文件照常克隆，`.env` 与缓存照常带入。
+- macOS 上文件名在磁盘上的写法与 git 记录的不同时（重音字母等以分解形式存盘，或只改过大小写），这些文件新建时照常克隆，`compact` 照常共享，不再永远得不到共享。
+- macOS 上换下来的副本只是被别的程序只读打开着，或以改不了文件的私有方式映射着时，`compact` 不再报告出现两个版本。
 - 在不允许查询其他进程的沙箱里，不再收尾被强制终止的去重并把整批相同的副本放进保留区；回到不受限制的环境后照常收尾。
-- macOS 上查询其他进程改为多线程进行，新建工作区与 `compact` 每批为此花的时间约为原来的三分之一。
+- macOS 上新建工作区与 `compact --fast` 查询其他进程改为多线程进行，为此花的时间不到原来的一半；这些线程与其他工作线程一样受 `jobs`、单进程上限与全机合计上限约束。
 - 缓存目录在另一个卷上时，`compact` 把其中的文件计入“不支持”，不再逐个报错并以 1 退出。
 - 创建过程在占用新工作区索引的瞬间被强制终止时，不再留下空的 `index.lock`。
 - 建立热基线期间主工作区的索引发生变化时，缓存不再被漏掉。
@@ -84,6 +87,11 @@
 - `local_from = "current"` finds the right source when plain git run inside a worktree, or Cursor, triggers the hook.
 - Worktrees match plain git when the source has a staged but uncommitted `.gitattributes`, or when `core.symlinks` is off.
 - `cowwt recover restore` no longer loses the content of a directory it cannot read.
+- On macOS, a locked `.env` is also brought along when the new worktree is on another volume, and the copy is not locked.
+- When the main worktree has a tracked directory that cannot be read, only that directory is left to git; the other files are still cloned, and `.env` and caches are still brought along.
+- On macOS, files whose names are spelled differently on disk than in git (accented letters stored in decomposed form, or a change of case only) are cloned and shared like any other file.
+- On macOS, `compact` no longer reports two versions when the replaced copy is only mapped privately by another program, which cannot change the file.
+- On macOS, the threads that look at other processes obey `jobs`, the per-process limit and the machine-wide limit like all other worker threads.
 - Worktrees created after changing line-ending settings or filters match plain git, also when `core.attributesFile` is a relative path.
 - Moving a new worktree away while it is being created no longer affects uncommitted changes in the main worktree, or another worktree created at the same path.
 - Files left by an interrupted operation are no longer cleaned up when they or its journal cannot be read because of permissions or I/O errors, and the unreadable file is named; fix the permissions to get them back.
