@@ -39,6 +39,7 @@ pub use imp::share_range;
 pub use anchor::Anchor;
 pub use extent::{extents, first_extent};
 pub use id::FileId;
+pub use rename::installs_exclusively;
 pub use rename::rename_new;
 #[cfg(target_os = "macos")]
 pub use rename::swap;

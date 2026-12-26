@@ -18,7 +18,12 @@ pub struct Sandbox {
 impl Sandbox {
     /// 临时目录默认在系统卷；`COWWT_TEST_DIR` 可指定到 Btrfs、XFS、Dev Drive 等待测卷。
     pub fn new() -> Self {
-        let tmp = match std::env::var_os("COWWT_TEST_DIR") {
+        Self::within(std::env::var_os("COWWT_TEST_DIR").map(PathBuf::from))
+    }
+
+    /// 在 `dir` 里建立；`None` 时用系统的临时目录。
+    pub fn within(dir: Option<PathBuf>) -> Self {
+        let tmp = match dir {
             Some(dir) => tempfile::tempdir_in(dir).unwrap(),
             None => tempfile::tempdir().unwrap(),
         };

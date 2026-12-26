@@ -1,6 +1,7 @@
 //! macOS：找出哪些文件还能被某个进程改写。
 //!
-//! 只看得到本用户的进程；其他用户与 root 的进程需要特权才能查询。
+//! 只看得到本用户的进程；其他用户与 root 的进程需要特权才能查询。查不到不等于没有持有，
+//! 因此另外找出这些进程里可能碰到用户文件的那一部分，见 [`Strangers`]。
 
 use std::collections::HashSet;
 
@@ -50,14 +51,119 @@ fn pids() -> Vec<i32> {
     }
 }
 
-fn open_files(pid: i32, own: &HashSet<i32>, wanted: &HashSet<Key>, held: &mut HashSet<Key>) {
+/// 进程的属主、父进程与标志；进程已经退出时为 `None`。任何用户的进程都能查询。
+fn brief(pid: i32) -> Option<libc::proc_bsdshortinfo> {
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+    // SAFETY: 结构体是纯数据，零值合法；大小如实传入。
+    unsafe {
+        let mut out: libc::proc_bsdshortinfo = std::mem::zeroed();
+        let n = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut out).cast(),
+            size,
+        );
+        (n == size).then_some(out)
+    }
+}
+
+/// 有控制终端。
+const HAS_TERMINAL: u32 = 0x40;
+/// 系统为每个终端窗口启动的登录程序。它以 root 身份运行，只守着终端，不打开用户的文件。
+const LOGIN: &[u8] = b"/usr/bin/login";
+/// 普通用户的编号从这里开始，更小的是系统服务的账号。
+const FIRST_USER: u32 = 500;
+
+/// 进程的程序路径；查不到时为空。
+fn program(pid: i32) -> Vec<u8> {
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: 缓冲区长度如实传入。
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    buf.truncate(usize::try_from(n).unwrap_or(0));
+    buf
+}
+/// 向上查找祖先进程的层数。
+const MAX_ANCESTORS: usize = 32;
+
+/// 无法查询、却可能持有用户文件的进程。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Strangers {
+    /// 由本用户启动、以其他身份运行的进程（例如 `sudo`）：有控制终端，或祖先里有本用户的进程。
+    /// 它们可能打开着任何文件。
+    pub near: Vec<i32>,
+    /// 还有其他普通用户的进程，它们只能改写权限允许别人写入的文件。
+    /// 系统服务（root 与各个服务账号的后台进程）不算：否则任何时候都无法去重。
+    pub others: bool,
+}
+
+impl Strangers {
+    /// 无法排除有进程还能改写权限位为 `mode` 的文件。
+    pub fn may_hold(&self, mode: u32) -> bool {
+        !self.near.is_empty() || (self.others && mode & 0o022 != 0)
+    }
+
+    fn note(&mut self, pid: i32, me: u32) {
+        let Some(info) = brief(pid) else {
+            return;
+        };
+        // 本用户的进程查不到，是因为它正在退出。
+        if info.pbsi_uid == me || program(pid) == LOGIN {
+            return;
+        }
+        let mut near = info.pbsi_flags & HAS_TERMINAL != 0;
+        let mut parent = info.pbsi_ppid;
+        for _ in 0..MAX_ANCESTORS {
+            if near || parent <= 1 {
+                break;
+            }
+            let Some(above) = i32::try_from(parent).ok().and_then(brief) else {
+                break;
+            };
+            near = above.pbsi_uid == me;
+            parent = above.pbsi_ppid;
+        }
+        if near {
+            self.near.push(pid);
+        } else if info.pbsi_uid >= FIRST_USER {
+            self.others = true;
+        }
+    }
+}
+
+/// 此刻无法查询的进程。
+pub fn strangers() -> Strangers {
+    let mut out = Strangers::default();
+    // SAFETY: 不涉及内存。
+    let me = unsafe { libc::getuid() };
+    for pid in pids() {
+        if pid > 0 && !can_list(pid) {
+            out.note(pid, me);
+        }
+    }
+    out
+}
+
+fn can_list(pid: i32) -> bool {
+    let mut fds = [[0u32; 2]; 1];
+    // SAFETY: 缓冲区长度如实传入。
+    unsafe { libc::proc_pidinfo(pid, PIDLISTFDS, 0, fds.as_mut_ptr().cast(), 8) > 0 }
+}
+
+/// 查不到时返回 `false`。
+fn open_files(
+    pid: i32,
+    own: &HashSet<i32>,
+    wanted: &HashSet<Key>,
+    held: &mut HashSet<Key>,
+) -> bool {
     let mut fds = vec![[0u32; 2]; 256];
     let count = loop {
         let bytes = (fds.len() * 8) as i32;
         // SAFETY: 缓冲区长度如实传入。
         let n = unsafe { libc::proc_pidinfo(pid, PIDLISTFDS, 0, fds.as_mut_ptr().cast(), bytes) };
         if n <= 0 {
-            return;
+            return false;
         }
         let n = n as usize / 8;
         if n < fds.len() {
@@ -86,6 +192,7 @@ fn open_files(pid: i32, own: &HashSet<i32>, wanted: &HashSet<Key>, held: &mut Ha
             held.insert(key);
         }
     }
+    true
 }
 
 fn mappings(pid: i32, wanted: &HashSet<Key>, held: &mut HashSet<Key>) {
@@ -118,24 +225,44 @@ fn mappings(pid: i32, wanted: &HashSet<Key>, held: &mut HashSet<Key>) {
     }
 }
 
-/// `wanted` 中仍可能被改写的文件，以（设备号, inode）表示。`own` 是本进程自己打开的描述符。
+/// 哪些文件仍可能被改写。
+#[derive(Debug, Default)]
+pub struct Held {
+    /// 查到有进程持有的文件，以（设备号, inode）表示。
+    files: HashSet<Key>,
+    strangers: Strangers,
+}
+
+impl Held {
+    pub fn contains(&self, id: &super::FileId) -> bool {
+        self.files.contains(&(id.dev, id.ino.0)) || self.strangers.may_hold(id.mode)
+    }
+}
+
+/// `wanted` 中仍可能被改写的文件。`own` 是本进程自己打开的描述符。
 ///
-/// 调用前这些文件必须已经离开原来的路径：此后不会再有新的持有者，没查到就是确定没有。
-pub fn writable(wanted: &HashSet<Key>, own: &HashSet<i32>) -> HashSet<Key> {
-    let mut held = HashSet::new();
+/// 调用前这些文件必须已经离开原来的路径：此后不会再有新的持有者。能查询的进程里没查到
+/// 就是确定没有；查不到的进程按 [`Strangers`] 保守处理。
+pub fn writable(wanted: &HashSet<Key>, own: &HashSet<i32>) -> Held {
+    let mut held = Held::default();
     let mut seen = HashSet::new();
     if wanted.is_empty() {
         return held;
     }
+    // SAFETY: 不涉及内存。
+    let me = unsafe { libc::getuid() };
     // 枚举途中派生的子进程会继承描述符，重复到不再出现新进程为止。
     loop {
         let fresh: Vec<i32> = pids().into_iter().filter(|p| seen.insert(*p)).collect();
         if fresh.is_empty() {
             return held;
         }
-        for pid in fresh {
-            open_files(pid, own, wanted, &mut held);
-            mappings(pid, wanted, &mut held);
+        for pid in fresh.into_iter().filter(|p| *p > 0) {
+            if open_files(pid, own, wanted, &mut held.files) {
+                mappings(pid, wanted, &mut held.files);
+            } else {
+                held.strangers.note(pid, me);
+            }
         }
     }
 }
@@ -169,10 +296,45 @@ mod tests {
             libc::mmap(std::ptr::null_mut(), 16384, 3, libc::MAP_SHARED, fd, 0)
         };
         drop(file);
-        assert_eq!(writable(&wanted, &HashSet::new()), HashSet::from([w, m]));
+        assert_eq!(
+            writable(&wanted, &HashSet::new()).files,
+            HashSet::from([w, m])
+        );
         let own = HashSet::from([writing.as_raw_fd()]);
-        assert_eq!(writable(&wanted, &own), HashSet::from([m]));
+        assert_eq!(writable(&wanted, &own).files, HashSet::from([m]));
         // SAFETY: 与上面的映射配对。
         unsafe { libc::munmap(map, 16384) };
+    }
+
+    /// 系统自己的后台进程查不到，但不算在内，否则任何时候都无法去重。
+    #[test]
+    fn system_daemons_are_not_strangers() {
+        assert!(!can_list(1), "launchd 属于 root");
+        let info = brief(1).unwrap();
+        assert_eq!((info.pbsi_uid, info.pbsi_ppid), (0, 0));
+        let mut found = Strangers::default();
+        // SAFETY: 不涉及内存。
+        found.note(1, unsafe { libc::getuid() });
+        assert_eq!(found, Strangers::default());
+        // 打开着终端窗口、有别的系统账号的进程在运行，都不妨碍去重。
+        let now = strangers();
+        assert!(now
+            .near
+            .iter()
+            .all(|pid| *pid != 1 && program(*pid) != LOGIN));
+        // 换一个用户来看，本进程就是查不到的普通用户进程。
+        let me = std::process::id() as i32;
+        found.note(me, u32::MAX);
+        assert!(found.others || found.near == [me]);
+        assert!(Strangers {
+            near: vec![7],
+            others: false
+        }
+        .may_hold(0o600));
+        let others = Strangers {
+            near: vec![],
+            others: true,
+        };
+        assert!(others.may_hold(0o664) && !others.may_hold(0o644));
     }
 }

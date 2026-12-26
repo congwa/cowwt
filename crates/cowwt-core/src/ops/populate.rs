@@ -255,14 +255,20 @@ struct Judged {
 }
 
 impl Judged {
-    fn new(job: &CacheJob, ask: Ask, git_dir: &Path, names: &[String]) -> Result<Self> {
+    fn new(
+        job: &CacheJob,
+        ask: Ask,
+        git_dir: &Path,
+        index: &Path,
+        names: &[String],
+    ) -> Result<Self> {
         let common = &job.repo.common_dir;
         let mut files: BTreeSet<PathBuf> = [
             common.join("info/exclude"),
             common.join("config"),
             git_dir.join("config.worktree"),
             // 已被跟踪的文件不算被忽略。
-            git_dir.join("index"),
+            index.to_path_buf(),
         ]
         .into();
         for name in names {
@@ -415,11 +421,14 @@ pub fn prepare_caches(job: &CacheJob, stage: &Path, ask: Ask) -> Result<Vec<Read
 /// 不能再撤回。`intact` 判断目标是否仍是原处的那个工作区，一旦不是就停下，返回 `false`。
 ///
 /// 每一项都在装入的前一刻，按目标里此刻的规则文件确认仍被忽略：用户随时可能改动它们，
-/// 或者切换到别的提交。`git_dir` 是目标私有的 git 目录，`ask` 处在目标的上下文里。
+/// 或者切换到别的提交。`git_dir` 是目标私有的 git 目录，`index` 是 `ask` 使用的索引，
+/// `ask` 处在目标的上下文里。
+#[allow(clippy::too_many_arguments)]
 pub fn install_caches(
     job: &CacheJob,
     ready: Vec<Ready>,
     git_dir: &Path,
+    index: &Path,
     target: &Anchor,
     intact: &dyn Fn() -> bool,
     ask: Ask,
@@ -446,7 +455,7 @@ pub fn install_caches(
                     "the ignore rules keep changing"
                 )))
             } else {
-                Judged::new(job, ask, git_dir, &names)
+                Judged::new(job, ask, git_dir, index, &names)
             };
             match asked {
                 Ok(new) => judged = Some(new),

@@ -17,7 +17,7 @@ use super::populate::{
 use super::rollback::{Placed, Rollback};
 use crate::config::{Config, Mode, Verify};
 use crate::evidence::Rules;
-use crate::fs::{canonical, unique_sibling, Anchor, Stat};
+use crate::fs::{canonical, installs_exclusively, unique_sibling, Anchor, Stat};
 use crate::git::args::AddArgs;
 use crate::git::cmd::{capture, exit_code, speaks_english};
 use crate::git::donor::{self, checkout_config_in, Selected};
@@ -71,6 +71,16 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
         return Ok(Outcome::PassThrough);
     }
 
+    // 这样的卷上既不能不覆盖地装入文件，也分不清哪些文件是系统自己添上的，交给 git。
+    let dst = git.effective_cwd()?.join(&parsed.path);
+    if !installs_exclusively(&dst) || !installs_exclusively(&repo.common_dir) {
+        ui::detail(pick(
+            "所在的卷不支持不覆盖的改名，由 git 正常检出",
+            "this volume cannot rename without overwriting, so git checks out normally",
+        ));
+        return Ok(Outcome::PassThrough);
+    }
+
     let started = Instant::now();
     interrupt::install();
     sched::set_jobs(cfg.jobs);
@@ -85,7 +95,6 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
         }
     };
     txn::tidy(&repo);
-    let dst = git.effective_cwd()?.join(&parsed.path);
     let rollback = Rollback {
         repo: &repo,
         keep_dir: dst.is_dir(),
@@ -614,6 +623,7 @@ impl Work<'_> {
             &job,
             ready,
             git_dir,
+            &index,
             &self.dir,
             // 切换到别的提交之后，忽略规则也不再是核对过的那一份。
             &|| self.intact() && self.mine.same_head(self.repo).is_ok_and(|same| same),

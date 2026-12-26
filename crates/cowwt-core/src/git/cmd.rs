@@ -214,9 +214,13 @@ pub fn random_marker() -> String {
     format!("cowwt-{:016x}{:016x}", random(), random())
 }
 
-/// `git cat-file --batch` 的查询能否表达这个路径：查询以换行分隔，开头的空白会被略去。
+/// `git cat-file --batch` 的查询能否表达这个路径：查询以换行分隔，开头的空白会被略去，
+/// 行尾的回车也会被当作换行的一部分去掉。
 pub fn fits_batch(path: &[u8]) -> bool {
-    !path.contains(&b'\n') && !path.starts_with(b" ") && !path.starts_with(b"\t")
+    !path.contains(&b'\n')
+        && !path.starts_with(b" ")
+        && !path.starts_with(b"\t")
+        && !path.ends_with(b"\r")
 }
 
 /// git 在各个平台上都用 `/` 分隔路径，过滤器与 hook 会原样看到环境变量里的写法。

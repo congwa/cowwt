@@ -150,7 +150,8 @@ pub fn check(
 
 /// 让 git 给出转换后的内容，再与磁盘比较。
 ///
-/// 头部报告的是转换前的长度，不能用来切分输出，因此在每条头部放入随机标记。
+/// 头部报告的是转换前的长度，不能用来切分输出，因此在每条头部放入随机标记；标记后面
+/// 跟着对象 ID，据此认出每一段属于哪个文件：缺失的对象没有带标记的头部。
 fn check_converted(
     root: &Path,
     workspace: &Workspace,
@@ -164,9 +165,10 @@ fn check_converted(
         .copied()
         .filter(|&i| fits_batch(&items[i].path))
         .collect();
+    let names: Vec<String> = list.iter().map(|&i| hex(&items[i].oid)).collect();
     let mut input = Vec::new();
-    for &i in &list {
-        input.extend_from_slice(hex(&items[i].oid).as_bytes());
+    for (&i, name) in list.iter().zip(&names) {
+        input.extend_from_slice(name.as_bytes());
         input.push(b' ');
         input.extend_from_slice(&items[i].path);
         input.push(b'\n');
@@ -174,7 +176,7 @@ fn check_converted(
     let mut child = workspace
         .git()?
         .args(["cat-file", "--filters"])
-        .arg(format!("--batch={marker}"))
+        .arg(format!("--batch={marker} %(objectname)"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -182,13 +184,16 @@ fn check_converted(
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     let writer = std::thread::spawn(move || stdin.write_all(&input));
+    // 每个查询的结论，先在这里汇总：只要输出与查询对不上，整批都不采信。
+    let mut found = vec![Verdict::Unverifiable; list.len()];
     let result = compare_stream(
         BufReader::with_capacity(BUFFER, stdout),
         &marker,
+        &names,
         |n, text| {
-            let i = *list.get(n).context("unexpected output from git cat-file")?;
+            let i = list[n];
             crate::interrupt::check()?;
-            out[i] = judge(read_stable(root, &items[i], |f| {
+            found[n] = judge(read_stable(root, &items[i], |f| {
                 let mut mine = Vec::with_capacity(items[i].id.size as usize);
                 f.read_to_end(&mut mine)?;
                 Ok(mine == text)
@@ -201,42 +206,49 @@ fn check_converted(
     }
     let status = child.wait()?;
     let _ = writer.join();
-    let seen = result?;
-    // 中途失败时，最后一条可能不完整。
-    if !status.success() || seen != list.len() {
-        for &i in list.iter().skip(seen.saturating_sub(1)) {
-            out[i] = Verdict::Unverifiable;
+    let complete = result?;
+    if status.success() && complete {
+        for (&i, verdict) in list.iter().zip(found) {
+            out[i] = verdict;
         }
     }
     Ok(())
 }
 
-/// 输出形如“标记\n内容\n标记\n内容\n”。逐条交给 `each`，返回条数。
+/// 输出形如“标记 对象\n内容\n标记 对象\n内容\n”，对象依次是 `names` 中的各项。
+/// 逐条交给 `each`；每一项都按顺序出现时返回真，有缺失或多余的返回假，此时已交出的
+/// 内容可能混有别的输出，不能采信。
 fn compare_stream(
     mut from: impl BufRead,
     marker: &str,
+    names: &[String],
     mut each: impl FnMut(usize, &[u8]) -> Result<()>,
-) -> Result<usize> {
-    let head = format!("{marker}\n");
+) -> Result<bool> {
+    let head = |n: usize| names.get(n).map(|name| format!("{marker} {name}\n"));
     let mut line = Vec::new();
     let mut content: Vec<u8> = Vec::new();
-    let mut count = 0;
+    // 正在读取第几项的内容。
+    let mut current: Option<usize> = None;
     loop {
         line.clear();
         let end = from.read_until(b'\n', &mut line)? == 0;
+        let next = current.map_or(0, |n| n + 1);
         // 标记总在行首：它前面要么是开头，要么是上一条内容之后的换行。
-        if end || line == head.as_bytes() {
-            if count > 0 {
+        let starts = !end && head(next).is_some_and(|h| line == h.as_bytes());
+        if end || starts {
+            if let Some(n) = current {
                 anyhow::ensure!(content.pop() == Some(b'\n'), "truncated output");
-                each(count - 1, &content)?;
+                each(n, &content)?;
             }
             if end {
-                return Ok(count);
+                return Ok(next == names.len());
             }
-            count += 1;
+            current = Some(next);
             content.clear();
+        } else if line.starts_with(marker.as_bytes()) || current.is_none() {
+            // 带标记却不是下一项：有对象缺失，之后的对应关系不再可靠。
+            return Ok(false);
         } else {
-            anyhow::ensure!(count > 0, "unexpected output from git cat-file");
             content.extend_from_slice(&line);
         }
     }
@@ -308,20 +320,28 @@ mod tests {
 
     #[test]
     fn splits_output_by_marker() {
-        let mut got = Vec::new();
-        let text = b"M\na\nb\n\nM\n\nM\nno newline\n";
-        let n = compare_stream(&text[..], "M", |i, c| {
-            got.push((i, c.to_vec()));
-            Ok(())
-        });
-        assert_eq!(n.unwrap(), 3);
+        let names: Vec<String> = ["a", "b", "c"].map(String::from).into();
+        let read = |text: &[u8]| {
+            let mut got = Vec::new();
+            let complete = compare_stream(text, "M", &names, |i, c| {
+                got.push((i, c.to_vec()));
+                Ok(())
+            });
+            (complete.unwrap(), got)
+        };
+        let (complete, got) = read(b"M a\na\nb\n\nM b\n\nM c\nno newline\n");
         let want: [(usize, Vec<u8>); 3] = [
             (0, b"a\nb\n".to_vec()),
             (1, vec![]),
             (2, b"no newline".to_vec()),
         ];
+        assert!(complete);
         assert_eq!(got, want);
-        assert!(compare_stream(&b"oops\n"[..], "M", |_, _| Ok(())).is_err());
+        // 缺失的对象没有带标记的头部，后面的内容不能算到前一项头上。
+        assert!(!read(b"M a\nx\nb missing\nM c\ny\n").0);
+        assert!(!read(b"a missing\nM b\nx\n").0);
+        assert!(!read(b"M a\nx\nM b\ny\n").0, "少了最后一项");
+        assert!(!read(b"oops\n").0);
     }
 
     #[test]

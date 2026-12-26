@@ -152,7 +152,7 @@ fn settle(
     let _shield = interrupt::shield();
     let held = holders::writable(&keys(batch.iter().map(|s| &s.old)), &HashSet::new());
     checkpoint::reach("compact.judging");
-    let is_held = |id: &FileId, held: &HashSet<(u64, u64)>| held.contains(&(id.dev, id.ino.0));
+    let is_held = |id: &FileId, held: &holders::Held| held.contains(id);
 
     // 第一轮：无人持有且毫无变化的旧文件可以删除，其余换回。
     let first = sched::map(Channel::Metadata, batch.iter().collect(), |s| {
@@ -227,8 +227,32 @@ fn settle(
 pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Vec<Done>> {
     let stage = txn.stage().to_path_buf();
     let items: Vec<(usize, &Pair)> = pairs.iter().enumerate().collect();
+    // 查不到的进程可能正打开着这些文件，换走之后它写入的内容就丢了，因此根本不去动。
+    let strangers = holders::strangers();
+    let skipped = pairs
+        .iter()
+        .filter(|p| strangers.may_hold(p.to_id.mode))
+        .count();
+    if skipped > 0 {
+        let pids: Vec<String> = strangers.near.iter().map(i32::to_string).collect();
+        crate::ui::warn(&if pids.is_empty() {
+            tr!(
+                "有其他用户的进程在运行，无法确认它们是否打开着别人也能写入的文件，已跳过 {skipped} 个",
+                "processes of other users are running and may have files open that others can write to, so {skipped} files were skipped"
+            )
+        } else {
+            tr!(
+                "有以其他用户身份运行的进程（例如用 sudo 启动的，进程号 {}），无法确认它们是否打开着这里的文件，已跳过 {skipped} 个；等它们结束后再运行",
+                "processes are running as another user (started with sudo, for example; PID {}), and they may have these files open, so {skipped} files were skipped. Run again after they exit",
+                pids.join(", ")
+            )
+        });
+    }
     // 主要是读取与比较内容。
     let prepared = sched::map(Channel::Read, items, |(slot, pair)| {
+        if strangers.may_hold(pair.to_id.mode) {
+            return Ok(Ok(Err(Outcome::Busy)));
+        }
         let result = prepare(slot, pair, root, &stage);
         if !matches!(result, Ok(Ok(_))) {
             remove_any(&stage.join(slot.to_string()))?;

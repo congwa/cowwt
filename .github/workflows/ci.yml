@@ -30,14 +30,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
-      - name: 准备独立 APFS 卷与 HFS+ 卷
+      - name: 准备独立 APFS 卷、HFS+ 卷与 exFAT 卷
         run: |
           hdiutil create -size 2g -fs APFS -volname apfs2 -type SPARSE apfs2
           hdiutil create -size 2g -fs HFS+ -volname hfs2 -type SPARSE hfs2
+          hdiutil create -size 256m -fs ExFAT -volname exfat2 -type SPARSE exfat2
           hdiutil attach -nobrowse apfs2.sparseimage
           hdiutil attach -nobrowse hfs2.sparseimage
+          hdiutil attach -nobrowse exfat2.sparseimage
+      # exFAT 卷不支持不覆盖的改名，只用于确认这种卷上交给 git 处理。
       - name: 系统卷
-        run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
+        run: COWWT_TEST_OTHER_DIR=/Volumes/apfs2 COWWT_TEST_PLAIN_DIR=/Volumes/exfat2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast
       # 它以 nosuid 挂载，单元测试的临时目录也放进去。
       - name: 独立 APFS 卷
         run: TMPDIR=/Volumes/apfs2 COWWT_TEST_DIR=/Volumes/apfs2 cargo test --workspace --features cowwt-cli/checkpoints --no-fail-fast

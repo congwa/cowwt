@@ -3,7 +3,7 @@
 use super::add::{config_root, mark_filled};
 use super::populate::{install_caches, prepare_caches, sources, CacheJob, CacheReport};
 use crate::config::{Config, Mode};
-use crate::fs::{canonical, Anchor};
+use crate::fs::{canonical, installs_exclusively, Anchor};
 use crate::git::repo::resolve_git_dir;
 use crate::git::{donor, tracked, Git, Repo, Worktree};
 use crate::sched::{self, quota};
@@ -27,6 +27,10 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         return Ok(report);
     }
     let dst = canonical(worktree);
+    // 这样的卷上无法不覆盖地装入缓存。
+    if !installs_exclusively(&dst) || !installs_exclusively(&repo.common_dir) {
+        return Ok(report);
+    }
     // 之后只认这个目录与它的登记，不再按路径重新查找。
     let target = Anchor::open(&dst)?;
     let git_dir = canonical(&resolve_git_dir(&dst).context("no .git in the worktree")?);
@@ -72,7 +76,16 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         || target.in_place() && resolve_git_dir(&dst).is_some_and(|d| canonical(&d) == git_dir);
     let ready = prepare_caches(&job, txn.stage(), &ask)?;
     interrupt::check()?;
-    let complete = install_caches(&job, ready, &git_dir, &target, &intact, &ask, &mut report)?;
+    let complete = install_caches(
+        &job,
+        ready,
+        &git_dir,
+        &git_dir.join("index"),
+        &target,
+        &intact,
+        &ask,
+        &mut report,
+    )?;
     txn.finish();
     if complete {
         mark_filled(&git_dir);

@@ -1040,3 +1040,100 @@ fn a_custom_filter_stops_when_the_directory_becomes_another_repository() {
     assert!(!wt.join(".env").exists());
     assert!(wt.join(".git/HEAD").exists() && wt.join("old-pointer").exists());
 }
+
+/// exFAT 这类卷既不能不覆盖地改名，也没有硬链接，还会多出 `._` 开头的伴随文件：
+/// 整个创建交给 git，结果与原生命令相同。测试卷由 `COWWT_TEST_PLAIN_DIR` 指定。
+#[cfg(target_os = "macos")]
+#[test]
+fn volumes_without_exclusive_rename_are_left_to_git() {
+    let Some(dir) = std::env::var_os("COWWT_TEST_PLAIN_DIR") else {
+        return;
+    };
+    let sb = Sandbox::new();
+    let tmp = tempfile::tempdir_in(dir).unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    ok(&sb.native(&repo, &["init", "-q"]));
+    write(&repo.join(".gitignore"), "node_modules/\n");
+    write(&repo.join("a.txt"), "alpha\n");
+    write(&repo.join("src/f.txt"), "file\n");
+    sb.commit(&repo, "init");
+    write(&repo.join("node_modules/a/index.js"), "a\n");
+    let out = sb.git(&repo, &["worktree", "add", "-b", "first", "../wt"]);
+    ok(&out);
+    let wt = tmp.path().join("wt");
+    assert_eq!(read(&wt.join("a.txt")), "alpha\n", "{}", log(&out));
+    assert_eq!(read(&wt.join("src/f.txt")), "file\n");
+    assert_eq!(sb.status(&wt), "", "{}", log(&out));
+    assert_eq!(registered(&sb, &repo), 2);
+    ok(&sb.native(&wt, &["commit", "-q", "--allow-empty", "-m", "works"]));
+}
+
+/// 建立基线时询问忽略规则用的是它自己的索引：主工作区的索引一直在变，缓存照样带入。
+#[test]
+fn a_busy_main_index_does_not_cost_the_baseline_its_caches() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    let caches = ["node_modules/a/index.js", "target/out", ".venv/pyvenv.cfg"];
+    for cache in caches {
+        write(&repo.join(cache), "a\n");
+    }
+    let index = repo.join(".git/index");
+    let stop = AtomicBool::new(false);
+    let out = std::thread::scope(|scope| {
+        // 像编辑器反复刷新状态那样，不断换上内容相同的新索引文件。
+        scope.spawn(|| {
+            let fresh = repo.join(".git/index.fresh");
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::copy(&index, &fresh).unwrap();
+                std::fs::rename(&fresh, &index).unwrap();
+            }
+        });
+        let out = sb.cowwt(&repo, &["baseline", "refresh"]);
+        stop.store(true, Ordering::Relaxed);
+        out
+    });
+    ok(&out);
+    assert!(!log(&out).contains("未能带入缓存"), "{}", log(&out));
+    let trees = repo.join(".git/cowwt/baseline");
+    let kept = std::fs::read_dir(&trees)
+        .unwrap()
+        .flatten()
+        .filter(|generation| {
+            let tree = generation.path().join("tree");
+            caches.iter().all(|cache| tree.join(cache).exists())
+        })
+        .count();
+    assert_eq!(kept, 1, "{}", log(&out));
+}
+
+/// git 的批量查询会去掉行尾的回车：名字以回车结尾的文件必须按它自己的规则检出，
+/// 不能被当成去掉回车后的另一个文件。
+#[cfg(unix)]
+#[test]
+fn names_ending_in_a_carriage_return_get_their_own_rules() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    write(&repo.join("data"), "a\n");
+    write(&repo.join("data\r"), "b\n");
+    sb.commit(&repo, "files");
+    // 磁盘上的内容还是加入规则之前的样子，恰好等于按另一个文件的规则检出的结果。
+    write(
+        &repo.join(".gitattributes"),
+        "* text eol=crlf\ndata -text\n",
+    );
+    sb.commit(&repo, "rules");
+    ok(&sb.git(&repo, &["worktree", "add", "-b", "first", "../wt"]));
+    ok(&sb.native(&repo, &["worktree", "add", "-b", "second", "../native"]));
+    let (wt, native) = (sb.root.join("wt"), sb.root.join("native"));
+    for name in ["data", "data\r", "a.txt"] {
+        let (got, want) = (read(&wt.join(name)), read(&native.join(name)));
+        assert_eq!(got, want, "{name:?}");
+    }
+    assert_eq!(read(&wt.join("data\r")), "b\r\n");
+    assert_eq!(sb.status(&wt), "");
+}

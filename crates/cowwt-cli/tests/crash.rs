@@ -42,6 +42,7 @@ fn killed_while_creating() {
     for (i, point) in [
         "add.scanned",
         "add.cloned",
+        "add.locking",
         "add.installing",
         "add.installed",
         "add.indexing",
@@ -63,7 +64,7 @@ fn killed_while_creating() {
         let said = text(&ok(&out).stderr);
         let usable = point.starts_with("add.cache-install");
         let git_dir = repo.join(format!(".git/worktrees/wt{i}"));
-        for left in ["index.lock", "cowwt-index", "cowwt-owner"] {
+        for left in ["index.lock", "cowwt-lock", "cowwt-index", "cowwt-owner"] {
             assert!(!git_dir.join(left).exists(), "{point}: {left}");
         }
         assert_eq!(said.contains("被强制终止"), !usable, "{point}: {said}");

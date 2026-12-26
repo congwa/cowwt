@@ -174,6 +174,8 @@ fn build(
         &job,
         ready,
         &repo.common_dir,
+        // 询问用的是基线自己的索引，主工作区的索引怎么变都与它无关。
+        &index,
         &Anchor::open(tree)?,
         &|| true,
         &ask,

@@ -64,6 +64,27 @@ pub fn swap(a: &Path, b: &Path) -> io::Result<()> {
     imp::rename(a, b, libc::RENAME_SWAP)
 }
 
+/// `path` 所在的卷能否把文件不覆盖地放到某个名字上。`path` 可以还不存在，此时看它
+/// 最近的一级已有目录。
+///
+/// 不能的卷（macOS 上的 exFAT、FAT 与部分网络共享）同时也没有硬链接，[`rename_new`] 没有
+/// 退路；它们还把扩展属性存成 `._` 开头的伴随文件，分不清是不是别人放进来的。在这样的
+/// 卷上应当交给原生 git。查询不了时按可以处理。
+pub fn installs_exclusively(path: &Path) -> bool {
+    let existing = path
+        .ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .unwrap_or(path);
+    #[cfg(target_os = "macos")]
+    return imp::installs_exclusively(existing);
+    // 其他系统上不支持时还有硬链接可用。
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = existing;
+        true
+    }
+}
+
 fn unsupported(e: &io::Error) -> bool {
     #[cfg(unix)]
     let by_code = matches!(
@@ -106,6 +127,47 @@ mod imp {
 
     pub fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
         rename(from, to, libc::RENAME_EXCL)
+    }
+
+    pub fn installs_exclusively(path: &Path) -> bool {
+        #[repr(C)]
+        struct Reply {
+            length: u32,
+            capabilities: libc::vol_capabilities_attr_t,
+        }
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return true;
+        };
+        let mut want = libc::attrlist {
+            bitmapcount: 5,
+            reserved: 0,
+            commonattr: 0,
+            volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        // SAFETY: 路径以 NUL 结尾；缓冲区是与所请求属性对应的纯数据结构，大小如实传入。
+        let reply = unsafe {
+            let mut reply: Reply = std::mem::zeroed();
+            let rc = libc::getattrlist(
+                path.as_ptr(),
+                (&raw mut want).cast(),
+                (&raw mut reply).cast(),
+                std::mem::size_of::<Reply>(),
+                0,
+            );
+            if rc != 0 {
+                return true;
+            }
+            reply
+        };
+        let at = libc::VOL_CAPABILITIES_INTERFACES;
+        let (has, valid) = (
+            reply.capabilities.capabilities[at],
+            reply.capabilities.valid[at],
+        );
+        has & valid & libc::VOL_CAP_INT_RENAME_EXCL != 0
     }
 
     pub fn exclusive_at(from: &CStr, dir: libc::c_int, name: &CStr) -> io::Result<()> {
@@ -203,6 +265,13 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_volumes_install_exclusively() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(installs_exclusively(tmp.path()));
+        assert!(installs_exclusively(&tmp.path().join("not/yet/there")));
+    }
 
     #[test]
     fn never_overwrites() {

@@ -28,13 +28,17 @@ const NEW_INDEX: &str = "cowwt-index";
 /// 直接在目标里检出时，git 先把索引写在这里。
 const DRAFT_INDEX: &str = "cowwt-draft";
 /// cowwt 自己写的文件，以及 git 随时可能在后台整理的内容，不说明有人在使用这个工作区。
-const OURS: [&str; 5] = [
+const OURS: [&str; 6] = [
     MARKER,
     NEW_INDEX,
     DRAFT_INDEX,
     "cowwt-draft.lock",
+    LOCK_DRAFT,
     "reftable",
 ];
+/// 先在这里写好标记，再改名为 `index.lock`：锁一出现，里面就是完整的标记，
+/// 中途被终止也不会留下认不出归属的锁。
+const LOCK_DRAFT: &str = "cowwt-lock";
 /// 有些 git 版本会在后台启动它，文件名带有后缀。
 const FSMONITOR: &str = "fsmonitor--daemon";
 const HEAD_LOG: &str = "logs/HEAD";
@@ -374,30 +378,35 @@ impl Registration {
     pub fn begin(&self, repo: &Repo) -> Result<IndexLock<'_>> {
         self.ensure_ours()?;
         let path = self.dir.join(INDEX_LOCK);
+        let draft = self.dir.join(LOCK_DRAFT);
         let started = Instant::now();
-        let mut file = loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(file) => break file,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && started.elapsed() < LOCK_WAIT => {
-                    crate::interrupt::check()?;
-                    std::thread::sleep(LOCK_POLL);
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        pick(
-                            "无法锁定新工作区的索引",
-                            "cannot lock the index of the new worktree",
-                        )
-                    })
+        let locked = (|| -> Result<()> {
+            std::fs::write(&draft, self.token.as_bytes())?;
+            crate::checkpoint::reach("add.locking");
+            loop {
+                match rename_new(&draft, &path) {
+                    Ok(()) => return Ok(()),
+                    Err(e)
+                        if e.kind() == ErrorKind::AlreadyExists
+                            && started.elapsed() < LOCK_WAIT =>
+                    {
+                        crate::interrupt::check()?;
+                        std::thread::sleep(LOCK_POLL);
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
-        };
+        })();
+        if let Err(e) = locked {
+            let _ = std::fs::remove_file(&draft);
+            return Err(e).with_context(|| {
+                pick(
+                    "无法锁定新工作区的索引",
+                    "cannot lock the index of the new worktree",
+                )
+            });
+        }
         let lock = IndexLock { of: self };
-        file.write_all(self.token.as_bytes())?;
         ensure!(self.is_linked(), gone());
         let used: Vec<_> = self
             .used(repo)?
@@ -604,7 +613,7 @@ fn unlock(dir: &Path, token: &str) {
         let _ = std::fs::remove_file(lock);
     }
     if marked(dir, token) {
-        for name in [NEW_INDEX, DRAFT_INDEX, "cowwt-draft.lock"] {
+        for name in [NEW_INDEX, DRAFT_INDEX, "cowwt-draft.lock", LOCK_DRAFT] {
             let _ = std::fs::remove_file(dir.join(name));
         }
     }
