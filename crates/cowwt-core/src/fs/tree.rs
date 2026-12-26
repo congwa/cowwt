@@ -22,6 +22,8 @@ pub struct TreeScan {
     pub skipped: Vec<PathBuf>,
     /// `skipped` 中是否含有目录。
     pub skipped_dir: bool,
+    /// 读不了的目录与原因，其中的内容不在清单里。只有 [`scan_readable`] 会留下它们。
+    pub unreadable: Vec<(PathBuf, io::Error)>,
 }
 
 impl TreeScan {
@@ -33,6 +35,7 @@ impl TreeScan {
         self.links.extend(other.links);
         self.skipped.extend(other.skipped);
         self.skipped_dir |= other.skipped_dir;
+        self.unreadable.extend(other.unreadable);
     }
 
     /// 普通文件与链接的数量。
@@ -50,12 +53,27 @@ fn ignore_missing(r: io::Result<()>) -> io::Result<()> {
 }
 
 /// 扫描 `root`。`skip` 接收相对路径，返回 true 表示排除（目录则整棵排除）。
+/// 有目录读不了时整个失败：调用方要的是完整的清单。
 pub fn scan_tree(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> Result<TreeScan> {
+    scan(root, skip, false)
+}
+
+/// 同 [`scan_tree`]，但读不了的目录（没有权限、路径过长）只记入 [`TreeScan::unreadable`]，
+/// 其余照常列出。用于只挑选文件、不需要完整清单的场合。
+pub fn scan_readable(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> Result<TreeScan> {
+    scan(root, skip, true)
+}
+
+fn scan(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync), lenient: bool) -> Result<TreeScan> {
     let parts = sched::walk(Channel::Read, vec![PathBuf::new()], |rel, more| {
         let mut out = TreeScan::default();
         let entries = match bulk::read_dir(&root.join(&rel)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty() => {
                 return Ok(out)
+            }
+            Err(e) if lenient => {
+                out.unreadable.push((rel, e));
+                return Ok(out);
             }
             other => other?,
         };
@@ -106,10 +124,29 @@ pub fn clone_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
             for rel in &scan.skipped {
                 remove_any(&dst.join(rel))?;
             }
-            return Ok(());
+            return unlock_clones(dst, scan);
         }
     }
-    materialize(src, dst, scan, Channel::Metadata, clone_file)
+    materialize(src, dst, scan, Channel::Metadata, clone_file)?;
+    unlock_clones(dst, scan)
+}
+
+/// 克隆会带上“已锁定”一类的标志，带着它们的文件以后改不了也删不掉，连同所在的工作区。
+/// 它们是新文件，不需要这种保护。
+fn unlock_clones(dst: &Path, scan: &TreeScan) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    for (rel, id) in scan.files.iter().zip(&scan.ids) {
+        if id.flags & super::meta::LOCKED != 0 {
+            let at = dst.join(rel);
+            ignore_missing(
+                at.symlink_metadata()
+                    .and_then(|m| super::meta::unlock(&at, &m)),
+            )?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (dst, scan);
+    Ok(())
 }
 
 /// 普通字节拷贝整棵目录树，仅用于用户显式要求的场景。对 `dst` 的要求同 [`clone_tree`]。

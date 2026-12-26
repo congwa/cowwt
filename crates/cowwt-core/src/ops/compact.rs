@@ -6,7 +6,7 @@ use super::fill::worktree_roots;
 use super::populate::register_repo;
 use crate::config::Config;
 use crate::evidence::store::{self, Record};
-use crate::fs::{canonical, scan_tree, FileId, Kind, Stat};
+use crate::fs::{canonical, scan_readable, FileId, Kind, Stat};
 use crate::git::cmd::succeeds;
 use crate::git::donor::{wanted, Donor};
 use crate::git::index::{replace_locked, Index};
@@ -51,6 +51,8 @@ pub struct Report {
     pub pending: (u64, u64),
     /// 无法处理的文件及原因。
     pub errors: Vec<String>,
+    /// 读不了、因此整个跳过的缓存目录及原因。
+    pub unreadable: Vec<String>,
 }
 
 /// 让 `targets` 逐个与 `reference` 共享内容相同的文件，每完成一个调用一次 `done`。
@@ -111,7 +113,8 @@ struct Source<'a> {
     /// 对象 ID 到文件的对应关系。
     objects: HashMap<Vec<u8>, Vec<(PathBuf, Known)>>,
     /// 已扫描过的缓存目录。
-    caches: HashMap<PathBuf, HashMap<PathBuf, Known>>,
+    /// 参考工作区里各个缓存目录的文件，以及其中读不了的子目录。
+    caches: HashMap<PathBuf, (HashMap<PathBuf, Known>, Vec<String>)>,
 }
 
 fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, DonorScan)> {
@@ -150,8 +153,14 @@ impl<'a> Source<'a> {
     }
 
     /// `root` 中某个缓存目录里的文件，路径相对该目录。
-    fn cache(&self, root: &Path, rel: &Path) -> Result<HashMap<PathBuf, Known>> {
-        let scan = scan_tree(&root.join(rel), &|inner| {
+    /// 读不了的子目录记入 `unreadable` 并跳过：其余文件照常处理。
+    fn cache(
+        &self,
+        root: &Path,
+        rel: &Path,
+        unreadable: &mut Vec<String>,
+    ) -> Result<HashMap<PathBuf, Known>> {
+        let scan = scan_readable(&root.join(rel), &|inner| {
             let full = rel.join(inner);
             let name = full.to_string_lossy().replace('\\', "/");
             self.worktrees.contains(&root.join(&full))
@@ -161,6 +170,9 @@ impl<'a> Source<'a> {
                     .iter()
                     .any(|p| p.matches(&name) == Match::Full)
         })?;
+        for (inner, e) in &scan.unreadable {
+            unreadable.push(format!("{}: {e}", root.join(rel).join(inner).display()));
+        }
         Ok(scan
             .files
             .into_iter()
@@ -171,7 +183,13 @@ impl<'a> Source<'a> {
     }
 
     /// 目标中每个可能重复的文件，与参考工作区中的对应文件配对。
-    fn pairs(&mut self, target: &Path, ours: &DonorScan, caches: bool) -> Result<Vec<Twin>> {
+    fn pairs(
+        &mut self,
+        target: &Path,
+        ours: &DonorScan,
+        caches: bool,
+        unreadable: &mut Vec<String>,
+    ) -> Result<Vec<Twin>> {
         let mut out = Vec::new();
         // 按对象 ID 配对，文件改过名也能识别。内容可能已被改动，处理时会逐字节比较。
         for c in ours.candidates() {
@@ -200,11 +218,13 @@ impl<'a> Source<'a> {
                 continue;
             }
             if !self.caches.contains_key(&item.rel) {
-                let found = self.cache(&self.donor.root, &item.rel)?;
-                self.caches.insert(item.rel.clone(), found);
+                let mut missed = Vec::new();
+                let found = self.cache(&self.donor.root, &item.rel, &mut missed)?;
+                self.caches.insert(item.rel.clone(), (found, missed));
             }
-            let theirs = &self.caches[&item.rel];
-            for (rel, known) in self.cache(target, &item.rel)? {
+            let (theirs, missed) = &self.caches[&item.rel];
+            unreadable.extend(missed.iter().cloned());
+            for (rel, known) in self.cache(target, &item.rel, unreadable)? {
                 if let Some(their) = theirs.get(&rel) {
                     let to = item.rel.join(&rel);
                     out.extend(Twin::new(from.join(&rel), *their, to, known));
@@ -284,7 +304,10 @@ fn one(repo: &Repo, source: &mut Source, tree: &Worktree, options: Options) -> R
     let mut record = Record::default();
     let mut report = Report::default();
     let mut todo = Vec::new();
-    for m in source.pairs(root, &ours, options.caches)? {
+    let mut unreadable = Vec::new();
+    let pairs = source.pairs(root, &ours, options.caches, &mut unreadable)?;
+    report.unreadable = unreadable;
+    for m in pairs {
         let key = pair_key(&m.pair.from_id, &m.pair.to_id);
         if m.shared || old.yes(key) {
             report.already += 1;

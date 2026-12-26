@@ -42,6 +42,21 @@ pub(super) fn clear_acl(path: &Path) -> io::Result<()> {
     }
 }
 
+/// “已锁定”与“只能追加”：带着它们的文件不能改名、删除，克隆会把它们一并带过来。
+pub const LOCKED: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
+
+/// 去掉 [`LOCKED`]，不跟随链接。只用于即将删除的私有文件。
+pub(super) fn unlock(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::macos::fs::MetadataExt;
+    let flags = meta.st_flags();
+    if flags & LOCKED == 0 {
+        return Ok(());
+    }
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: 路径以 NUL 结尾。
+    check(unsafe { libc::lchflags(path.as_ptr(), flags & !LOCKED) }).map(drop)
+}
+
 fn check(rc: impl Into<i64>) -> io::Result<usize> {
     let rc = rc.into();
     usize::try_from(rc).map_err(|_| io::Error::last_os_error())

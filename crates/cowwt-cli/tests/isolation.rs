@@ -574,12 +574,14 @@ fn leave_the_only_copy_staged(sb: &Sandbox, repo: &Path) -> (PathBuf, PathBuf, P
     ok(&sb.native(repo, &["worktree", "add", "--detach", "../wt"]));
     settle();
     let path = sb.root.join("wt/src/m1/f1.txt");
+    let args = ["compact", "--fast", "--all"];
+    // 交换之前已经打开的文件不会被换走，因此在检查之后才打开。
+    let run = sb.pause_at(repo, "cowwt", &args, "compact.checked");
     let mut old = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap();
-    let args = ["compact", "--fast", "--all"];
-    let run = sb.pause_at(repo, "cowwt", &args, "compact.swapped");
+    let run = run.until("compact.swapped");
     old.write_all(b"the only copy\n").unwrap();
     drop(old);
     run.kill();

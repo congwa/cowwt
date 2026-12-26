@@ -72,9 +72,17 @@ fn content_digest(file: &mut File) -> io::Result<u128> {
 }
 
 /// 在暂存区里做好替换品：内容来自源的克隆，元数据来自目标。
-fn prepare(slot: usize, pair: &Pair, root: &Path, stage: &Path) -> Result<Result<Swap, Outcome>> {
+fn prepare(
+    slot: usize,
+    pair: &Pair,
+    root: &Path,
+    stage: &Path,
+    volume: u64,
+) -> Result<Result<Swap, Outcome>> {
     let flags = pair.from_id.flags | pair.to_id.flags;
-    if pair.to_id.nlink > 1 || flags & UNTOUCHABLE != 0 {
+    // 嵌套在工作区里的另一个卷（例如放在内存盘上的缓存）既不能克隆，也不能交换。
+    let elsewhere = pair.from_id.dev != volume || pair.to_id.dev != volume;
+    if pair.to_id.nlink > 1 || flags & UNTOUCHABLE != 0 || elsewhere {
         return Ok(Err(Outcome::Unsupported));
     }
     let from = open_nofollow(&pair.from)?;
@@ -150,7 +158,7 @@ fn settle(
 ) -> Result<Vec<(Outcome, Option<FileId>)>> {
     // 停在中途会让路径上留着尚未判定的内容。
     let _shield = interrupt::shield();
-    let held = holders::writable(&keys(batch.iter().map(|s| &s.old)), &HashSet::new());
+    let held = holders::in_use(&keys(batch.iter().map(|s| &s.old)), &HashSet::new());
     checkpoint::reach("compact.judging");
 
     // 第一轮：无人持有且毫无变化的旧文件可以删除，其余换回。
@@ -201,7 +209,7 @@ fn settle(
         .filter(|(_, done)| done.is_none())
         .map(|(s, _)| s)
         .collect();
-    let held = holders::writable(&keys(returned.iter().map(|s| &s.clone)), &HashSet::new());
+    let held = holders::in_use(&keys(returned.iter().map(|s| &s.clone)), &HashSet::new());
     let mut second = HashMap::new();
     let mut unsure = 0usize;
     for s in returned {
@@ -243,6 +251,7 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
     let items: Vec<(usize, &Pair)> = pairs.iter().enumerate().collect();
     // 查不到的进程可能正打开着这些文件，换走之后它写入的内容就丢了，因此根本不去动。
     let strangers = holders::strangers();
+    let volume = FileId::read(&stage)?.dev;
     let skipped = pairs
         .iter()
         .filter(|p| strangers.may_hold_file(&p.to_id, &root.join(&p.rel)))
@@ -253,7 +262,13 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
             .iter()
             .map(|pid| format!("{pid} {}", holders::name(*pid)))
             .collect();
-        crate::ui::warn(&if pids.is_empty() {
+        crate::ui::warn(&if strangers.blind {
+            tr!(
+                "当前环境不允许查询其他进程（例如在沙箱里运行），无法确认这些文件是否正被别的程序打开，已跳过 {skipped} 个；换到不受限制的终端里运行，或在确认没有别的程序在用这些文件后设置 {}=1",
+                "this environment does not allow looking at other processes (a sandbox, for example), so there is no telling whether another program has these files open, and {skipped} files were skipped. Run from an unrestricted terminal, or set {}=1 once you are sure no other program is using these files",
+                holders::TRUST
+            )
+        } else if pids.is_empty() {
             tr!(
                 "有其他用户的进程在运行，无法确认它们是否打开着别人也能写入的文件，已跳过 {skipped} 个",
                 "processes of other users are running and may have files open that others can write to, so {skipped} files were skipped"
@@ -272,7 +287,7 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
         if strangers.may_hold_file(&pair.to_id, &root.join(&pair.rel)) {
             return Ok(Ok(Err(Outcome::Busy)));
         }
-        let result = prepare(slot, pair, root, &stage);
+        let result = prepare(slot, pair, root, &stage, volume);
         if !matches!(result, Ok(Ok(_))) {
             remove_any(&stage.join(slot.to_string()))?;
         }
@@ -289,10 +304,21 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
             Ok(Err(outcome)) => Some(outcome.into()),
             // 刚被删除的文件不需要处理。
             Err(e) if is_missing(&e) => Some(Outcome::Busy.into()),
+            Err(e) if crosses_volumes(&e) => Some(Outcome::Unsupported.into()),
             Err(e) => Some(Done::failed(&pair.rel, &e)),
         });
     }
     checkpoint::reach("compact.compared");
+    // 已经被别的程序打开的文件不去交换：换走的那段时间里，按路径打开它的程序拿到的是
+    // 替换品。交换之后的判定只用来兜住从这里到交换之间才打开的。
+    let busy = holders::in_use(&keys(batch.iter().map(|s| &s.old)), &HashSet::new());
+    let (batch, busy): (Vec<Swap>, Vec<Swap>) =
+        batch.into_iter().partition(|s| !busy.known(&s.old));
+    for s in &busy {
+        remove_any(&stage.join(s.slot.to_string()))?;
+        out[s.slot] = Some(Outcome::Busy.into());
+    }
+    checkpoint::reach("compact.checked");
     if !batch.is_empty() {
         txn.swapping(&batch)?;
         // 从这里到得出结论为止不响应中断：路径上暂时不是最终内容。
@@ -312,8 +338,11 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
                 error: None,
             };
             match error {
-                // 目录只读，或 ACL 禁止替换这个文件。
-                Some(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // 目录只读，或 ACL 禁止替换这个文件；也可能刚好挂上了另一个卷。
+                Some(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        || e.kind() == io::ErrorKind::CrossesDevices =>
+                {
                     done.outcome = Outcome::Unsupported;
                 }
                 // 刚好被删除，没有什么需要处理。
@@ -328,6 +357,11 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
         .into_iter()
         .map(|d| d.unwrap_or_else(|| Outcome::Busy.into()))
         .collect())
+}
+
+fn crosses_volumes(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::CrossesDevices)
 }
 
 fn is_missing(e: &anyhow::Error) -> bool {

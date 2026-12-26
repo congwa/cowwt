@@ -790,12 +790,14 @@ fn compact_keeps_both_sides_of_a_conflict() {
     }
     let (repo, wt) = separate(&sb);
     let path = wt.join(VICTIM);
+    let args = ["compact", "--fast", wt.to_str().unwrap()];
+    // 交换之前已经打开的文件不会被换走，因此在检查之后才打开。
+    let run = sb.pause_at(&repo, "cowwt", &args, "compact.checked");
     let mut old = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap();
-    let args = ["compact", "--fast", wt.to_str().unwrap()];
-    let run = sb.pause_at(&repo, "cowwt", &args, "compact.swapped");
+    let run = run.until("compact.swapped");
     old.write_all(b"written to the old file\n").unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::write(&path, "a new version").unwrap();
@@ -803,6 +805,8 @@ fn compact_keeps_both_sides_of_a_conflict() {
     assert_eq!(out.status.code(), Some(3), "{}", log(&out));
     assert!(text(&out.stdout).contains("冲突 1 个"), "{}", log(&out));
     assert_eq!(read(&path), "a new version");
+    // 留在原处的不一定是较新的那个，提示不能这样说。
+    assert!(!log(&out).contains("较新"), "{}", log(&out));
 
     let listed = text(&ok(&sb.cowwt(&repo, &["recover", "list"])).stdout);
     assert!(listed.contains(VICTIM), "{listed}");
@@ -986,4 +990,278 @@ fn edits_before_the_index_is_written_show_up_without_ctime() {
         ok(&run.resume());
         assert_eq!(sb.status(&wt), " M src/m1/f1.txt\n", "{point}");
     }
+}
+
+/// 只读打开的文件同样不能换掉：换掉之后它读不到别人写入的内容，加在上面的锁也失效。
+#[cfg(target_os = "macos")]
+#[test]
+fn compact_leaves_files_that_are_only_read() {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let (locked, watched) = (wt.join(VICTIM), wt.join("src/m2/f2.txt"));
+    let mut reader = std::fs::File::open(&locked).unwrap();
+    assert_eq!(unsafe { libc::flock(reader.as_raw_fd(), libc::LOCK_EX) }, 0);
+    // 只为接收变更通知而打开的不算，否则文件监听会让整个工作区都无法去重。
+    let watching = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY)
+        .open(&watched)
+        .unwrap();
+    let said = text(&ok(&sb.cowwt(&repo, &["compact", "--fast", wt.to_str().unwrap()])).stdout);
+    assert!(said.contains("新共享 39 个文件"), "{said}");
+    assert!(said.contains("使用中 1 个"), "{said}");
+    drop(watching);
+
+    let mut other = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&locked)
+        .unwrap();
+    let busy = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(busy, -1, "锁仍然挡得住按路径打开的程序");
+    other.write_all(b"appended later\n").unwrap();
+    let mut seen = String::new();
+    reader.rewind().unwrap();
+    reader.read_to_string(&mut seen).unwrap();
+    assert!(seen.ends_with("appended later\n"));
+}
+
+/// 已经被打开的文件一刻也不离开原来的路径。
+#[cfg(target_os = "macos")]
+#[test]
+fn compact_never_moves_a_file_that_is_already_open() {
+    use std::os::unix::fs::MetadataExt;
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let path = wt.join(VICTIM);
+    let held = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let ino = held.metadata().unwrap().ino();
+    let args = ["compact", "--fast", wt.to_str().unwrap()];
+    let run = sb.pause_at(&repo, "cowwt", &args, "compact.swapped");
+    assert_eq!(path.metadata().unwrap().ino(), ino);
+    let out = run.resume();
+    assert!(
+        text(&ok(&out).stdout).contains("使用中 1 个"),
+        "{}",
+        log(&out)
+    );
+    assert_eq!(path.metadata().unwrap().ino(), ino);
+}
+
+/// 在不许查询其他进程的沙箱里，查不到不能当成没人在用。
+#[cfg(target_os = "macos")]
+#[test]
+fn compact_does_not_guess_inside_a_sandbox() {
+    use std::io::Write;
+    const SANDBOX: &str = "/usr/bin/sandbox-exec";
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let path = wt.join(VICTIM);
+    let compact = |profile: &str, trust: bool| {
+        let mut cmd = std::process::Command::new(SANDBOX);
+        sb.env(&mut cmd, &repo);
+        cmd.env_remove("COWWT_IGNORE_UNLISTED");
+        if trust {
+            cmd.env("COWWT_IGNORE_UNLISTED", "1");
+        }
+        cmd.args(["-p", profile, EXE, "compact", "--fast"])
+            .arg(&wt)
+            .output()
+            .unwrap()
+    };
+    let others = "(version 1) (allow default) (deny process-info* (target others))";
+    let listing = "(version 1) (allow default) (deny process-info-listpids)";
+    // 已经身处更严格的沙箱时无法再套一层，这项测试无从进行。
+    let usable = std::process::Command::new(SANDBOX)
+        .args(["-p", others, "/usr/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !usable {
+        return;
+    }
+    let mut held = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    for profile in [others, listing] {
+        let out = compact(profile, false);
+        assert_eq!(out.status.code(), Some(0), "{}", log(&out));
+        assert!(
+            text(&out.stdout).contains("新共享 0 个文件"),
+            "{}",
+            log(&out)
+        );
+        assert!(text(&out.stdout).contains("使用中 40 个"), "{}", log(&out));
+        assert!(
+            text(&out.stderr).contains("不允许查询其他进程"),
+            "{}",
+            log(&out)
+        );
+    }
+    held.write_all(b"saved by the holder\n").unwrap();
+    assert!(read(&path).ends_with("saved by the holder\n"));
+    drop(held);
+    restore(&sb, &wt, &[VICTIM]);
+    settle();
+    // 用户担保没有别的程序在用时照常进行。
+    let out = compact(others, true);
+    assert!(
+        text(&ok(&out).stdout).contains("新共享 40 个文件"),
+        "{}",
+        log(&out)
+    );
+    assert_eq!(sb.status(&wt), "");
+}
+
+/// 经映射改写、还没有解除映射的源文件，时间戳不变，以前的核对结果不能再用。
+#[cfg(target_os = "macos")]
+#[test]
+fn mapped_writes_never_enter_a_new_worktree() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = aged_repo(&sb);
+    // 先建一次，留下核对记录。
+    ok(&sb.cowwt(&repo, &["add", "--detach", "../first"]));
+    let victim = repo.join("src/m1/f1.txt");
+    let before = cowwt_core::fs::FileId::read(&victim).unwrap();
+    let map = Mapping::new(&victim);
+    map.fill(b'M');
+    assert_eq!(cowwt_core::fs::FileId::read(&victim).unwrap(), before);
+    let wt = sb.root.join("wt");
+    ok(&sb.cowwt(&repo, &["add", "--detach", wt.to_str().unwrap()]));
+    assert_matches_commit(&sb, &wt);
+    assert_eq!(sb.status(&wt), "");
+    // 其余文件仍然来自克隆。
+    assert!(sb.cloned(&repo.join("src/m2/f2.txt"), &wt.join("src/m2/f2.txt")));
+
+    // 克隆之后才写入的同样不能混进去。
+    let later = sb.root.join("later");
+    let args = ["add", "--detach", later.to_str().unwrap()];
+    let other = Mapping::new(&repo.join("src/m3/f3.txt"));
+    let run = sb.pause_at(&repo, "cowwt", &args, "add.scanned");
+    other.fill(b'N');
+    ok(&run.resume());
+    assert_matches_commit(&sb, &later);
+    drop((map, other));
+}
+
+/// 缓存里读不了的目录只跳过它自己，其余照常处理，并指出是哪一个。
+#[cfg(unix)]
+#[test]
+fn an_unreadable_cache_directory_does_not_stop_compact() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) || unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    for root in [&repo, &wt] {
+        for name in ["open/a.js", "theirs/b.js", "ours/c.js"] {
+            write(&root.join("node_modules").join(name), &name.repeat(4000));
+        }
+    }
+    let (theirs, ours) = (
+        repo.join("node_modules/theirs"),
+        wt.join("node_modules/ours"),
+    );
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    for dir in [&theirs, &ours] {
+        std::fs::set_permissions(dir, mode(0o000)).unwrap();
+    }
+    let out = sb.cowwt(&repo, &["compact", "--fast", wt.to_str().unwrap()]);
+    for dir in [&theirs, &ours] {
+        std::fs::set_permissions(dir, mode(0o755)).unwrap();
+    }
+    let said = log(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    if cfg!(target_os = "macos") {
+        assert!(said.contains("新共享 41 个文件"), "{said}");
+    }
+    for dir in [&theirs, &ours] {
+        let line = format!("无法读取，已跳过: {}", dir.display());
+        assert!(said.contains(&line), "{said}");
+    }
+    assert_eq!(sb.status(&wt), "");
+}
+
+/// 挂在工作区里的另一个卷。
+#[cfg(target_os = "macos")]
+struct Volume(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Volume {
+    /// 在 `at` 上挂一个新的 APFS 卷；机器不允许时返回 `None`。
+    fn mount(image: &Path, at: &Path) -> Option<Self> {
+        let run = |args: &[&str]| {
+            std::process::Command::new("/usr/bin/hdiutil")
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let (image, at) = (image.to_str().unwrap(), at.to_str().unwrap());
+        let made = run(&[
+            "create", "-quiet", "-size", "20m", "-fs", "APFS", "-volname", "cowwt", image,
+        ]);
+        (made && run(&["attach", "-quiet", "-nobrowse", "-mountpoint", at, image]))
+            .then(|| Self(at.into()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.0)
+            .output();
+    }
+}
+
+/// 缓存放在另一个卷上（例如内存盘）时无法共享，但这不是错误。
+#[cfg(target_os = "macos")]
+#[test]
+fn a_cache_on_another_volume_is_not_an_error() {
+    let sb = Sandbox::new();
+    if !supports_compact(&sb) {
+        return;
+    }
+    let (repo, wt) = separate(&sb);
+    let (theirs, ours) = (repo.join("node_modules"), wt.join("node_modules"));
+    std::fs::create_dir(&ours).unwrap();
+    let Some(volume) = Volume::mount(&sb.root.join("other.dmg"), &ours) else {
+        return;
+    };
+    for root in [&theirs, &ours] {
+        for i in 0..5 {
+            write(
+                &root.join(format!("pkg/m{i}.js")),
+                &format!("{i}").repeat(30000),
+            );
+        }
+    }
+    let out = sb.cowwt(&repo, &["compact", "--fast", wt.to_str().unwrap()]);
+    let said = log(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("新共享 40 个文件"), "{said}");
+    assert!(said.contains("不支持 5 个"), "{said}");
+    assert!(!said.contains("os error"), "{said}");
+    for i in 0..5 {
+        let name = format!("pkg/m{i}.js");
+        assert_eq!(read(&ours.join(&name)), read(&theirs.join(&name)));
+    }
+    assert!(empty(&sb.state(&repo).join("txn")));
+    drop(volume);
 }

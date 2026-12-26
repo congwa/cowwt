@@ -389,9 +389,10 @@ pub fn place(
     clone_into(scan, &trusted, donor, tree)?;
     checkpoint::reach("add.cloned");
 
+    let (trusted, complete) = without_mapped(scan, trusted);
     let trusted = still_the_same(scan, trusted, donor)?;
     let mut staged = inspect(scan, &trusted, tree)?;
-    if target.verify_content {
+    if target.verify_content || !complete {
         let items = staged.iter().map(|(p, id)| scan.item(p, *id)).collect();
         let verdicts = evidence::check(tree, target.rules, &workspace, items)?;
         let mut verdicts = verdicts.into_iter();
@@ -588,6 +589,47 @@ pub fn reconcile(
     Ok(())
 }
 
+/// 克隆会带上“已锁定”一类的标志，这样的文件装不进目标，也删不掉；交给 git 写出。
+fn locked(id: &FileId) -> bool {
+    #[cfg(target_os = "macos")]
+    return id.flags & crate::fs::meta::LOCKED != 0;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+/// 去掉此刻被别的程序以可写方式映射着的源文件：经映射写入不更新时间戳，身份看不出改动，
+/// 克隆却已经带上了新内容。第二项为假表示无法查询其他进程，此时只能全部核对内容。
+///
+/// 必须在克隆之后、[`still_the_same`] 之前调用：映射在克隆时还在、此刻已经解除的，
+/// 解除时时间戳已经更新，由后者发现。
+#[cfg(target_os = "macos")]
+fn without_mapped(scan: &DonorScan, trusted: HashSet<usize>) -> (HashSet<usize>, bool) {
+    let key = |p: &Present| (p.id.dev, p.id.ino.0);
+    let wanted = scan
+        .present()
+        .filter(|(_, p)| trusted.contains(&p.entry) && p.id.is_file())
+        .map(|(_, p)| key(p))
+        .collect();
+    let (mapped, complete) = crate::fs::holders::mapped_writable(&wanted);
+    if mapped.is_empty() {
+        return (trusted, complete);
+    }
+    let kept = scan
+        .present()
+        .filter(|(_, p)| trusted.contains(&p.entry) && !mapped.contains(&key(p)))
+        .map(|(_, p)| p.entry)
+        .collect();
+    (kept, complete)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn without_mapped(_: &DonorScan, trusted: HashSet<usize>) -> (HashSet<usize>, bool) {
+    (trusted, true)
+}
+
 /// 内容有证据、且在目标提交中按同样方式检出的条目。
 fn vouched(
     scan: &DonorScan,
@@ -602,6 +644,7 @@ fn vouched(
         .filter(|f| scan.tainted.is_empty() || !scan.is_tainted(&f.rel))
         .flat_map(|f| &f.present)
         .filter(|p| p.id.kind != Kind::Symlink || rules.real_symlinks())
+        .filter(|p| !locked(&p.id))
         .collect();
     let items = list.iter().map(|p| scan.item(p, p.id)).collect();
     let ok = evidence::vouch(state_dir, donor, rules, workspace, items)?;

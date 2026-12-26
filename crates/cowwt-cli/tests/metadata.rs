@@ -154,3 +154,52 @@ fn times_and_permissions_stay_the_same() {
     assert_eq!(look(&file), before);
     assert_eq!(before.0, old);
 }
+
+/// 源里带“已锁定”标志的文件：克隆会把标志带过来，那样的文件装不进去，也删不掉。
+#[cfg(target_os = "macos")]
+#[test]
+fn locked_source_files_do_not_break_a_new_worktree() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/pkg/index.js"), &"x".repeat(9000));
+    let locked = [
+        repo.join("src/m1/f1.txt"),
+        repo.join("node_modules/pkg/index.js"),
+    ];
+    let flags = |how: &str| {
+        let done = std::process::Command::new("/usr/bin/chflags")
+            .arg(how)
+            .args(&locked)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    flags("uchg");
+    let wt = sb.root.join("wt");
+    let out = sb.git(&repo, &["worktree", "add", "-b", "w", wt.to_str().unwrap()]);
+    flags("nouchg");
+    let said = text(&ok(&out).stdout) + &text(&out.stderr);
+    assert!(!said.contains("警告"), "{said}");
+    assert_eq!(sb.status(&wt), "");
+    for path in &locked {
+        let copy = wt.join(path.strip_prefix(&repo).unwrap());
+        assert_eq!(read(&copy), read(path));
+        // 新文件可以照常修改和删除。
+        std::fs::write(&copy, "edited").unwrap();
+    }
+    assert!(sb.cloned(&repo.join("src/m2/f2.txt"), &wt.join("src/m2/f2.txt")));
+    let stray = std::fs::read_dir(&sb.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".cowwt-"))
+        .count();
+    assert_eq!(stray, 0);
+    ok(&sb.git(
+        &repo,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    ));
+    assert!(!wt.exists());
+}

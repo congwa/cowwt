@@ -45,7 +45,7 @@ pub use rename::rename_new;
 pub use rename::swap;
 pub use stat::{Kind, Stat};
 pub(crate) use tree::copy_dir_attrs;
-pub use tree::{clone_tree, copy_tree, scan_tree, TreeScan};
+pub use tree::{clone_tree, copy_tree, scan_readable, scan_tree, TreeScan};
 
 use cowwt_git_shim::lang::pick;
 use std::io;
@@ -275,7 +275,10 @@ pub fn remove_any(path: &Path) -> io::Result<()> {
 
 fn make_removable(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    meta::clear_acl(path)?;
+    {
+        meta::clear_acl(path)?;
+        meta::unlock(path, meta)?;
+    }
     if !meta.is_dir() {
         return Ok(());
     }

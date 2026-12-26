@@ -71,6 +71,16 @@ fn tree_beside(stage: &Path) -> PathBuf {
     stage.with_file_name(name)
 }
 
+/// 暂存区里还留着内容的那个目录，用于提示。
+fn leftover(stage: &Path) -> PathBuf {
+    let tree = tree_beside(stage);
+    if !stage.exists() && tree.exists() {
+        tree
+    } else {
+        stage.to_path_buf()
+    }
+}
+
 /// 删除暂存区。调用方必须已经确认其中没有悬而未决的内容。
 fn remove_stage(stage: &Path) -> io::Result<()> {
     remove_any(&tree_beside(stage)).and(remove_any(stage))
@@ -299,7 +309,7 @@ fn settle_all(repo: &Repo) -> Vec<String> {
             Err(e) => notes.push(tr!(
                 "未能收尾上次中断的操作，内容仍保留在 {}: {e:#}",
                 "could not finish the interrupted operation; its files are still in {}: {e:#}",
-                dead.header.stage.display()
+                leftover(&dead.header.stage).display()
             )),
         }
     }

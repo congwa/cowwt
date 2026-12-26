@@ -157,6 +157,12 @@ pub fn compact(args: &CompactArgs) -> Result<i32> {
                 for e in &r.errors {
                     eprintln!("  {e}");
                 }
+                for dir in &r.unreadable {
+                    eprintln!(
+                        "  {}",
+                        tr!("无法读取，已跳过: {dir}", "cannot read, skipped: {dir}")
+                    );
+                }
                 failed |= !r.errors.is_empty();
                 conflicts += r.conflicts;
             }
@@ -170,8 +176,8 @@ pub fn compact(args: &CompactArgs) -> Result<i32> {
         eprintln!(
             "{}",
             tr!(
-                "{conflicts} 个文件在处理期间出现了两个版本：较新的留在原处，另一个已保留，运行 cowwt recover list 查看",
-                "{conflicts} files ended up with two versions while being processed. The newer one is in place and the other was kept; run cowwt recover list to see it"
+                "{conflicts} 个文件在处理期间出现了两个版本：一个留在原处，另一个已保留，两个都可能含有新的改动，运行 cowwt recover list 查看",
+                "{conflicts} files ended up with two versions while being processed. One is in place and the other was kept, and either may hold new changes; run cowwt recover list to see it"
             )
         );
     }
