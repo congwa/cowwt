@@ -16,7 +16,7 @@ pub fn run(action: &RecoverAction) -> Result<i32> {
     recover::tidy(&repo);
     match action {
         RecoverAction::List => {
-            let kept = recover::list(&repo);
+            let kept = recover::list(&repo)?;
             // 没能收尾的操作里可能还有内容，不能说什么都没有。
             let unfinished = recover::abandoned(&repo);
             if unfinished > 0 {
@@ -40,7 +40,7 @@ pub fn run(action: &RecoverAction) -> Result<i32> {
             }
         }
         RecoverAction::Drop { id, yes } => {
-            if let Some(kept) = recover::list(&repo).iter().find(|k| k.id == *id) {
+            if let Some(kept) = recover::list(&repo)?.iter().find(|k| k.id == *id) {
                 show(kept);
                 if !yes && !confirmed()? {
                     println!("{}", pick("未删除", "Nothing was deleted"));

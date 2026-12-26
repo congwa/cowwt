@@ -9,8 +9,8 @@ mod rules;
 pub mod store;
 mod verify;
 
-pub use attributes::{hex, Workspace};
-pub use rules::{is_custom_filter, Class, Rules};
+pub use attributes::{hex, is_attributes_file, Workspace};
+pub use rules::{is_custom_filter, Class, Rules, ATTRIBUTES};
 pub use verify::{check, Item, Verdict};
 
 use crate::fs::{unique_sibling, FileId};

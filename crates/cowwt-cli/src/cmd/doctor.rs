@@ -161,10 +161,14 @@ fn check_leftovers(repo: &Repo) {
             ),
         );
     }
-    let kept = recover::list(repo);
+    let name = pick("保留的文件", "Kept files");
+    let kept = recover::list(repo).unwrap_or_else(|e| {
+        Line::bad(name, format!("{e:#}"));
+        Vec::new()
+    });
     if !kept.is_empty() {
         Line::bad(
-            pick("保留的文件", "Kept files"),
+            name,
             tr!(
                 "{} 组，运行 cowwt recover list 查看",
                 "{} groups. Run cowwt recover list to see them",

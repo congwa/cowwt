@@ -1,18 +1,22 @@
 //! 创建失败或中断时撤销一切，同时保证不删除别人放进来的内容。
 //!
-//! 只在向目标装入内容之前使用：此时目标里只应有 git 写下的 `.git`，登记里也没有索引。
-//! 出现任何别的东西都说明有人已经在使用这个工作区，整个保留。
+//! 只在向目标装入内容之前使用：此时目标里只应有 git 写下的 `.git`，登记里也没有索引。执行自定义
+//! 过滤器期间还会有提前装入的文件，见 [`Placed`]。出现任何别的东西，或者装入的文件被改过，
+//! 都说明有人已经在使用这个工作区，整个保留。
 //!
 //! 分支与原生 git 一样保留：无法证明它此刻仍只属于本次操作，别人可能刚用同名分支保存了提交。
 
-use crate::fs::{canonical, copy_dir_attrs};
+use crate::fs::{canonical, copy_dir_attrs, FileId, Kind};
+use crate::git::index::Index;
+use crate::git::tracked::{digest, local_path, Before};
 use crate::git::{Repo, Worktree};
 use crate::txn::registration::Registration;
-use crate::txn::{self, Txn};
+use crate::txn::{self, Merged, Txn};
 use crate::{checkpoint, interrupt, ui};
 use anyhow::Result;
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 提示中最多逐个列出的条目数。
@@ -39,14 +43,54 @@ impl Foreign {
     }
 }
 
+/// 已经装入目标的文件，以及它们装入时的样子。
+pub struct Placed {
+    pub index: Index,
+    pub before: Before,
+    pub merged: Merged,
+}
+
+impl Placed {
+    /// 去掉 `files` 中仍与装入时完全相同的文件，剩下的都属于别人。
+    fn exclude_ours(&self, root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
+        let entries = self.index.entries.iter().filter(|e| e.is_submodule());
+        let submodules: HashSet<PathBuf> = entries.map(|e| local_path(&e.path)).collect();
+        let is_ours = |rel: &PathBuf| {
+            let path = root.join(rel);
+            let Ok(now) = FileId::read(&path) else {
+                return false;
+            };
+            // 子模块检出为空目录，里面有内容时列出的是其中的文件。
+            if now.kind == Kind::Dir {
+                return self.merged.made.contains(rel) || submodules.contains(rel);
+            }
+            // 单独改名装入的，改名更新了 ctime，要另外比较内容。
+            if let Some((id, content)) = self.merged.renamed.get(rel) {
+                return id.same_object(&now)
+                    && id.same_except_ctime(&now)
+                    && digest(&path).is_ok_and(|d| d == *content);
+            }
+            self.before.holds(root, rel, &now)
+        };
+        files.into_iter().filter(|rel| !is_ours(rel)).collect()
+    }
+}
+
 impl Rollback<'_> {
-    pub fn run(self, created: &Worktree, mine: &Registration, txn: Option<Txn>) {
+    /// `placed` 是已经装入目标的文件。
+    pub fn run(
+        self,
+        created: &Worktree,
+        mine: &Registration,
+        txn: Option<Txn>,
+        placed: Option<Placed>,
+    ) {
         let _shield = interrupt::shield();
         ui::detail(pick(
             "回滚未完成的工作区",
             "rolling back the unfinished worktree",
         ));
-        if let Err(e) = self.undo(created, mine, txn) {
+        if let Err(e) = self.undo(created, mine, txn, placed.as_ref()) {
             ui::warn(&tr!(
                 "未能清理 {0}，已保留: {e:#}",
                 "could not clean up {0}, so it was kept: {e:#}",
@@ -55,7 +99,13 @@ impl Rollback<'_> {
         }
     }
 
-    fn undo(&self, created: &Worktree, mine: &Registration, txn: Option<Txn>) -> Result<()> {
+    fn undo(
+        &self,
+        created: &Worktree,
+        mine: &Registration,
+        txn: Option<Txn>,
+        placed: Option<&Placed>,
+    ) -> Result<()> {
         let dst = &created.root;
         let mut txn = match txn {
             Some(txn) => txn,
@@ -98,6 +148,10 @@ impl Rollback<'_> {
         }
         let empty = txn.stage().join("empty");
         let found = contents(&old).and_then(|files| {
+            let files = match placed {
+                Some(placed) => placed.exclude_ours(&old, files),
+                None => files,
+            };
             if !files.is_empty() {
                 return Ok(Foreign {
                     files,

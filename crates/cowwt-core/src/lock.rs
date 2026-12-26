@@ -45,11 +45,18 @@ impl FileLock {
         }
     }
 
-    /// 立即独占一个已经存在的文件；不存在或被占用时返回 `None`。
-    pub fn existing(path: &Path) -> Option<Self> {
-        let f = OpenOptions::new().read(true).append(true).open(path).ok()?;
-        f.try_lock().ok()?;
-        Some(Self(f))
+    /// 立即独占一个已经存在的文件；不存在或被占用时返回 `Ok(None)`。没有权限等其他情况
+    /// 是错误：那里可能还有需要处理的内容，不能当作没有。
+    pub fn existing(path: &Path) -> io::Result<Option<Self>> {
+        let f = match OpenOptions::new().read(true).append(true).open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        match f.try_lock() {
+            Ok(()) => Ok(Some(Self(f))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
     }
 
     /// 通过持锁的句柄读取内容。Windows 上别的句柄读不到被独占的文件。

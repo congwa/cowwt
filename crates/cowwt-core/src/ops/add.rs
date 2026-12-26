@@ -4,7 +4,8 @@
 //! 备好缓存 → 确认空工作区没有被别人用过 → 不覆盖地一次装入并写入索引 → 执行 post-checkout。
 //! 分支、参数校验与最终内容全部由 git 决定。
 //!
-//! 装入之前目标里只有 `.git`，可以完整撤销；装入之后一律保留。全程只认最初创建的那个目录
+//! 装入之前可以完整撤销，装入之后一律保留。自定义过滤器要看到已经检出的文件，因此执行期间
+//! 会按索引的顺序提前装入一部分；这些文件的身份都有记录，仍然可以撤销。全程只认最初创建的那个目录
 //! 与它的登记，不按路径重新查找仓库。
 //!
 //! 登记之后不再写任何引用：用户可能已经在新工作区里提交，分支只能由 git 登记时改动一次。
@@ -13,17 +14,17 @@ use super::fill::worktree_roots;
 use super::populate::{
     install_caches, prepare_caches, register_repo, sources, CacheJob, CacheReport, Ready,
 };
-use super::rollback::Rollback;
+use super::rollback::{Placed, Rollback};
 use crate::config::{Config, Mode, Verify};
 use crate::evidence::Rules;
-use crate::fs::{canonical, unique_sibling, Anchor};
+use crate::fs::{canonical, unique_sibling, Anchor, Stat};
 use crate::git::args::AddArgs;
 use crate::git::cmd::{capture, exit_code, speaks_english};
 use crate::git::donor::{self, checkout_config_in, Selected};
-use crate::git::filters::{self, Filters};
+use crate::git::filters::{Filters, Runner};
 use crate::git::index::Index;
 use crate::git::repo::{resolve_git_dir, REGISTRY_WAIT};
-use crate::git::tracked::{self, DonorScan, Target};
+use crate::git::tracked::{self, local_path, DonorScan, Target};
 use crate::git::{hooks, Git, Repo, Worktree};
 use crate::sched::{self, quota};
 use crate::txn::registration::{self, Registration};
@@ -32,7 +33,7 @@ use crate::{checkpoint, interrupt, ui};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -111,12 +112,17 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     let (mine, dir) = match bound {
         Ok(bound) => bound,
         Err(e) => {
+            // 说不清它属于谁，任何登记都不能动。
             ui::warn(&tr!(
-                "{0} 没有创建完整，已保留: {e:#}\n请先用 git status 查看其中的内容，再决定保留还是用 git worktree remove 删除",
-                "{0} is incomplete and was kept: {e:#}\ncheck it with git status before you decide to keep it or remove it with git worktree remove",
+                "{0} 没有创建完整，已保留，也没有注销任何登记: {e:#}\n请先查看其中的内容和 git worktree list，再决定如何处理",
+                "{0} is incomplete and was kept, and no registration was removed: {e:#}\ncheck its content and git worktree list before you decide what to do with it",
                 dst.display()
             ));
-            return Ok(Outcome::Failed(FATAL));
+            return Ok(Outcome::Failed(if interrupt::requested() {
+                interrupt::EXIT_CODE
+            } else {
+                FATAL
+            }));
         }
     };
     let trees = match repo.worktrees() {
@@ -146,10 +152,15 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
         dir,
         txn: None,
         state: Cell::new(State::Preparing),
+        placed: RefCell::default(),
     };
     let result = work.create();
     let Work {
-        dir, txn, state, ..
+        dir,
+        txn,
+        state,
+        placed,
+        ..
     } = work;
     let failed = match &result {
         Ok(done) => done.reset_code != 0,
@@ -161,10 +172,10 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
             Ok(done) => done.reset_code,
             Err(_) => FATAL,
         };
-        if let State::Preparing = state.get() {
+        if let State::Preparing | State::Filtering = state.get() {
             // Windows 上句柄打开期间目录无法移动。
             drop(dir);
-            rollback.run(&created, &mine, txn);
+            rollback.run(&created, &mine, txn, placed.into_inner());
             mine.release();
             if let Err(e) = result {
                 if !interrupt::requested() {
@@ -185,9 +196,6 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     if let Some(txn) = txn {
         txn.finish();
     }
-    let intact = done.intact && dir.in_place() && mine.is_linked();
-    let git_dir = mine.dir().to_path_buf();
-    mine.release();
     if !parsed.quiet {
         ui::note(&done.summary(started));
     }
@@ -198,32 +206,51 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
     // hook 可能运行很久，不能让后台去重一直等着它。
     drop(foreground);
     drop(active);
-    if !intact {
+    checkpoint::reach("add.finishing");
+    let unchanged =
+        || dir.in_place() && mine.is_linked() && mine.same_head(&repo).is_ok_and(|same| same);
+    let changed = || {
         ui::warn(&tr!(
             "{} 在创建期间被移走、换掉，或者被提交、切换到了别的版本；其余缓存没有带入，也没有执行 post-checkout hook",
             "{} was moved, replaced or switched to another commit in the meantime, so the remaining caches were not brought along and the post-checkout hook was not run",
             dst.display()
         ));
-        return Ok(Outcome::Failed(1));
+        Ok(Outcome::Failed(1))
+    };
+    if !done.intact || !unchanged() {
+        mine.release();
+        return changed();
     }
     if interrupt::requested() {
         // 工作区已经完整，与 hook 执行期间被中断一样保留它。
+        mine.release();
         return Ok(Outcome::Done(interrupt::EXIT_CODE));
     }
     let commit = created.head.as_deref().unwrap_or_default();
     let site = hooks::Site {
         dir: &dir,
-        git_dir: &git_dir,
+        git_dir: mine.dir(),
+    };
+    // hook 会收到提交 ID，因此在执行它的前一刻再核对一次；标记也留到此时，hook 不应看到它。
+    let ready = || {
+        let still = unchanged();
+        mine.release();
+        still
     };
     // 工作区此时已经完整可用，hook 无法启动只影响退出码，不能再触发回滚或重试。
-    let code = hooks::run_post_checkout(git, &site, commit).unwrap_or_else(|e| {
-        ui::warn(&tr!(
-            "post-checkout hook 未能执行: {e:#}",
-            "could not run the post-checkout hook: {e:#}"
-        ));
-        1
-    });
-    Ok(Outcome::Done(code))
+    let ran = hooks::run_post_checkout(git, &site, commit, &ready);
+    mine.release();
+    match ran {
+        Ok(Some(code)) => Ok(Outcome::Done(code)),
+        Ok(None) => changed(),
+        Err(e) => {
+            ui::warn(&tr!(
+                "post-checkout hook 未能执行: {e:#}",
+                "could not run the post-checkout hook: {e:#}"
+            ));
+            Ok(Outcome::Done(1))
+        }
+    }
 }
 
 /// 把路径原样写入 git 的指针文件。
@@ -350,6 +377,8 @@ impl Created {
 enum State {
     /// 只写过私有目录。
     Preparing,
+    /// 正在执行自定义过滤器，提前装入的文件都有记录。
+    Filtering,
     /// 已经开始写入目标。
     Writing,
 }
@@ -368,6 +397,8 @@ struct Work<'a> {
     dir: Anchor,
     txn: Option<Txn>,
     state: Cell<State>,
+    /// 执行过滤器期间失败时，已经装入目标的文件。
+    placed: RefCell<Option<Placed>>,
 }
 
 impl Work<'_> {
@@ -479,6 +510,8 @@ impl Work<'_> {
         let index = self.mine.draft_index();
         let root = &self.created.root;
         let mut cmd = self.repo.git.detached(self.mine.dir(), root, &index);
+        Filters::read(self.repo.git.detached(self.mine.dir(), root, &index))?
+            .conceal_index(&mut cmd);
         // 相对当前目录，而当前目录就是最初打开的那个。
         cmd.env("GIT_WORK_TREE", ".");
         #[cfg(unix)]
@@ -580,8 +613,10 @@ impl Work<'_> {
         out.intact = install_caches(
             &job,
             ready,
+            git_dir,
             &self.dir,
-            &|| self.intact(),
+            // 切换到别的提交之后，忽略规则也不再是核对过的那一份。
+            &|| self.intact() && self.mine.same_head(self.repo).is_ok_and(|same| same),
             &ask,
             &mut out.caches,
         )?;
@@ -670,12 +705,8 @@ impl Work<'_> {
         };
         let mut git = plain(tree);
         filters.disable(&mut git)?;
-        let mut code = self.check_out(git, &["--reset"])?;
-        if code == 0 && !filters.is_empty() {
-            code = filters::apply(&filters, &plain, repo.hash, tree, &index, &self.dir)?;
-        }
         let mut out = Created {
-            reset_code: code,
+            reset_code: self.check_out(git, &["--reset"])?,
             adopted,
             total: scan.as_ref().map_or(0, DonorScan::total),
             source: selected.as_ref().map(|s| s.donor.root.clone()),
@@ -695,22 +726,49 @@ impl Work<'_> {
 
         let mut data = std::fs::read(&index)?;
         // 解析不了的格式原样写入，git 会自行核对内容。
-        let mut parsed = match Index::parse(data.clone(), repo.hash) {
-            Ok(parsed) => {
-                let before = tracked::Before::read(&parsed, tree, filters.ignores_ctime)?;
-                Some((before, parsed))
-            }
+        let mut known = match Index::parse(data.clone(), repo.hash) {
+            Ok(index) => Some(Placed {
+                before: tracked::Before::read(&index, tree, filters.ignores_ctime)?,
+                index,
+                merged: txn::Merged::default(),
+            }),
+            // 要逐个执行过滤器就必须读懂索引，否则由 git 从头检出。
+            Err(e) if !filters.is_empty() => return Err(e),
             Err(_) => None,
+        };
+        let filtered = match &mut known {
+            Some(p) if !filters.is_empty() => {
+                let found = filters.select(plain(tree), &p.index, tree)?;
+                if !found.is_empty() {
+                    // 装入一部分之后仍可能要撤销，那时必须认得出别人的改动。
+                    p.before = tracked::Before::exact(&p.index, tree)?;
+                }
+                found
+            }
+            _ => Vec::new(),
         };
 
         checkpoint::reach("add.installing");
         interrupt::check()?;
         let lock = self.mine.begin(repo)?;
         anyhow::ensure!(self.intact(), registration::gone());
+        if !filtered.is_empty() {
+            let mut placed = known.take().context("index")?;
+            self.state.set(State::Filtering);
+            let done = self.run_filters(&filters, &filtered, tree, &index, &mut placed);
+            if !matches!(done, Ok(0)) {
+                *self.placed.borrow_mut() = Some(placed);
+                out.reset_code = done?;
+                return Ok(out);
+            }
+            known = Some(placed);
+        }
         // 从这里开始只剩改名，不再响应中断：别人随时可能改动已经装入的内容，不能再撤回。
         let _shield = interrupt::shield();
         self.state.set(State::Writing);
-        let merged = txn::merge(&self.dir, tree)?;
+        let mut unknown = txn::Merged::default();
+        let merged = known.as_mut().map_or(&mut unknown, |k| &mut k.merged);
+        txn::merge(&self.dir, tree, merged)?;
         checkpoint::reach("add.installed");
         for rel in &merged.occupied {
             ui::warn(&tr!(
@@ -719,16 +777,17 @@ impl Work<'_> {
                 rel.display()
             ));
         }
-        if let Some((before, parsed)) = &mut parsed {
-            tracked::reconcile(parsed, self.dir.path(), before, &merged.renamed)?;
-            data = parsed.patched();
+        if let Some(k) = &mut known {
+            let root = self.dir.path();
+            tracked::reconcile(&mut k.index, root, &mut k.before, &k.merged.renamed)?;
+            data = k.index.patched();
         }
         checkpoint::reach("add.indexing");
         lock.commit(&data, &index)?;
         // 核对与写入之间仍可能有改动。在此之后的，与原生检出完成之后的改动没有区别。
-        if let Some((before, parsed)) = &mut parsed {
-            if before.recheck(parsed, self.dir.path())? {
-                lock.commit(&parsed.patched(), &index)?;
+        if let Some(k) = &mut known {
+            if k.before.recheck(&mut k.index, self.dir.path())? {
+                lock.commit(&k.index.patched(), &index)?;
             }
         }
         drop(lock);
@@ -737,6 +796,44 @@ impl Work<'_> {
         out.intact = self.intact() && self.mine.same_head(repo)?;
         self.install_caches(caches, &mut out)?;
         Ok(out)
+    }
+}
+
+impl Work<'_> {
+    /// 按索引的顺序逐个执行过滤器，返回第一个不为零的退出码。
+    ///
+    /// 与原生检出时一样，每个过滤器执行时，排在它前面的文件都已在目标里，后面的还没有。
+    fn run_filters(
+        &self,
+        filters: &Filters,
+        list: &[usize],
+        tree: &Path,
+        index: &Path,
+        placed: &mut Placed,
+    ) -> Result<i32> {
+        let git = &self.repo.git;
+        let ask = || git.detached(self.mine.dir(), self.dir.path(), index);
+        let mut runner = Runner::new(filters, &ask, &placed.index, tree, &self.dir);
+        let mut next = 0;
+        for &i in list {
+            let merged = &mut placed.merged;
+            txn::place(&self.dir, tree, &placed.index, next..i, merged)?;
+            next = i;
+            // 原生检出时，执行过滤器之前已经建好文件所在的目录。
+            let rel = local_path(&placed.index.entries[i].path);
+            txn::make_parents(&self.dir, &rel, merged)?;
+            let code = runner.run(&placed.index, i)?;
+            if code != 0 {
+                return Ok(code);
+            }
+            interrupt::check()?;
+            // 过滤器可能执行很久，继续写入之前要重新确认。
+            anyhow::ensure!(self.intact(), registration::gone());
+            let id = placed.before.note(tree, &rel)?;
+            placed.index.adopt(i, &Stat::from(&id));
+        }
+        runner.finish()?;
+        Ok(0)
     }
 }
 

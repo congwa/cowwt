@@ -32,39 +32,41 @@ Run git read-tree in that directory         Fill in the differences without touc
 Prepare caches: allowlist ∩ content the target worktree really ignores
                 → relocate absolute paths in the staging area
   ▼
-Confirm the target was not moved,           Everything can be undone before this point;
-replaced or used                            nothing is rolled back after it
+Confirm the target was not moved, replaced or used
+  ▼
+Run custom filters, if any,                 Everything can be undone before this point;
+one by one in index order                   nothing is rolled back after it
   ▼
 Install source files, write the index and install caches, never overwriting
   ▼
 post-checkout hook                          Arguments, environment and exit code match plain git
 ```
 
-If cloning the source files fails, the private directory is emptied and git checks everything out from scratch. If the parent directory is not writable and no private directory can be created, or if the command of a custom filter refers to a file in the repository, git checks out directly into the target without overwriting files that were there before it started.
+If cloning the source files fails, the private directory is emptied and git checks everything out from scratch. If the parent directory is not writable and no private directory can be created, git checks out directly into the target without overwriting files that were there before it started.
 
 **No ref is written after registration.** Someone may already have committed in the new worktree, and `git reset` would move the branch back to the commit creation started from. So the checkout uses `git read-tree` with that commit given explicitly; the branch, `HEAD` and the reflog are written only once, by git, during registration.
 
-**Custom filters run in the target directory** and their output goes to the private directory, so they see the same paths as in a plain checkout.
+**Custom filters run in the target directory and see the same files as in a plain checkout.** A filter can read other files in any way, such as through a wildcard or a script, and its command does not reveal what it depends on. So the files that come before it in the index are installed first, then that one filter runs, and so on; `index.lock` is held meanwhile, as in a plain checkout. The identity of every file installed early is recorded, along with a digest of its content if it was only just written, so a cancelled or failed run can still be undone completely, while files someone has changed are recognized and kept. Standard Git LFS does not depend on its directory and is checked out in the private directory as usual.
 
-**Only the directory this run created is written to.** Others may reuse the path or the name while a worktree is being created. If the target is nested in the main worktree and gets moved away, looking upwards from the old path even finds the main repository. So the target directory is opened right after registration, and a random marker is left in `.git/worktrees/<name>` until creation ends. From then on, writes go through the open directory and git commands are given the registration directory explicitly; nothing is looked up by path again. If the directory is moved or replaced, if its `.git` now points to another repository, or if someone has already staged, committed or changed the worktree config in it, writing stops and everything is left in place.
+**Only the directory this run created is written to.** Others may reuse the path or the name while a worktree is being created. If the target is nested in the main worktree and gets moved away, looking upwards from the old path even finds the main repository. So the target directory is opened right after registration, and a random marker is left in `.git/worktrees/<name>` until creation ends. Before writing the marker, cowwt confirms that this registration points back to the directory: `.git` may just have been changed to point to another worktree. If that cannot be confirmed, no registration is removed. From then on, writes go through the open directory and git commands are given the registration directory explicitly; nothing is looked up by path again. If the directory is moved or replaced, if its `.git` now points to another repository, or if someone has already staged, committed or changed the worktree config in it, writing stops and everything is left in place.
 
-Whether caches and `.env` are ignored is checked again right before installation, using the ignore files actually present in the target. Anything no longer ignored is not brought along.
+Whether caches and `.env` are ignored is checked right before each item is installed, using the ignore files present in the target at that moment. Anything no longer ignored is not brought along. If another commit has been checked out, nothing more is installed. The commit is checked once more right before post-checkout runs; if it has changed, the hook is not run, so it never receives an outdated commit ID.
 
 During installation, directories with the same name are merged; files with the same name are left as they are and reported. Changes made after installation are never overwritten, and `git status` shows them.
 
-If the checkout fails or an interrupt arrives before installation starts, the target should contain only `.git` and the registration should have no index. Rolling back relies on that:
+If the checkout fails or an interrupt arrives before installation starts, the target should contain only `.git` and the files installed early for filters, and the registration should have no index. Rolling back relies on that:
 
 | Situation | Action |
 | --- | --- |
 | The marker does not match: the path now holds someone else's worktree | Touch nothing |
-| The directory has any file, or someone staged, committed, switched branches or changed the worktree config in it | Keep the directory, registration and index, and list the evidence |
+| The directory has any other file, a file installed early was changed, or someone staged, committed, switched branches or changed the worktree config in it | Keep the directory, registration and index, and list the evidence |
 | Anything else | Delete the directory and unregister it by its marker |
 
 The branch is kept, as plain git does: someone may have just saved commits on a branch of the same name, and nothing proves that it belongs only to this run. If the target directory already existed, the same empty directory is left behind.
 
 If an interrupt arrives after installation has started, installation finishes and the worktree is kept; the hook is skipped and the exit code is 130.
 
-If the process is killed, its journal stays in `.git/cowwt/journal`. The next worktree command finishes the cleanup from it. If the staging area cannot be read because of permissions or I/O errors, nothing is cleaned up and no permissions are changed: the journal is kept and reported until the problem is fixed. Every journal record has a checksum; if the journal is damaged or incomplete, nothing is deleted either, and the locations of the journal and the staging area are reported.
+If the process is killed, its journal stays in `.git/cowwt/journal`. The next worktree command finishes the cleanup from it. If the journal, the staging area or the marker in it cannot be read because of permissions or I/O errors, nothing is cleaned up and no permissions are changed: everything is kept, and the unreadable file is named, until the problem is fixed. Every journal record has a checksum; if the journal is damaged or incomplete, nothing is deleted either, and the locations of the journal and the staging area are reported.
 
 ## Sharing after the fact
 
@@ -76,7 +78,7 @@ If the process is killed, its journal stays in `.git/cowwt/journal`. The next wo
 | Windows ReFS | Opens the target exclusively, compares, then shares in place with block cloning; skips files other programs have open |
 | macOS | Prepares a replacement in the staging area and swaps it with the original, then checks who still has the old file open; swaps back if it is in use or has changed |
 
-Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt recover` to view them or put them back; cowwt never deletes them on its own. If a directory in there cannot be read, or the original location is unknown, putting files back moves nothing; fix the problem and try again. Links are not followed when files are put back, so they always stay inside the original worktree.
+Files whose owner cannot be determined go to `.git/cowwt/recovered`. Use `cowwt recover` to view them or put them back; cowwt never deletes them on its own. If a directory in there cannot be read, or the original location is unknown, putting files back moves nothing; fix the problem and try again. Links are not followed when files are put back, so they always stay inside the original worktree. If a directory above the worktree has been replaced by a link, nothing is put back and the files stay where they are.
 
 On macOS, the git index must be updated for files that were swapped. Before that, the new content is checked once more, and cowwt waits until the second of its last change has passed: common builds of git compare times by the second, so updating too early would hide edits made within that second.
 

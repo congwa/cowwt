@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 内容会影响其他文件检出结果的文件。
 const RULE_FILES: [&str; 2] = [".gitattributes", ".lfsconfig"];
@@ -421,15 +422,51 @@ pub fn place(
 ///
 /// 只在索引自己看不出改动时才需要：写入后把 mtime 恢复原样，只有 ctime 会变，而 git 在 Windows
 /// 上记的是创建时间，`core.trustctime` 为假时则完全不比较它。
-pub struct Before(Option<HashMap<PathBuf, FileId>>);
+#[derive(Default)]
+pub struct Before {
+    ids: Option<HashMap<PathBuf, FileId>>,
+    /// 刚刚写入的文件的内容摘要：在时间戳前进之前再改动，身份可能看不出变化。
+    recent: HashMap<PathBuf, u128>,
+}
+
+/// 时间戳的精度：HFS+ 按秒记录，FAT 是两秒；Linux 只在时钟中断时更新，最长约 10 毫秒。
+fn is_recent(id: &FileId, now: SystemTime) -> bool {
+    const SECOND: i64 = 1_000_000_000;
+    let tick = if id.ctime % SECOND == 0 {
+        2 * SECOND
+    } else {
+        SECOND / 50
+    };
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(now.as_nanos()).is_ok_and(|now| now - id.ctime <= tick)
+}
 
 impl Before {
     /// `ignores_ctime` 是用户的配置。
     pub fn read(index: &Index, tree: &Path, ignores_ctime: bool) -> Result<Self> {
         if !cfg!(windows) && !ignores_ctime {
-            return Ok(Self(None));
+            return Ok(Self::default());
         }
-        Ok(Self(Some(Self::collect(index, tree)?)))
+        Ok(Self {
+            ids: Some(Self::collect(index, tree)?),
+            recent: HashMap::new(),
+        })
+    }
+
+    /// 记下全部文件，此后的任何改动都能由 [`Self::holds`] 看出，不受时间戳精度影响。
+    pub fn exact(index: &Index, tree: &Path) -> Result<Self> {
+        let ids = Self::collect(index, tree)?;
+        let now = SystemTime::now();
+        let recent = ids.iter().filter(|(_, id)| is_recent(id, now));
+        let recent = recent.map(|(rel, _)| rel.clone()).collect();
+        let recent = sched::map(Channel::Read, recent, |rel: PathBuf| {
+            let content = digest(&tree.join(&rel))?;
+            Ok((rel, content))
+        })?;
+        Ok(Self {
+            ids: Some(ids),
+            recent: recent.into_iter().collect(),
+        })
     }
 
     fn collect(index: &Index, tree: &Path) -> Result<HashMap<PathBuf, FileId>> {
@@ -449,9 +486,29 @@ impl Before {
         Ok(found.into_iter().flatten().collect())
     }
 
+    /// `tree` 中的 `rel` 刚刚写好，返回它的身份。
+    pub fn note(&mut self, tree: &Path, rel: &Path) -> Result<FileId> {
+        let path = tree.join(rel);
+        let id = FileId::read(&path)?;
+        self.recent.insert(rel.to_path_buf(), digest(&path)?);
+        if let Some(ids) = &mut self.ids {
+            ids.insert(rel.to_path_buf(), id);
+        }
+        Ok(id)
+    }
+
+    /// `root` 中的 `rel` 与记下的完全相同。只用于 [`Self::exact`]。
+    pub fn holds(&self, root: &Path, rel: &Path, now: &FileId) -> bool {
+        self.ids.as_ref().and_then(|ids| ids.get(rel)) == Some(now)
+            && self
+                .recent
+                .get(rel)
+                .is_none_or(|content| digest(&root.join(rel)).is_ok_and(|d| d == *content))
+    }
+
     /// 索引写好之后再核对一次：作废在此期间又被改动的条目，返回是否需要重写索引。
     pub fn recheck(&self, index: &mut Index, root: &Path) -> Result<bool> {
-        let Some(before) = &self.0 else {
+        let Some(before) = &self.ids else {
             return Ok(false);
         };
         let now = Self::collect(index, root)?;
@@ -466,8 +523,11 @@ impl Before {
         Ok(found)
     }
 
+    /// 索引自己就能看出改动时总是返回 `true`。
     fn unchanged(&self, rel: &Path, now: &FileId) -> bool {
-        self.0.as_ref().is_none_or(|ids| ids.get(rel) == Some(now))
+        self.ids
+            .as_ref()
+            .is_none_or(|ids| ids.get(rel) == Some(now))
     }
 }
 
@@ -521,7 +581,7 @@ pub fn reconcile(
         } else {
             index.invalidate(i);
         }
-        if let Some(before) = &mut before.0 {
+        if let Some(before) = &mut before.ids {
             before.insert(rel, now);
         }
     }
@@ -684,4 +744,39 @@ pub fn digest(path: &Path) -> Result<u128> {
     let mut data = Vec::new();
     open_nofollow(path)?.read_to_end(&mut data)?;
     Ok(xxhash_rust::xxh3::xxh3_128(&data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn coarse_timestamps_stay_recent_for_longer() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut id = FileId::read(file.path()).unwrap();
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        id.ctime = 5_000_000_000;
+        assert!(is_recent(&id, at(5_900)) && !is_recent(&id, at(7_001)));
+        id.ctime = 5_000_000_001;
+        assert!(is_recent(&id, at(5_010)) && !is_recent(&id, at(5_100)));
+        // 时间来自别处、比本机快。
+        assert!(is_recent(&id, at(4_000)));
+    }
+
+    #[test]
+    fn exact_records_notice_edits_the_timestamps_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, rel) = (dir.path().join("f"), Path::new("f"));
+        std::fs::write(&path, "aaa").unwrap();
+        let mut before = Before {
+            ids: Some(HashMap::new()),
+            ..Before::default()
+        };
+        let id = before.note(dir.path(), rel).unwrap();
+        assert!(before.holds(dir.path(), rel, &id));
+        std::fs::write(&path, "bbb").unwrap();
+        // 假定身份看不出变化。
+        assert!(!before.holds(dir.path(), rel, &id));
+    }
 }

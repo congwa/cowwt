@@ -84,16 +84,43 @@ fn interrupt(id: u32) {
     unsafe { libc::kill(id as i32, libc::SIGINT) };
 }
 
+fn executable(path: &Path, script: &str) {
+    write(path, script);
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(path, mode).unwrap();
+}
+
 /// 有两个提交，并且检出时会停在过滤器里的仓库。
-fn slow_repo(sb: &Sandbox) -> (PathBuf, Gate) {
+fn repo_with_slow_filter(sb: &Sandbox, driver: &str, smudge: &str) -> PathBuf {
     let repo = sb.repo("repo");
-    write(&repo.join(".gitattributes"), "slow.bin filter=slow\n");
+    write(
+        &repo.join(".gitattributes"),
+        &format!("slow.bin filter={driver}\n"),
+    );
     write(&repo.join("slow.bin"), "slow\n");
     sb.commit(&repo, "slow file");
+    let key = format!("filter.{driver}.smudge");
+    ok(&sb.native(&repo, &["config", &key, smudge]));
+    repo
+}
+
+/// 停在私有目录里准备源码的阶段：目标还是空的，索引也没有被占用。用替身代替 Git LFS，
+/// 它是唯一不在目标目录里执行的过滤器。
+fn slow_repo(sb: &Sandbox) -> (PathBuf, Gate) {
+    let gate = Gate::new(sb, "smudge");
+    executable(
+        &sb.shims().join("git-lfs"),
+        &format!("#!/bin/sh\n{}\nexec cat\n", gate.script()),
+    );
+    let repo = repo_with_slow_filter(sb, "lfs", "git-lfs smudge -- %f");
+    (repo, gate)
+}
+
+/// 停在自定义过滤器里：排在前面的文件已经在目标里，索引被占用。
+fn custom_repo(sb: &Sandbox) -> (PathBuf, Gate) {
     let gate = Gate::new(sb, "smudge");
     let smudge = format!("{}; cat", gate.script());
-    ok(&sb.native(&repo, &["config", "filter.slow.smudge", &smudge]));
-    (repo, gate)
+    (repo_with_slow_filter(sb, "slow", &smudge), gate)
 }
 
 /// 停在 git 写好登记、cowwt 还没有认定归属的时刻。
@@ -540,11 +567,89 @@ fn advice_after_a_crash_names_the_right_worktree() {
     assert_eq!(sb.status(&moved), "");
 }
 
+/// 停在交换之后强制终止，并让暂存区里留下某个文件唯一的一份内容。返回那个文件、日志与暂存区。
+#[cfg(target_os = "macos")]
+fn leave_the_only_copy_staged(sb: &Sandbox, repo: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::io::Write;
+    ok(&sb.native(repo, &["worktree", "add", "--detach", "../wt"]));
+    settle();
+    let path = sb.root.join("wt/src/m1/f1.txt");
+    let mut old = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let args = ["compact", "--fast", "--all"];
+    let run = sb.pause_at(repo, "cowwt", &args, "compact.swapped");
+    old.write_all(b"the only copy\n").unwrap();
+    drop(old);
+    run.kill();
+    let state = sb.state(repo);
+    let only = |dir: &Path| {
+        let mut entries = std::fs::read_dir(dir).unwrap();
+        entries.next().unwrap().unwrap().path()
+    };
+    let (journal, stage) = (only(&state.join("journal")), only(&state.join("txn")));
+    (path, journal, stage)
+}
+
+/// 任何一处读不到都说明不了没有内容：不清理，说明原因，修好权限之后照常收尾。
+#[cfg(target_os = "macos")]
+#[test]
+fn unreadable_state_never_costs_the_only_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    // 标记读不到时，日志可能同时丢了最后一条记录。
+    for (what, dropped) in [
+        ("marker", false),
+        ("marker", true),
+        ("stage", false),
+        ("stage", true),
+        ("journal", false),
+        ("journals", false),
+    ] {
+        let sb = Sandbox::new();
+        if !sb.supports_cow() {
+            return;
+        }
+        let repo = sb.repo("repo");
+        let (path, journal, stage) = leave_the_only_copy_staged(&sb, &repo);
+        let intact = std::fs::read_to_string(&journal).unwrap();
+        if dropped {
+            let at = intact.trim_end().rfind('\n').unwrap() + 1;
+            std::fs::write(&journal, &intact[..at]).unwrap();
+        }
+        let at = match what {
+            "marker" => stage.join("swapping"),
+            "stage" => stage.clone(),
+            "journal" => journal.clone(),
+            _ => journal.parent().unwrap().to_path_buf(),
+        };
+        let mode = at.metadata().unwrap().permissions();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let context = format!("{what} {dropped}");
+        for _ in 0..2 {
+            let said = log(ok(&sb.cowwt(&repo, &["recover", "list"])));
+            assert!(said.contains("没能收尾"), "{context}: {said}");
+            assert!(!said.contains("没有保留的文件"), "{context}: {said}");
+            assert!(said.contains("无法读取"), "{context}: {said}");
+            assert!(said.contains(at.to_str().unwrap()), "{context}: {said}");
+        }
+        let code = sb.cowwt(&sb.root, &["uninstall"]).status.code();
+        std::fs::set_permissions(&at, mode).unwrap();
+        assert_eq!(code, Some(1), "{context}");
+        std::fs::write(&journal, &intact).unwrap();
+        ok(&sb.cowwt(&repo, &["recover", "list"]));
+        assert!(read(&path).ends_with("the only copy\n"), "{context}");
+        assert!(!journal.exists() && !stage.exists(), "{context}");
+    }
+}
+
 /// 日志损坏或缺了一截时，暂存区里可能是唯一一份内容，不能据此清理。
 #[cfg(target_os = "macos")]
 #[test]
 fn a_damaged_journal_never_costs_the_only_copy() {
-    use std::io::Write;
     // 依次为：完整记录损坏、丢掉最后一条记录、最后一条记录残缺。
     for damage in ["altered", "dropped", "torn", "header"] {
         let sb = Sandbox::new();
@@ -552,28 +657,7 @@ fn a_damaged_journal_never_costs_the_only_copy() {
             return;
         }
         let repo = sb.repo("repo");
-        ok(&sb.native(&repo, &["worktree", "add", "--detach", "../wt"]));
-        settle();
-        let path = sb.root.join("wt/src/m1/f1.txt");
-        let mut old = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        let args = ["compact", "--fast", "--all"];
-        let run = sb.pause_at(&repo, "cowwt", &args, "compact.swapped");
-        old.write_all(b"the only copy\n").unwrap();
-        drop(old);
-        run.kill();
-        let state = sb.state(&repo);
-        let only = |dir: &Path| {
-            std::fs::read_dir(dir)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path()
-        };
-        let (journal, stage) = (only(&state.join("journal")), only(&state.join("txn")));
+        let (path, journal, stage) = leave_the_only_copy_staged(&sb, &repo);
         let intact = std::fs::read_to_string(&journal).unwrap();
         let at = intact.trim_end().rfind('\n').unwrap() + 1;
         assert!(intact[at..].contains("Swapping"), "{intact}");
@@ -638,4 +722,321 @@ fn restoring_never_leaves_the_worktree() {
         assert!(!kept.exists(), "{rel}");
     }
     assert_eq!(read(&wt.join("a.txt")), "alpha\n");
+}
+
+/// 认定归属之前，`.git` 被改成指向另一棵工作区：那一棵的登记不能受影响。
+#[test]
+fn the_registration_of_another_worktree_is_never_claimed() {
+    for cancel in [false, true] {
+        for relative in ["false", "true"] {
+            let sb = Sandbox::new();
+            let repo = sb.repo("repo");
+            ok(&sb.native(&repo, &["config", "worktree.useRelativePaths", relative]));
+            let other = [
+                "worktree",
+                "add",
+                "--no-checkout",
+                "-b",
+                "second",
+                "../other",
+            ];
+            ok(&sb.native(&repo, &other));
+            let other = sb.root.join("other");
+            let before = snapshot(&repo.join(".git/worktrees/other"));
+            let wt = sb.root.join("wt");
+            let gate = stop_while_registering(&sb, &repo, &wt);
+            let run = spawn(&sb, &repo, &["worktree", "add", "-b", "first", "../wt"]);
+            gate.wait();
+            std::fs::copy(other.join(".git"), wt.join(".git")).unwrap();
+            if cancel {
+                interrupt(run.id());
+            }
+            gate.open();
+            let out = run.wait_with_output().unwrap();
+            let context = format!("{cancel} {relative}: {}", log(&out));
+            let code = if cancel { 130 } else { 128 };
+            assert_eq!(out.status.code(), Some(code), "{context}");
+            assert!(
+                snapshot(&repo.join(".git/worktrees/other")) == before,
+                "{context}"
+            );
+            ok(&sb.native(&other, &["status"]));
+            assert_eq!(registered(&sb, &repo), 3, "{context}");
+            assert!(!wt.join("a.txt").exists(), "{context}");
+        }
+    }
+}
+
+/// 每一项缓存都在装入的前一刻核对，不论规则写在哪里、是怎样变化的。
+#[test]
+fn ignore_rules_are_checked_right_before_installing() {
+    for how in ["edit", "exclude", "global", "switch", "tracked"] {
+        let sb = Sandbox::new();
+        let repo = sb.repo("repo");
+        let global = sb.root.join("ignore");
+        let own = repo.join(".gitignore");
+        write(&own, "");
+        sb.commit(&repo, "no rules");
+        let (file, exclude) = (repo.join(".git/info/exclude"), "/.env\n/node_modules/\n");
+        match how {
+            "exclude" => write(&file, exclude),
+            "global" => {
+                write(&global, exclude);
+                let path = global.to_str().unwrap();
+                ok(&sb.native(&repo, &["config", "core.excludesFile", path]));
+            }
+            _ => write(&own, exclude),
+        }
+        write(&repo.join("b.txt"), "b\n");
+        sb.commit(&repo, "rules");
+        write(&repo.join(".env"), "DEMO=yes\n");
+        write(&repo.join("node_modules/index.js"), "x\n");
+        let hook = repo.join(".git/hooks/post-checkout");
+        let told = sb.root.join("told");
+        let script = format!("#!/bin/sh\necho \"$2\" > '{}'\n", told.display());
+        executable(&hook, &script);
+        let wt = sb.root.join("wt");
+        let args = ["worktree", "add", "-b", "first", "../wt"];
+        let run = sb.pause_at(&repo, "git", &args, "add.cache-installing");
+        assert!(!wt.join(".env").exists());
+        match how {
+            "edit" => write(&wt.join(".gitignore"), "cache/\n"),
+            "exclude" => write(&file, ""),
+            "global" => write(&global, ""),
+            "switch" => {
+                let args = [
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "switch",
+                    "-q",
+                    "--detach",
+                    "HEAD~1",
+                ];
+                ok(&sb.native(&wt, &args));
+            }
+            _ => {
+                write(&wt.join(".env"), "tracked\n");
+                ok(&sb.native(&wt, &["add", "-f", ".env"]));
+                std::fs::remove_file(wt.join(".env")).unwrap();
+            }
+        }
+        let out = run.resume();
+        let context = format!("{how}: {}", log(&out));
+        assert!(!wt.join(".env").exists(), "{context}");
+        let untracked = said(&sb, &wt, &["ls-files", "-o", "--exclude-standard"]);
+        assert_eq!(untracked, "", "{context}");
+        if how == "switch" {
+            assert!(!out.status.success() && !told.exists(), "{context}");
+        } else {
+            ok(&out);
+            assert_eq!(read(&told).trim(), rev(&sb, &wt, "HEAD"), "{context}");
+        }
+    }
+}
+
+/// 前几项已经装入之后规则才变化，后面的同样不带入。
+#[test]
+fn ignore_rules_are_checked_for_every_item() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join(".gitignore"), "node_modules/\ntarget/\n");
+    sb.commit(&repo, "rules");
+    write(&repo.join("node_modules/index.js"), "x\n");
+    write(&repo.join("target/out"), "x\n");
+    let wt = sb.root.join("wt");
+    let args = ["worktree", "add", "-b", "first", "../wt"];
+    let run = sb.pause_at(&repo, "git", &args, "add.cache-installed");
+    assert!(wt.join("node_modules").exists() && !wt.join("target").exists());
+    write(&wt.join(".gitignore"), "node_modules/\n");
+    let out = run.resume();
+    ok(&out);
+    assert_eq!(sb.status(&wt), " M .gitignore\n", "{}", log(&out));
+    assert!(!wt.join("target").exists());
+}
+
+/// 全部内容装好之后、执行 hook 之前提交或切换分支：hook 不会收到过期的提交。
+#[test]
+fn hooks_never_receive_a_stale_commit() {
+    for how in ["commit", "switch"] {
+        let sb = Sandbox::new();
+        let repo = sb.repo("repo");
+        write(&repo.join("b.txt"), "b\n");
+        sb.commit(&repo, "second");
+        let told = sb.root.join("told");
+        let args = ["worktree", "add", "-b", "first", "../wt"];
+        let run = sb.pause_at(&repo, "git", &args, "add.finishing");
+        let wt = sb.root.join("wt");
+        let act: &[&str] = if how == "commit" {
+            &["commit", "-q", "--allow-empty", "-m", "mine"]
+        } else {
+            &["switch", "-q", "--detach", "HEAD~1"]
+        };
+        ok(&sb.native(&wt, act));
+        let script = format!("#!/bin/sh\necho \"$2\" > '{}'\n", told.display());
+        executable(&repo.join(".git/hooks/post-checkout"), &script);
+        let head = rev(&sb, &wt, "HEAD");
+        let out = run.resume();
+        assert_eq!(out.status.code(), Some(1), "{how}: {}", log(&out));
+        assert!(!told.exists(), "{how}: {}", log(&out));
+        assert_eq!(rev(&sb, &wt, "HEAD"), head, "{how}");
+        assert!(
+            !repo.join(".git/worktrees/wt/cowwt-owner").exists(),
+            "{how}"
+        );
+    }
+}
+
+/// 工作区上方的目录换成链接之后，不能顺着它把文件放到别处。
+#[test]
+fn restoring_never_follows_links_above_the_worktree() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("repo");
+    std::fs::create_dir_all(sb.root.join("top/parent")).unwrap();
+    let args = ["worktree", "add", "-b", "doomed", "../top/parent/wt"];
+    let run = sb.pause_at(&repo, "git", &args, "add.caching");
+    let wt = sb.root.join("top/parent/wt");
+    write(&wt.join("docs/mine"), "mine\n");
+    interrupt(run.id());
+    let run = run.until("rollback.quarantined");
+    write(&wt.join("marker"), "");
+    run.resume();
+    let kept = sb.state(&repo).join("recovered");
+    let kept = std::fs::read_dir(kept).unwrap().next().unwrap().unwrap();
+    let id = kept.file_name().into_string().unwrap();
+    let elsewhere = sb.root.join("elsewhere");
+    for level in ["top/parent", "top"] {
+        std::fs::create_dir_all(elsewhere.join("parent")).unwrap();
+        let (at, moved) = (sb.root.join(level), sb.root.join("moved"));
+        std::fs::rename(&at, &moved).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &at).unwrap();
+        let out = sb.cowwt(&repo, &["recover", "restore", &id]);
+        assert!(!out.status.success(), "{level}: {}", log(&out));
+        assert!(log(&out).contains(at.to_str().unwrap()), "{}", log(&out));
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(elsewhere.join("parent")).unwrap().count(),
+            0
+        );
+        assert_eq!(read(&kept.path().join("files/docs/mine")), "mine\n");
+        std::fs::remove_file(&at).unwrap();
+        std::fs::rename(&moved, &at).unwrap();
+    }
+    // 上级目录整个不在了，逐级重新建立。
+    std::fs::rename(sb.root.join("top"), sb.root.join("moved")).unwrap();
+    ok(&sb.cowwt(&repo, &["recover", "restore", &id]));
+    assert_eq!(read(&wt.join("docs/mine")), "mine\n");
+    assert!(!kept.path().exists());
+}
+
+/// 自定义过滤器执行期间，已经检出的文件在目标里。取消时全部撤销，别人的改动除外。
+#[test]
+fn cancelling_a_custom_filter_keeps_only_the_work_of_others() {
+    for edit in ["", "a.txt", "src/m1/f1.txt", "new/mine"] {
+        let sb = Sandbox::new();
+        let gate = Gate::new(&sb, "smudge");
+        let repo = repo_with_slow_filter(&sb, "slow", &format!("{}; cat", gate.script()));
+        write(&repo.join("z/b.bin"), "z\n");
+        write(&repo.join("z/.gitattributes"), "*.bin filter=slow\n");
+        ok(&sb.native(&repo, &["config", "filter.slow.smudge", "cat"]));
+        std::fs::remove_file(repo.join(".gitattributes")).unwrap();
+        sb.commit(&repo, "only the last file is slow");
+        let smudge = format!("{}; cat", gate.script());
+        ok(&sb.native(&repo, &["config", "filter.slow.smudge", &smudge]));
+        let wt = sb.root.join("wt");
+        let run = spawn(&sb, &repo, &["worktree", "add", "-b", "first", "../wt"]);
+        gate.wait();
+        assert_eq!(read(&wt.join("a.txt")), "alpha\n");
+        assert!(wt.join("src/m1/f1.txt").exists() && !wt.join("z/b.bin").exists());
+        if !edit.is_empty() {
+            // 长度不变，再把修改时间恢复原样，只有 ctime 或内容能看出改动。
+            let at = wt.join(edit);
+            let old = std::fs::read(&at).unwrap_or_else(|_| b"mine".to_vec());
+            let time = at.metadata().and_then(|m| m.modified()).ok();
+            write(&at, &"m".repeat(old.len()));
+            if let Some(time) = time {
+                let file = std::fs::File::options().write(true).open(&at).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        }
+        interrupt(run.id());
+        gate.open();
+        let out = run.wait_with_output().unwrap();
+        let said = log(&out);
+        assert_eq!(out.status.code(), Some(130), "{edit}: {said}");
+        assert_eq!(wt.exists(), !edit.is_empty(), "{edit}: {said}");
+        if edit.is_empty() {
+            assert_eq!(registered(&sb, &repo), 1);
+            continue;
+        }
+        assert!(said.contains(&format!("\n  {edit}\n")), "{edit}: {said}");
+        assert_eq!(said.matches("\n  ").count(), 1, "只列出别人的: {said}");
+        assert!(read(&wt.join(edit)).starts_with("mm"), "{edit}");
+        assert_eq!(registered(&sb, &repo), 2);
+    }
+}
+
+/// 过滤过的文件在索引里有完整的记录，之后 `git status` 不必再执行过滤器。
+#[test]
+fn filtered_files_are_recorded_in_the_index() {
+    let sb = Sandbox::new();
+    let repo = repo_with_slow_filter(&sb, "gen", "tr a-z A-Z");
+    write(&repo.join("dir/a.bin"), "a\n");
+    write(&repo.join("dir/.gitattributes"), "*.bin filter=gen\n");
+    write(&repo.join("dir/z.txt"), "z\n");
+    sb.commit(&repo, "filtered inside a directory");
+    let ran = sb.root.join("ran");
+    let clean = format!("echo x >> '{}'; tr A-Z a-z", ran.display());
+    ok(&sb.native(&repo, &["config", "filter.gen.clean", &clean]));
+    ok(&sb.git(&repo, &["worktree", "add", "-b", "first", "../wt"]));
+    let wt = sb.root.join("wt");
+    assert_eq!(read(&wt.join("dir/a.bin")), "A\n");
+    // 避开索引与文件在同一时刻写入时 git 自己的重新核对。
+    let recorded = said(&sb, &wt, &["ls-files", "--debug", "dir/a.bin", "slow.bin"]);
+    assert_eq!(recorded.matches("size: 2").count(), 1, "{recorded}");
+    assert_eq!(recorded.matches("size: 5").count(), 1, "{recorded}");
+    assert_eq!(sb.status(&wt), "");
+}
+
+/// 自定义过滤器执行期间与原生检出一样占用索引：别人无法在其中暂存，但可以改动文件。
+#[test]
+fn a_custom_filter_holds_the_index_like_native_git() {
+    let sb = Sandbox::new();
+    let (repo, gate) = custom_repo(&sb);
+    let wt = sb.root.join("wt");
+    let run = spawn(&sb, &repo, &["worktree", "add", "-b", "first", "../wt"]);
+    gate.wait();
+    write(&wt.join("y"), "mine");
+    let add = sb.native(&wt, &["add", "y"]);
+    assert!(text(&add.stderr).contains("index.lock"), "{}", log(&add));
+    write(&wt.join("a.txt"), "ALPHA\n");
+    write(&wt.join("src/m1/f1.txt"), "early\n");
+    gate.open();
+    ok(&run.wait_with_output().unwrap());
+    assert_eq!(
+        said(&sb, &wt, &["status", "--porcelain"]),
+        " M a.txt\n M src/m1/f1.txt\n?? y\n"
+    );
+    assert_eq!(read(&wt.join("a.txt")), "ALPHA\n");
+}
+
+/// 自定义过滤器执行期间，目录变成了另一个仓库：不再继续写入。
+#[test]
+fn a_custom_filter_stops_when_the_directory_becomes_another_repository() {
+    let sb = Sandbox::new();
+    let (repo, gate) = custom_repo(&sb);
+    write(&repo.join(".env"), "DEMO=yes\n");
+    let wt = sb.root.join("wt");
+    let run = spawn(&sb, &repo, &["worktree", "add", "-b", "first", "../wt"]);
+    gate.wait();
+    std::fs::rename(wt.join(".git"), wt.join("old-pointer")).unwrap();
+    ok(&sb.native(&wt, &["init", "-q"]));
+    gate.open();
+    let out = run.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(128), "{}", log(&out));
+    assert!(!wt.join("slow.bin").exists() && !wt.join("src/m2").exists());
+    assert!(!wt.join(".env").exists());
+    assert!(wt.join(".git/HEAD").exists() && wt.join("old-pointer").exists());
 }

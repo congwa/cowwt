@@ -72,7 +72,7 @@ pub fn run(git: &Git, worktree: &Path, here: Option<&Path>) -> Result<CacheRepor
         || target.in_place() && resolve_git_dir(&dst).is_some_and(|d| canonical(&d) == git_dir);
     let ready = prepare_caches(&job, txn.stage(), &ask)?;
     interrupt::check()?;
-    let complete = install_caches(&job, ready, &target, &intact, &ask, &mut report)?;
+    let complete = install_caches(&job, ready, &git_dir, &target, &intact, &ask, &mut report)?;
     txn.finish();
     if complete {
         mark_filled(&git_dir);

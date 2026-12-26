@@ -6,7 +6,7 @@ use super::fill::worktree_roots;
 use super::populate::register_repo;
 use crate::config::Config;
 use crate::evidence::store::{self, Record};
-use crate::fs::{scan_tree, FileId, Kind, Stat};
+use crate::fs::{canonical, scan_tree, FileId, Kind, Stat};
 use crate::git::cmd::succeeds;
 use crate::git::donor::{wanted, Donor};
 use crate::git::index::{replace_locked, Index};
@@ -248,7 +248,8 @@ fn pair_key(from: &FileId, to: &FileId) -> u64 {
 }
 
 fn one(repo: &Repo, source: &mut Source, tree: &Worktree, options: Options) -> Result<Report> {
-    let root = &tree.root;
+    // 保留文件时会记下它，其中不能有链接。
+    let root = &canonical(&tree.root);
     let state = repo.state_dir();
     let volume = FileId::read(root)?.dev;
     let _turn = if options.dry_run {

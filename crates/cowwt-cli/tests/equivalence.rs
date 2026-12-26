@@ -550,6 +550,67 @@ fn filters_run_in_the_new_worktree() {
     }
 }
 
+/// 过滤器可以用任何方式读取已经检出的文件。原生检出时，索引中排在前面的都已就位，
+/// 后面的都还没有。
+#[test]
+fn filters_see_the_files_checked_out_before_them() {
+    let commands = [
+        // 通配符、间接调用、只在有些时候存在的文件。
+        "cat *.conf 2>/dev/null || echo DEFAULT; cat",
+        "sh ../smudge.sh",
+        "cat z.conf 2>/dev/null || echo NONE; cat",
+        "find . | sort; cat",
+        // 工作区自己的索引与环境。
+        "git rev-parse --git-path index; echo \"$GIT_WORK_TREE,$GIT_INDEX_FILE\"; cat",
+        "test -f d/a.txt && (cd d && git rev-parse --show-toplevel --show-prefix); cat",
+        // 失败但不是必需的，git 使用未经过滤的内容。
+        "cat a.conf; exit 3",
+    ];
+    for smudge in commands {
+        let sb = Sandbox::new();
+        let repo = sb.repo("repo");
+        for (rel, content) in [
+            (".gitattributes", "*.gen filter=demo\n"),
+            ("+first.gen", "排在属性文件之前\n"),
+            ("a.conf", "seed\n"),
+            ("d/a.txt", "a\n"),
+            ("d/b.gen", "b\n"),
+            ("d/c.txt", "c\n"),
+            ("e/+x.own", "x\n"),
+            ("e/.gitattributes", "*.own filter=demo\n"),
+            ("e/deep/y.own", "y"),
+            ("f/whole/a.txt", "a\n"),
+            ("f/whole/b.txt", "b\n"),
+            ("x.gen", "body\n"),
+            (" lead.gen", "body\n"),
+            ("empty.gen", ""),
+            ("z.conf", "later\n"),
+        ] {
+            write(&repo.join(rel), content);
+        }
+        sb.commit(&repo, "filtered");
+        write(&sb.root.join("smudge.sh"), "cat a.conf 2>/dev/null; cat\n");
+        ok(&sb.native(&repo, &["config", "filter.demo.smudge", smudge]));
+        ok(&sb.native(&repo, &["config", "filter.demo.clean", "cat"]));
+        ok(&sb.native(&repo, &["worktree", "add", "--detach", "../wt"]));
+        let wt = sb.root.join("wt");
+        let expected = snapshot(&wt);
+        for verify in [false, true] {
+            ok(&sb.native(&repo, &["worktree", "remove", "--force", "../wt"]));
+            let args = ["add", "--verify", "--detach", "../wt"];
+            let skip = usize::from(!verify);
+            let out = sb.cowwt(&repo, &[&args[..1], &args[1 + skip..]].concat());
+            ok(&out);
+            let got = snapshot(&wt);
+            for (rel, (_, content)) in &expected {
+                let mine = got.get(rel).map(|(_, c)| text(c));
+                assert_eq!(mine, Some(text(content)), "{smudge} {verify} {rel}");
+            }
+            assert!(got == expected, "{smudge} {verify}");
+        }
+    }
+}
+
 /// 成功后的提示由 cowwt 代为输出，各种语言环境与标题都要与原生一致。
 #[test]
 fn success_message_matches_native() {

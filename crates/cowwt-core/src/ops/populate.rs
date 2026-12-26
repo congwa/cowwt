@@ -7,17 +7,17 @@ use crate::fs::{self, overlay, scan_tree, unique_sibling, write_atomic, Anchor, 
 use crate::git::baseline::Baseline;
 use crate::git::cmd::pipe;
 use crate::git::donor::{local_root, wanted, Donor};
-use crate::git::tracked::{self, Unknown};
+use crate::git::tracked::{self, local_path, Unknown};
 use crate::git::{Git, Repo, Worktree};
 use crate::lock::{self, FileLock};
 use crate::pattern::Match;
 use crate::relocate::{relocate, Cache, Move};
 use crate::txn::{self, Installed};
 use crate::{checkpoint, interrupt, ui};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -25,6 +25,8 @@ use std::process::Command;
 const MAX_PLAIN_COPY: u64 = 1 << 20;
 /// 源的内容在克隆期间发生变化时，总共尝试的次数。
 const ATTEMPTS: usize = 2;
+/// 装入一项之前，因为规则文件又有变化而重新询问的次数上限。
+const MAX_ASKS: usize = 5;
 
 /// 带到新工作区的内容。
 #[derive(Debug, Default)]
@@ -196,6 +198,12 @@ enum Ignored {
 /// 按目标工作区的规则判断。目录名要带结尾斜杠，这样即使目标中还不存在，
 /// `node_modules/` 这类规则也能匹配。
 fn ignored(ask: Ask, names: &[String]) -> Result<Vec<Ignored>> {
+    let found = matching(ask, names)?;
+    Ok(found.into_iter().map(|(verdict, _)| verdict).collect())
+}
+
+/// 同 [`ignored`]，并给出匹配的规则所在的文件；没有匹配时为空。
+fn matching(ask: Ask, names: &[String]) -> Result<Vec<(Ignored, PathBuf)>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -207,10 +215,13 @@ fn ignored(ask: Ask, names: &[String]) -> Result<Vec<Ignored>> {
     )?;
     // 每个条目输出“来源、行号、规则、路径”四段，顺序与输入一致。
     let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
-    let found: Vec<Ignored> = names
+    let found: Vec<(Ignored, PathBuf)> = names
         .iter()
         .zip(fields.as_chunks::<4>().0)
-        .map_while(|(name, group)| (group[3] == name.as_bytes()).then(|| verdict(group[2])))
+        .map_while(|(name, group)| {
+            let found = (verdict(group[2]), local_path(group[0]));
+            (group[3] == name.as_bytes()).then_some(found)
+        })
         .collect();
     ensure!(
         found.len() == names.len(),
@@ -235,6 +246,80 @@ fn verdict(rule: &[u8]) -> Ignored {
 
 /// 目录里的规则文件会改变其余内容是否被忽略。
 const IGNORE_FILE: &str = ".gitignore";
+
+/// 目标里此刻的规则对一批条目的判断，以及作出判断时各个规则文件的样子。
+struct Judged {
+    found: HashMap<String, Ignored>,
+    /// 决定判断结果的文件；不存在的也要记下，它随时可能出现。
+    inputs: Vec<(PathBuf, Option<FileId>)>,
+}
+
+impl Judged {
+    fn new(job: &CacheJob, ask: Ask, git_dir: &Path, names: &[String]) -> Result<Self> {
+        let common = &job.repo.common_dir;
+        let mut files: BTreeSet<PathBuf> = [
+            common.join("info/exclude"),
+            common.join("config"),
+            git_dir.join("config.worktree"),
+            // 已被跟踪的文件不算被忽略。
+            git_dir.join("index"),
+        ]
+        .into();
+        for name in names {
+            let above = Path::new(name).ancestors().skip(1);
+            files.extend(above.map(|dir| job.dst.join(dir).join(IGNORE_FILE)));
+        }
+        // 先记下文件的样子再询问，询问期间的改动才不会漏掉。
+        let mut inputs = look(&files);
+        let mut found = matching(ask, names)?;
+        // 用户级的规则文件要问过才知道在哪里。
+        let more: BTreeSet<PathBuf> = found
+            .iter()
+            .filter(|(_, from)| !from.as_os_str().is_empty())
+            .map(|(_, from)| job.dst.join(from))
+            .filter(|from| !files.contains(from))
+            .collect();
+        if !more.is_empty() {
+            inputs.extend(look(&more));
+            found = matching(ask, names)?;
+        }
+        let found = names.iter().cloned().zip(found.into_iter().map(|f| f.0));
+        Ok(Self {
+            found: found.collect(),
+            inputs,
+        })
+    }
+
+    /// 判断依据的文件都没有变过。
+    fn holds(&self) -> bool {
+        self.inputs
+            .iter()
+            .all(|(path, id)| FileId::read(path).ok() == *id)
+    }
+
+    /// 装入 `item` 不会多出未跟踪的文件。整个目录核对过的，现在也必须整个被忽略。
+    fn allows(&self, item: &Ready) -> bool {
+        item.names.iter().all(|name| match self.found.get(name) {
+            Some(Ignored::Whole) => true,
+            Some(Ignored::Contents) => !name.ends_with('/'),
+            _ => false,
+        })
+    }
+}
+
+fn look(files: &BTreeSet<PathBuf>) -> Vec<(PathBuf, Option<FileId>)> {
+    let mut out = Vec::new();
+    for path in files {
+        let id = FileId::read(path).ok();
+        if id.is_some_and(|id| id.kind == fs::Kind::Symlink) {
+            let real = fs::canonical(path);
+            let id = FileId::read(&real).ok();
+            out.push((real, id));
+        }
+        out.push((path.clone(), id));
+    }
+    out
+}
 
 /// 找出 `scan` 中没有被忽略的内容，路径相对 `rel`。
 fn exposed(ask: Ask, rel: &Path, scan: &TreeScan) -> Result<HashSet<PathBuf>> {
@@ -329,46 +414,63 @@ pub fn prepare_caches(job: &CacheJob, stage: &Path, ask: Ask) -> Result<Vec<Read
 /// 把备好的内容装入目标目录。只剩改名，不响应中断：别的程序随时可能改动已经装入的内容，
 /// 不能再撤回。`intact` 判断目标是否仍是原处的那个工作区，一旦不是就停下，返回 `false`。
 ///
-/// `ask` 使用目标里实际的规则文件：准备期间用户可能改过，或者保留了自己的那一份。
+/// 每一项都在装入的前一刻，按目标里此刻的规则文件确认仍被忽略：用户随时可能改动它们，
+/// 或者切换到别的提交。`git_dir` 是目标私有的 git 目录，`ask` 处在目标的上下文里。
 pub fn install_caches(
     job: &CacheJob,
     ready: Vec<Ready>,
+    git_dir: &Path,
     target: &Anchor,
     intact: &dyn Fn() -> bool,
     ask: Ask,
     report: &mut CacheReport,
 ) -> Result<bool> {
     let _shield = interrupt::shield();
-    if ready.is_empty() || !intact() {
-        return Ok(intact());
-    }
-    let names: Vec<String> = ready.iter().flat_map(|r| r.names.clone()).collect();
-    let mut still = match ignored(ask, &names) {
-        Ok(found) => found.into_iter(),
-        Err(e) => {
-            ui::warn(&tr!(
-                "未能带入缓存: {e:#}",
-                "could not bring caches along: {e:#}"
-            ));
-            return Ok(intact());
-        }
-    };
-    for item in ready {
-        // 整个目录核对过的，现在也必须整个被忽略。逐项取完，保持与后面的条目对齐。
-        let exposed = item.names.iter().zip(still.by_ref()).filter(|(name, i)| {
-            *i == Ignored::No || (*i == Ignored::Contents && name.ends_with('/'))
-        });
-        if exposed.count() > 0 {
+    let mut left = VecDeque::from(ready);
+    let mut judged: Option<Judged> = None;
+    while !left.is_empty() {
+        checkpoint::reach("add.cache-installing");
+        let mut tries = 0;
+        let current = loop {
+            if !intact() {
+                return Ok(false);
+            }
+            if let Some(judged) = judged.take_if(|j| j.holds()) {
+                break judged;
+            }
+            let names: Vec<String> = left.iter().flat_map(|r| r.names.clone()).collect();
+            tries += 1;
+            let asked = if tries > MAX_ASKS {
+                Err(anyhow!(pick(
+                    "忽略规则一直在变化",
+                    "the ignore rules keep changing"
+                )))
+            } else {
+                Judged::new(job, ask, git_dir, &names)
+            };
+            match asked {
+                Ok(new) => judged = Some(new),
+                Err(e) => {
+                    ui::warn(&tr!(
+                        "未能带入缓存: {e:#}",
+                        "could not bring caches along: {e:#}"
+                    ));
+                    return Ok(intact());
+                }
+            }
+        };
+        let Some(item) = left.pop_front() else {
+            break;
+        };
+        let allowed = current.allows(&item);
+        judged = Some(current);
+        if !allowed {
             let name = slashed(&item.rel);
             ui::warn(&tr!(
                 "{name} 在新工作区中没有被忽略，未带入",
                 "{name} is not ignored in the new worktree and was not brought along"
             ));
             continue;
-        }
-        checkpoint::reach("add.cache-installing");
-        if !intact() {
-            return Ok(false);
         }
         let name = slashed(&item.rel);
         let is_file = matches!(&item.how, How::Install(at) if !at.is_dir() || at.is_symlink());

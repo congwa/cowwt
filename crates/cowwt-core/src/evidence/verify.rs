@@ -4,7 +4,7 @@ use super::attributes::{hex, Blobs};
 use super::rules::Class;
 use super::{Rules, Workspace};
 use crate::fs::{open_nofollow, FileId, Kind};
-use crate::git::cmd::pipe;
+use crate::git::cmd::{fits_batch, pipe, random_marker};
 use crate::git::index::HashKind;
 use crate::git::tracked::local_path;
 use crate::sched::{self, Channel};
@@ -158,14 +158,11 @@ fn check_converted(
     list: &[usize],
     out: &mut [Verdict],
 ) -> Result<()> {
-    use std::hash::{BuildHasher, Hasher};
-    let random = || std::hash::RandomState::new().build_hasher().finish();
-    let marker = format!("cowwt-{:016x}{:016x}", random(), random());
-    // 查询以换行分隔，带换行的路径无法表达。
+    let marker = random_marker();
     let list: Vec<usize> = list
         .iter()
         .copied()
-        .filter(|&i| !items[i].path.contains(&b'\n'))
+        .filter(|&i| fits_batch(&items[i].path))
         .collect();
     let mut input = Vec::new();
     for &i in &list {

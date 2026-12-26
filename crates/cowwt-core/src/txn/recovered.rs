@@ -3,6 +3,7 @@
 use crate::fs::{copy_file, remove_any, rename_new, unique_sibling, write_atomic, Anchor};
 use crate::git::Repo;
 use anyhow::{bail, Context, Result};
+use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -16,7 +17,7 @@ const FILES: &str = "files";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Info {
-    /// 文件原来所在的工作区。
+    /// 文件原来所在的工作区，不经过任何链接。
     root: PathBuf,
     /// Unix 秒。
     kept_at: u64,
@@ -121,13 +122,24 @@ fn remove_empty(dir: &Path) -> io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
-pub fn list(repo: &Repo) -> Vec<Kept> {
+/// 保留区存在却读不到时返回错误，不能当作没有内容。
+pub fn list(repo: &Repo) -> Result<Vec<Kept>> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(base(repo))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let home = base(repo);
+    let read = |e| {
+        Err::<Vec<Kept>, io::Error>(e)
+            .with_context(|| tr!("无法读取 {}", "cannot read {}", home.display()))
+    };
+    let entries = match std::fs::read_dir(&home) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return read(e),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return read(e),
+        };
         let info = std::fs::read(entry.path().join(INFO))
             .ok()
             .and_then(|b| serde_json::from_slice::<Info>(&b).ok());
@@ -152,11 +164,11 @@ pub fn list(repo: &Repo) -> Vec<Kept> {
         });
     }
     out.sort_by(|a, b| (a.kept_at, &a.id).cmp(&(b.kept_at, &b.id)));
-    out
+    Ok(out)
 }
 
 fn find(repo: &Repo, id: &str) -> Result<Kept> {
-    match list(repo).into_iter().find(|k| k.id == id) {
+    match list(repo)?.into_iter().find(|k| k.id == id) {
         Some(kept) => Ok(kept),
         None => bail!(tr!("没有编号为 {id} 的内容", "nothing is kept under {id}")),
     }
@@ -188,6 +200,60 @@ fn parent_of(root: &Anchor, rel: &Path, id: &str) -> io::Result<Option<Anchor>> 
         }
         held = Some(next?);
     }
+    Ok(held)
+}
+
+/// `path` 从根目录开始的第一个链接，包括 `path` 自己。
+fn first_link(path: &Path) -> io::Result<Option<&Path>> {
+    let mut all: Vec<&Path> = path.ancestors().collect();
+    all.reverse();
+    for at in all {
+        match at.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(at)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// 打开原来的工作区目录，不存在时建立。记录的位置不经过链接，现在途中出现了链接，说明上级
+/// 目录已被换掉，穿过去就会放到别处。
+fn open_root(root: &Path) -> Result<Anchor> {
+    let direct = || {
+        if let Some(link) = first_link(root)? {
+            bail!(tr!(
+                "{} 现在是一个链接，不能确定这些文件是否仍属于它指向的位置",
+                "{} is a link now, so these files may not belong where it points",
+                link.display()
+            ));
+        }
+        Ok(())
+    };
+    direct()?;
+    let mut missing = Vec::new();
+    let mut at = root;
+    while !super::exists(at)? {
+        missing.push(at.file_name().context("no such directory")?);
+        at = at.parent().context("no such directory")?;
+    }
+    let mut held = Anchor::open(at)?;
+    let real = |held: &Anchor| -> Result<()> {
+        // 核对与打开之间也可能换掉。
+        direct()?;
+        anyhow::ensure!(
+            held.in_place(),
+            pick("上级目录刚刚被换掉", "a parent directory was just replaced")
+        );
+        Ok(())
+    };
+    real(&held)?;
+    // 缺少的部分逐级建立在已经打开的目录里。
+    for name in missing.into_iter().rev() {
+        held = held.child(name, true)?;
+    }
+    real(&held)?;
     Ok(held)
 }
 
@@ -233,9 +299,13 @@ pub fn restore(repo: &Repo, id: &str) -> Result<Vec<PathBuf>> {
         )
     })?;
     let mut out = Vec::new();
-    std::fs::create_dir_all(&root)?;
-    let target = Anchor::open(&root)
-        .with_context(|| tr!("无法放回 {}", "cannot restore {}", root.display()))?;
+    let target = open_root(&root).with_context(|| {
+        tr!(
+            "没有放回任何文件，它们仍保留在 {}",
+            "nothing was restored; the files are still in {}",
+            dir.join(FILES).display()
+        )
+    })?;
     for rel in &kept.files {
         let to = put(&target, &dir.join(FILES).join(rel), rel, id)
             .with_context(|| tr!("无法放回 {}", "cannot restore {}", root.join(rel).display()))?;

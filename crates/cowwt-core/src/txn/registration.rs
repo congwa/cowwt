@@ -4,7 +4,7 @@
 //! 因此登记完成后立即在其中写入随机标记，写入与注销都只认标记。
 
 use super::new_id;
-use crate::fs::{canonical, remove_any, rename_new};
+use crate::fs::{canonical, remove_any, rename_new, FileId};
 use crate::git::cmd::{capture_text, pipe};
 use crate::git::index::Index;
 use crate::git::repo::pointed_git_dir;
@@ -88,6 +88,21 @@ pub fn gone() -> &'static str {
     )
 }
 
+/// 登记 `dir` 记录的位置（[`POINTER`] 的内容）是否就是 `root` 这个目录。
+fn points_to(dir: &Path, pointer: &[u8], root: &Path) -> bool {
+    let Ok(text) = std::str::from_utf8(pointer) else {
+        // 路径不是合法的 UTF-8 时按字节比较，git 写下的是规范化之后的绝对路径。
+        let want = [root.join(".git").as_os_str().as_encoded_bytes(), b"\n"].concat();
+        return pointer == want;
+    };
+    let at = dir.join(text.trim_end_matches(['\n', '\r']));
+    let same = |at: &Path| match (FileId::read(&canonical(at)), FileId::read(root)) {
+        (Ok(there), Ok(here)) => there.same_object(&here),
+        _ => false,
+    };
+    at.file_name() == Some(".git".as_ref()) && at.parent().is_some_and(same)
+}
+
 fn marked(dir: &Path, token: &str) -> bool {
     std::fs::read(dir.join(MARKER)).is_ok_and(|b| b == token.as_bytes())
 }
@@ -118,13 +133,22 @@ fn head(repo: &Repo, dir: &Path) -> Result<Vec<u8>> {
     Ok(text.into_bytes())
 }
 
-/// 直接从文件读出 `HEAD` 所指的提交，省去子进程。分支另存在别处时返回 `None`。
+/// 直接从文件读出 `HEAD` 所指的提交，省去子进程。使用 reftable 的仓库里返回 `None`。
 fn loose_commit(repo: &Repo, dir: &Path) -> Option<String> {
     let is_id = |s: &String| s.len() >= 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let read = |path: PathBuf| Some(std::fs::read_to_string(path).ok()?.trim_end().to_owned());
+    // 没有单独的文件时，分支在合并存放的文件里，每行是“提交 名称”。
+    let packed = |name: &str| {
+        let all = std::fs::read(repo.common_dir.join("packed-refs")).ok()?;
+        let mut lines = all.split(|&b| b == b'\n');
+        let id = lines.find_map(|l| l.strip_suffix(name.as_bytes())?.strip_suffix(b" "))?;
+        Some(String::from_utf8_lossy(id).into_owned())
+    };
     let head = read(dir.join(HEAD))?;
     match head.strip_prefix("ref: ") {
-        Some(name) if name.starts_with("refs/heads/") => read(repo.common_dir.join(name)),
+        Some(name) if name.starts_with("refs/heads/") => {
+            read(repo.common_dir.join(name)).or_else(|| packed(name))
+        }
         Some(_) => None,
         None => Some(head),
     }
@@ -194,7 +218,17 @@ impl Registration {
             "unexpected git directory {}",
             dir.display()
         );
+        // 只有登记也指回这里，它才是刚为 `root` 建立的那一份：`.git` 可能已被改成指向
+        // 另一棵工作区的登记，认错了就会替别人注销。
         let pointer = std::fs::read(dir.join(POINTER))?;
+        ensure!(
+            points_to(&dir, &pointer, root),
+            tr!(
+                "其中的 .git 指向另一个工作区的登记 {}",
+                "its .git points to the registration of another worktree, {}",
+                dir.display()
+            )
+        );
         let head = head(repo, &dir)?;
         let commit = commit(repo, &dir)?;
         let mut found = BTreeSet::new();
@@ -403,7 +437,7 @@ impl Registration {
     }
 
     /// 创建已经成功，不再需要标记。
-    pub fn release(self) {
+    pub fn release(&self) {
         if marked(&self.dir, &self.token) {
             let _ = std::fs::remove_file(self.dir.join(MARKER));
         }
@@ -456,11 +490,18 @@ fn restore(repo: &Repo, holder: &Path) -> Result<()> {
 /// 收尾注销到一半就被终止的登记：已经确认的删除，其余放回。返回需要告诉用户的事项。
 pub fn settle_abandoned(repo: &Repo) -> Vec<String> {
     let mut notes = Vec::new();
-    for entry in std::fs::read_dir(parking(repo))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let home = parking(repo);
+    let entries = std::fs::read_dir(&home);
+    if let Err(e) = &entries {
+        if e.kind() != ErrorKind::NotFound {
+            notes.push(tr!(
+                "无法读取 {}，其中可能有还没放回的登记: {e}",
+                "cannot read {}, which may hold registrations that were not put back: {e}",
+                home.display()
+            ));
+        }
+    }
+    for entry in entries.into_iter().flatten().flatten() {
         let path = entry.path();
         let done = if path.extension().is_some_and(|e| e == DOOMED) {
             remove_any(&path).map_err(Into::into)

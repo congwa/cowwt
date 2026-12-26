@@ -173,6 +173,7 @@ fn build(
     install_caches(
         &job,
         ready,
+        &repo.common_dir,
         &Anchor::open(tree)?,
         &|| true,
         &ask,

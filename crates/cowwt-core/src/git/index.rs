@@ -27,6 +27,7 @@ const EXT_INTENT_TO_ADD: u16 = 0x2000;
 const MODE_TYPE_MASK: u32 = 0o170_000;
 const MODE_REGULAR: u32 = 0o100_000;
 const MODE_SYMLINK: u32 = 0o120_000;
+const MODE_SUBMODULE: u32 = 0o160_000;
 const MODE_EXEC_BIT: u32 = 0o100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,10 @@ pub struct Entry {
 impl Entry {
     pub fn is_regular(&self) -> bool {
         self.mode & MODE_TYPE_MASK == MODE_REGULAR
+    }
+
+    pub fn is_submodule(&self) -> bool {
+        self.mode & MODE_TYPE_MASK == MODE_SUBMODULE
     }
 
     /// 能否相信磁盘文件内容就是该条目记录的对象。
@@ -295,6 +300,9 @@ impl Index {
         self.put(at + 28, st.uid);
         self.put(at + 32, st.gid);
         self.put(at + 36, st.size);
+        let entry = &mut self.entries[i];
+        (entry.ctime, entry.mtime) = (st.ctime, st.mtime);
+        (entry.ino, entry.size) = (st.ino, st.size);
     }
 
     /// 条目未就位：清空 stat 并去掉“不必检查”的标记，迫使 git 重新检出。
@@ -303,6 +311,9 @@ impl Index {
         for slot in [0, 4, 8, 12, 16, 20, 28, 32, 36] {
             self.put(at + slot, 0);
         }
+        let entry = &mut self.entries[i];
+        (entry.ctime, entry.mtime) = ((0, 0), (0, 0));
+        (entry.ino, entry.size) = (0, 0);
         let flags_at = at + STAT_LEN + self.hash.len();
         self.data[flags_at] &= !((FLAG_ASSUME_VALID >> 8) as u8);
         if self.data[flags_at] & (FLAG_EXTENDED >> 8) as u8 != 0 {

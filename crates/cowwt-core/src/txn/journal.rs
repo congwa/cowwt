@@ -6,7 +6,7 @@ use crate::lock::FileLock;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -189,26 +189,43 @@ pub fn any(state_dir: &Path) -> bool {
     }
 }
 
-/// 读不懂或不完整的日志。
+/// 不能据此收尾的日志。
 pub struct Broken {
+    /// 日志；读取失败时是读不到的那个文件或目录。
     pub path: PathBuf,
     /// 从日志里得知的暂存区。
     pub stage: Option<PathBuf>,
+    /// 读取时遇到的错误；`None` 表示读到了，但内容已损坏或不完整。
+    pub error: Option<io::Error>,
 }
 
-/// 解读整个日志；有任何损坏或缺失、因而不能据此收尾时返回错误。
-fn parse(text: &str) -> Result<(Header, Vec<Event>), Option<PathBuf>> {
+impl Broken {
+    fn unreadable(path: PathBuf, error: io::Error) -> Self {
+        Self {
+            path,
+            stage: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// 解读 `path` 处日志的内容；有任何损坏或缺失、因而不能据此收尾时返回错误。
+fn parse(path: &Path, text: &str) -> Result<(Header, Vec<Event>), Broken> {
+    let broken = |stage| Broken {
+        path: path.to_path_buf(),
+        stage,
+        error: None,
+    };
     let mut lines: Vec<&str> = text.split('\n').collect();
     // 每条记录以换行结尾。末尾多出的半行，可能是写到一半被终止，此时对应的动作还没有开始；
     // 也可能是写好之后才损坏的，由下面的标记区分。
     let torn = lines.pop().is_some_and(|rest| !rest.is_empty());
     let mut events = lines.into_iter().map(decode);
     let Some(Some(Event::Begin(header))) = events.next() else {
-        return Err(None);
+        return Err(broken(None));
     };
-    let broken = || Err(Some(header.stage.clone()));
     let Some(events) = events.collect::<Option<Vec<Event>>>() else {
-        return broken();
+        return Err(broken(Some(header.stage)));
     };
     let batches = events
         .iter()
@@ -222,12 +239,17 @@ fn parse(text: &str) -> Result<(Header, Vec<Event>), Option<PathBuf>> {
     );
     match std::fs::read_to_string(header.stage.join(SWAPPING)) {
         // 没有悬而未决的交换。
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         // 标记的这一批必须在日志里，而且没有丢掉后面的记录。
         Ok(n) if n.parse() == Ok(batches) && !(torn && settled) => {}
-        // 暂存区读不到时交给收尾过程报告原因。
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !torn => {}
-        _ => return broken(),
+        // 读不到标记，就无从知道日志有没有少掉记录。
+        Err(e) if e.kind() != io::ErrorKind::InvalidData => {
+            let marker = header.stage.join(SWAPPING);
+            let listed = std::fs::read_dir(&header.stage).is_ok();
+            let at = if listed { marker } else { header.stage };
+            return Err(Broken::unreadable(at, e));
+        }
+        _ => return Err(broken(Some(header.stage))),
     }
     Ok((header, events))
 }
@@ -237,11 +259,23 @@ fn parse(text: &str) -> Result<(Header, Vec<Event>), Option<PathBuf>> {
 /// 日志是找到暂存区的唯一线索，读不懂也不能删除。
 pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<Broken>) {
     let (mut out, mut broken) = (Vec::new(), Vec::new());
-    for entry in std::fs::read_dir(dir(state_dir))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let home = dir(state_dir);
+    let entries = match std::fs::read_dir(&home) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (out, broken),
+        Err(e) => {
+            broken.push(Broken::unreadable(home, e));
+            return (out, broken);
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                broken.push(Broken::unreadable(home.clone(), e));
+                continue;
+            }
+        };
         let path = entry.path();
         if path.extension().is_some_and(|e| e == NEW) {
             let old = entry
@@ -253,18 +287,28 @@ pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<Broken>) {
             }
             continue;
         }
-        let Some(lock) = FileLock::existing(&path) else {
-            continue;
+        let lock = match FileLock::existing(&path) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(e) => {
+                broken.push(Broken::unreadable(path, e));
+                continue;
+            }
         };
         // 加锁之前别的进程可能刚好处理完并删除了它。
         if !path.exists() {
             continue;
         }
-        let parsed = lock.read_to_string().map_err(|_| None);
-        let (header, events) = match parsed.and_then(|text| parse(&text)) {
+        let text = lock.read_to_string().map_err(|e| Broken {
+            path: path.clone(),
+            stage: None,
+            // 不是文字说明内容已损坏。
+            error: Some(e).filter(|e| e.kind() != io::ErrorKind::InvalidData),
+        });
+        let (header, events) = match text.and_then(|text| parse(&path, &text)) {
             Ok(parsed) => parsed,
-            Err(stage) => {
-                broken.push(Broken { path, stage });
+            Err(e) => {
+                broken.push(e);
                 continue;
             }
         };

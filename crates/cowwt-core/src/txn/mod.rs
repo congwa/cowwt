@@ -11,7 +11,7 @@ pub mod recovered;
 pub mod registration;
 
 pub use active::{enter, Active};
-pub use install::{install_at, merge, Merged};
+pub use install::{install_at, make_parents, merge, place, Merged};
 pub use journal::Header;
 
 use crate::fs::{remove_any, rename_new, unique_sibling, FileId};
@@ -265,7 +265,15 @@ pub fn recover_abandoned(repo: &Repo) -> Vec<String> {
 fn settle_all(repo: &Repo) -> Vec<String> {
     let mut notes = registration::settle_abandoned(repo);
     let (dead, broken) = journal::abandoned(&repo.state_dir());
-    for journal::Broken { path, stage } in broken {
+    for journal::Broken { path, stage, error } in broken {
+        if let Some(e) = error {
+            let at = path.display();
+            notes.push(tr!(
+                "无法读取 {at}，没有收尾上次中断的操作，也没有删除任何内容；修正权限后再试: {e}",
+                "cannot read {at}, so the interrupted operation was not finished and nothing was deleted; fix its permissions and try again: {e}"
+            ));
+            continue;
+        }
         let stage = stage.map_or_else(
             || {
                 let id = path.file_name().unwrap_or_default().to_string_lossy();

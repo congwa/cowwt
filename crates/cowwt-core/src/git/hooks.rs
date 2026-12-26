@@ -20,9 +20,16 @@ pub struct Site<'a> {
 }
 
 /// 返回 hook 的退出码；没有 hook 时为 0。
-pub fn run_post_checkout(git: &Git, site: &Site, commit: &str) -> Result<i32> {
+///
+/// 执行第一个 hook 的前一刻询问 `ready`，它返回 `false` 时不执行，结果为 `None`。
+pub fn run_post_checkout(
+    git: &Git,
+    site: &Site,
+    commit: &str,
+    ready: &dyn Fn() -> bool,
+) -> Result<Option<i32>> {
     let null_oid = "0".repeat(commit.len());
-    imp::run(git, site, &[&null_oid, commit, "1"])
+    imp::run(git, site, &[&null_oid, commit, "1"], ready)
 }
 
 /// git 的 `git hook run` 会向 hook 泄漏 `GIT_DIR`，而原生 worktree add 不会，因此在 Unix 上自行执行。
@@ -41,15 +48,20 @@ mod imp {
         git.detached(site.git_dir, site.dir.path(), &site.git_dir.join("index"))
     }
 
-    pub fn run(git: &Git, site: &Site, args: &[&str]) -> Result<i32> {
-        let mut code = 0;
+    pub fn run(
+        git: &Git,
+        site: &Site,
+        args: &[&str],
+        ready: &dyn Fn() -> bool,
+    ) -> Result<Option<i32>> {
+        let mut commands = Vec::new();
         for command in configured(git, site)? {
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg(format!("{command} \"$@\""))
                 .arg(&command)
                 .args(args);
-            code = code.max(spawn(cmd, site)?);
+            commands.push(cmd);
         }
         let path = capture_text(ask(git, site).args([
             "rev-parse",
@@ -63,9 +75,19 @@ mod imp {
         if runnable {
             let mut cmd = Command::new(&script);
             cmd.args(args);
+            commands.push(cmd);
+        }
+        if commands.is_empty() {
+            return Ok(Some(0));
+        }
+        if !ready() {
+            return Ok(None);
+        }
+        let mut code = 0;
+        for cmd in commands {
             code = code.max(spawn(cmd, site)?);
         }
-        Ok(code)
+        Ok(Some(code))
     }
 
     fn spawn(mut cmd: Command, site: &Site) -> Result<i32> {
@@ -154,14 +176,22 @@ mod imp {
     use super::{Site, EVENT, SKIP_ENV};
     use anyhow::Result;
 
-    pub fn run(git: &Git, site: &Site, args: &[&str]) -> Result<i32> {
+    pub fn run(
+        git: &Git,
+        site: &Site,
+        args: &[&str],
+        ready: &dyn Fn() -> bool,
+    ) -> Result<Option<i32>> {
+        if !ready() {
+            return Ok(None);
+        }
         // 目录句柄打开期间别人无法移动它，路径始终有效。
         let mut cmd = git.at(site.dir.path());
         cmd.env_remove(cowwt_git_shim::BYPASS_ENV)
             .env(SKIP_ENV, "1")
             .args(["hook", "run", "--ignore-missing", EVENT, "--"])
             .args(args);
-        Ok(exit_code(cmd.status()?))
+        Ok(Some(exit_code(cmd.status()?)))
     }
 }
 
