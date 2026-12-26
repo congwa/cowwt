@@ -9,7 +9,7 @@ use crate::config::{Config, Fallback, Verify};
 use crate::evidence::Rules;
 use crate::fs::{canonical, unique_sibling, Anchor};
 use crate::git::baseline::{
-    generations, prune_generations, state_file, write_lock, Baseline, FORMAT,
+    generations, prune_generations, state_file, try_write_lock, write_lock, Baseline, FORMAT,
 };
 use crate::git::cmd::capture;
 use crate::git::donor::{self, Donor};
@@ -27,23 +27,35 @@ use std::time::SystemTime;
 /// 以后台优先级运行。
 pub fn refresh(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
     sched::set_jobs(cfg.jobs);
-    priority::background(|| refresh_now(repo, cfg, from))
+    priority::background(|| refresh_now(repo, cfg, from, true))
 }
 
 /// 移除工作区之前把它的缓存移交给基线。调用方正等着这条命令返回，所以与新建一样
 /// 按普通优先级尽快做完，不放到后台优先级里慢慢来。
-pub fn hand_over(repo: &Repo, cfg: &Config, from: &Path) -> Result<Baseline> {
+///
+/// `wait` 为假时不排队：基线正被别的命令读取或重建就放弃这一次。几个工作区同时移除时，
+/// 排在后面的只会把基线从头再建一遍，而最后留下来的只有一份。
+pub fn hand_over(repo: &Repo, cfg: &Config, from: &Path, wait: bool) -> Result<Baseline> {
     sched::set_jobs(cfg.jobs);
     sched::set_eager(true);
     let _foreground = quota::foreground();
-    refresh_now(repo, cfg, Some(from))
+    refresh_now(repo, cfg, Some(from), wait)
 }
 
-fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>) -> Result<Baseline> {
+fn refresh_now(repo: &Repo, cfg: &Config, from: Option<&Path>, wait: bool) -> Result<Baseline> {
     let _active = txn::enter(repo)?;
     txn::tidy(repo);
     let trees = repo.worktrees()?;
-    let _lock = write_lock(repo)?;
+    let _lock = if wait {
+        write_lock(repo)?
+    } else {
+        try_write_lock(repo)?.with_context(|| {
+            pick(
+                "热基线正在被其他命令使用",
+                "the warm baseline is in use by another command",
+            )
+        })?
+    };
     let seed = match from {
         Some(path) => Some(worktree_donor(&trees, path)?),
         None => None,

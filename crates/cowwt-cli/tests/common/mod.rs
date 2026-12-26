@@ -105,6 +105,21 @@ impl Sandbox {
         cmd.args(args).output().unwrap()
     }
 
+    /// 启动命令但不等它结束。`program` 为 `git` 时经过 shim。
+    pub fn start(&self, dir: &Path, program: &str, args: &[&str]) -> std::process::Child {
+        let exe = match program {
+            "git" => self.shims().join(GIT),
+            _ => EXE.into(),
+        };
+        let mut cmd = Command::new(exe);
+        self.env(&mut cmd, dir);
+        cmd.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
     /// 启动命令，在名为 `point` 的暂停点停住后返回。`program` 为 `git` 时经过 shim。
     pub fn pause_at(&self, dir: &Path, program: &str, args: &[&str], point: &str) -> Paused {
         let points = tempfile::tempdir_in(&self.root).unwrap();
@@ -269,6 +284,20 @@ impl Paused {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
+}
+
+/// 等命令自己结束。过了 `limit` 还没结束就终止它并报告，免得整个测试跟着卡住。
+pub fn finish_within(mut child: std::process::Child, limit: std::time::Duration) -> Output {
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > limit {
+            child.kill().unwrap();
+            let out = child.wait_with_output().unwrap();
+            panic!("一直在等待:\n{}{}", text(&out.stdout), text(&out.stderr));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
 }
 
 /// 改动文件的方式。

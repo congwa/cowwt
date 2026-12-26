@@ -119,6 +119,64 @@ fn removal_hands_caches_over_without_lowering_its_priority() {
     }
 }
 
+/// 基线正被别的命令占着时，移除不排队等它：这一次不移交，照常删除，也不出声。
+/// 排队只会让后来的把基线从头再建一遍，而最后留下来的只有一份。
+/// 明确要求移交（`--warm`）的照旧等待。
+#[test]
+fn removal_does_not_queue_for_a_busy_baseline() {
+    let limit = std::time::Duration::from_secs(60);
+    for holder in ["remove", "refresh"] {
+        let sb = Sandbox::new();
+        if !sb.supports_cow() {
+            return;
+        }
+        let repo = sb.repo("repo");
+        write(&repo.join("node_modules/old/i.js"), "old");
+        for name in ["one", "two", "three"] {
+            ok(&sb.git(&repo, &["worktree", "add", &format!("../{name}")]));
+        }
+        settle();
+        for name in ["one", "two", "three"] {
+            let cache = sb.root.join(name).join("node_modules").join(name);
+            write(&cache.join("i.js"), name);
+        }
+        // 停在重建基线的途中：此时它独占着基线。
+        let busy = match holder {
+            "remove" => sb.pause_at(
+                &repo,
+                "git",
+                &["worktree", "remove", "../one"],
+                "add.caching",
+            ),
+            _ => sb.pause_at(&repo, "cowwt", &["baseline", "refresh"], "add.caching"),
+        };
+
+        let two = sb.start(&repo, "git", &["worktree", "remove", "../two"]);
+        let out = finish_within(two, limit);
+        assert_eq!(
+            (text(&ok(&out).stdout), text(&out.stderr)),
+            (String::new(), String::new()),
+            "{holder}"
+        );
+        assert!(!sb.root.join("two").exists(), "{holder}");
+
+        let mut asked = sb.start(&repo, "cowwt", &["remove", "--warm", "../three"]);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert!(asked.try_wait().unwrap().is_none(), "{holder}: 应当在等待");
+        assert!(sb.root.join("three").exists(), "{holder}");
+
+        ok(&busy.resume());
+        ok(&finish_within(asked, limit));
+        assert!(!sb.root.join("three").exists(), "{holder}");
+        // 最后一次移交留了下来；没有移交的那个工作区的缓存不在里面。
+        ok(&sb.git(&repo, &["worktree", "add", "../next"]));
+        let next = sb.root.join("next");
+        assert_eq!(read(&next.join("node_modules/three/i.js")), "three");
+        assert!(!next.join("node_modules/two").exists(), "{holder}");
+        assert_eq!(sb.status(&next), "");
+    }
+}
+
 #[test]
 fn removal_without_new_caches_or_unmerged_does_not_harvest() {
     let sb = Sandbox::new();

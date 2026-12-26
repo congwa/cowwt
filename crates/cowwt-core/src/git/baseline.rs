@@ -91,3 +91,8 @@ pub fn read_lock(repo: &Repo) -> Option<FileLock> {
 pub fn write_lock(repo: &Repo) -> std::io::Result<FileLock> {
     FileLock::exclusive(&lock_file(repo))
 }
+
+/// 只试一次：基线正被别的命令读取或重建时返回 `Ok(None)`。
+pub fn try_write_lock(repo: &Repo) -> std::io::Result<Option<FileLock>> {
+    FileLock::attempt(&lock_file(repo), true)
+}

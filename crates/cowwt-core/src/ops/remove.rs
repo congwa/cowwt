@@ -90,7 +90,8 @@ fn before_removal(repo: &Repo, tree: &Worktree, force: usize, warm: Option<bool>
         None => cfg.enabled && cfg.warm_baseline && !dirty && worth_harvesting(repo, &cfg, tree),
     };
     if harvest {
-        match baseline::hand_over(repo, &cfg, &tree.root) {
+        // 只有明确要求移交时才值得等别的命令用完基线。
+        match baseline::hand_over(repo, &cfg, &tree.root, warm == Some(true)) {
             Ok(b) => ui::note(&tr!(
                 "已更新热基线（{}）",
                 "warm baseline updated ({})",
