@@ -234,7 +234,11 @@ pub fn run(repo: &Repo, txn: &mut Txn, root: &Path, pairs: &[Pair]) -> Result<Ve
         .filter(|p| strangers.may_hold(p.to_id.mode))
         .count();
     if skipped > 0 {
-        let pids: Vec<String> = strangers.near.iter().map(i32::to_string).collect();
+        let pids: Vec<String> = strangers
+            .near
+            .iter()
+            .map(|pid| format!("{pid} {}", holders::name(*pid)))
+            .collect();
         crate::ui::warn(&if pids.is_empty() {
             tr!(
                 "有其他用户的进程在运行，无法确认它们是否打开着别人也能写入的文件，已跳过 {skipped} 个",

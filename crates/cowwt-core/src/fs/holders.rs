@@ -111,6 +111,11 @@ impl Strangers {
         if info.pbsi_uid == me || program(pid) == LOGIN {
             return;
         }
+        // 本进程的祖先是把这个会话包起来的程序（`sudo -u`、`su`、远程登录的服务端），
+        // 与终端的登录程序一样只守着会话。
+        if lineage().contains(&pid) {
+            return;
+        }
         let mut near = info.pbsi_flags & HAS_TERMINAL != 0;
         let mut parent = info.pbsi_ppid;
         for _ in 0..MAX_ANCESTORS {
@@ -129,6 +134,30 @@ impl Strangers {
             self.others = true;
         }
     }
+}
+
+/// 本进程的各级祖先。
+fn lineage() -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut pid = std::process::id() as i32;
+    for _ in 0..MAX_ANCESTORS {
+        let Some(parent) = brief(pid).and_then(|i| i32::try_from(i.pbsi_ppid).ok()) else {
+            break;
+        };
+        if parent <= 1 {
+            break;
+        }
+        out.push(parent);
+        pid = parent;
+    }
+    out
+}
+
+/// 进程的程序名，用于提示。
+pub fn name(pid: i32) -> String {
+    let path = program(pid);
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    String::from_utf8_lossy(name).into_owned()
 }
 
 /// 此刻无法查询的进程。
@@ -318,10 +347,13 @@ mod tests {
         assert_eq!(found, Strangers::default());
         // 打开着终端窗口、有别的系统账号的进程在运行，都不妨碍去重。
         let now = strangers();
+        let mine = lineage();
+        let parent = std::os::unix::process::parent_id() as i32;
+        assert_eq!(mine.first(), Some(&parent));
         assert!(now
             .near
             .iter()
-            .all(|pid| *pid != 1 && program(*pid) != LOGIN));
+            .all(|pid| *pid != 1 && program(*pid) != LOGIN && !mine.contains(pid)));
         // 换一个用户来看，本进程就是查不到的普通用户进程。
         let me = std::process::id() as i32;
         found.note(me, u32::MAX);
