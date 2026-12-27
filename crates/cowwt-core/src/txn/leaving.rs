@@ -106,6 +106,7 @@ pub fn mark(repo: &Repo, tree: &Worktree) -> Option<Leaving> {
                 // 写不进去时留着空的内容，一样算数。
                 let id = identity(&registration).unwrap_or_default();
                 let _ = lock.write(id.as_bytes());
+                crate::checkpoint::reach("remove.waiting");
                 let readers = after_readers(&reading).map(|lock| (reading, lock));
                 return Some(Leaving {
                     path,

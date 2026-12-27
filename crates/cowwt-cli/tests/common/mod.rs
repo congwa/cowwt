@@ -259,6 +259,12 @@ impl Paused {
         self.child.wait_with_output().unwrap()
     }
 
+    /// 继续执行，不等它结束。
+    pub fn release(self) -> std::process::Child {
+        std::fs::remove_file(self.hold()).unwrap();
+        self.child
+    }
+
     /// 继续执行到结束，并确认途中没有再经过 `point`。
     pub fn resume_avoiding(mut self, point: &str) -> Output {
         let hold = self.points.path().join(format!("{point}.hold"));
