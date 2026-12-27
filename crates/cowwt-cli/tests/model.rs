@@ -138,7 +138,7 @@ struct World {
     repo: PathBuf,
     /// 还在的工作区，主工作区除外。
     live: Vec<String>,
-    /// 移除到一半的，不能再作为来源。
+    /// 移除到一半的，不能再作为来源；每留下一个移除标记记一次。
     broken: Vec<String>,
     made: usize,
     written: usize,
@@ -176,7 +176,8 @@ fn copy_all(from: &Path, to: &Path) {
         } else if kind.is_dir() {
             copy_all(&src, &dst);
         } else {
-            cowwt_core::fs::copy_file(&src, &dst).unwrap();
+            let copied = cowwt_core::fs::copy_file(&src, &dst);
+            copied.unwrap_or_else(|e| panic!("复制 {}: {e}", src.display()));
         }
     }
     cowwt_core::fs::set_mtime(to, modified(from)).unwrap();
@@ -188,6 +189,8 @@ impl World {
         let repo = sb.root.join("repo");
         std::fs::create_dir(&repo).unwrap();
         ok(&sb.native(&repo, &["init", "-q"]));
+        // 提交之后 git 会在后台整理对象，此时复制仓库，会有文件中途消失。
+        ok(&sb.native(&repo, &["config", "maintenance.auto", "false"]));
         let mut world = Self {
             sb,
             repo: repo.clone(),
@@ -294,9 +297,12 @@ impl World {
     fn commit(&self, dir: &Path) {
         let mut args = vec!["add", "-A", "--"];
         // 不存在也没有跟踪的路径会让整条命令失败。
-        let tracked = self.sb.native(dir, &["ls-files", "--", "packages"]);
-        let has_packages = dir.join("packages").exists() || !tracked.stdout.is_empty();
-        args.extend(TRACKED.iter().filter(|p| **p != "packages" || has_packages));
+        let tracked = text(&self.sb.native(dir, &["ls-files"]).stdout);
+        let is_known = |path: &str| {
+            let mut tracked = tracked.lines();
+            dir.join(path).exists() || tracked.any(|file| Path::new(file).starts_with(path))
+        };
+        args.extend(TRACKED.iter().filter(|path| is_known(path)));
         assert!(self.git(dir, &args), "{args:?}");
         self.git(dir, &["commit", "-qm", "work"]);
     }
@@ -522,11 +528,19 @@ impl World {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let repo = self.repo.clone();
         let mut changed = Vec::new();
+        let is_removal = command == "remove" && point == "remove.marked";
+        let marked = marks(&repo, &target);
+        // 有改动时 git 会拒绝移除，什么都不删，也就不建立标记。
+        let is_clean = is_removal && self.sb.status(&self.sb.root.join(&target)).is_empty();
         match self.sb.pause_or_finish(&repo, program, &args, point) {
             Err(out) => self.finished(&out),
             Ok(run) => {
                 run.kill();
-                if point == "remove.marked" {
+                if is_removal {
+                    let expected = marked + usize::from(is_clean);
+                    assert_eq!(marks(&repo, &target), expected, "{target}: 移除标记");
+                }
+                if is_clean {
                     // git 已经删掉了一部分。
                     let dir = self.sb.root.join(&target);
                     let _ = std::fs::remove_file(dir.join("a.txt"));
@@ -667,7 +681,7 @@ impl World {
         let listed = listed.map_or(0, Iterator::count);
         assert_eq!(listed, self.live.len(), "登记: {:?}", self.live);
         for name in &self.live {
-            let expected = usize::from(self.broken.contains(name));
+            let expected = self.broken.iter().filter(|n| *n == name).count();
             assert!(marks(&self.repo, name) <= expected, "{name}: 多余的标记");
         }
         if cleans {
