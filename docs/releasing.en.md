@@ -36,7 +36,7 @@ npm allows trusted publishing only for packages that already exist. To add a pla
 scripts/release.sh 0.1.1
 ```
 
-This updates the version, commits, tags, and pushes. GitHub Actions runs all tests on every platform first, and builds and publishes only if they pass. If the tag and the version in `Cargo.toml` differ, nothing is published to npm.
+This updates the version, renames the "Unreleased" section of [CHANGELOG.md](../CHANGELOG.md) to it, then commits, tags, and pushes. That section appears at the top of the GitHub Release. GitHub Actions runs all tests on every platform first, and builds and publishes only if they pass. If the tag and the version in `Cargo.toml` differ, nothing is published to npm.
 
 After users run `npm install -g cowwt@latest`, the next `git worktree add / remove / prune` or `cowwt` command switches to the new version. They do not need to run `cowwt setup` again.
 

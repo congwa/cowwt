@@ -4,6 +4,7 @@ pub mod args;
 pub mod baseline;
 pub mod cmd;
 pub mod donor;
+pub mod filters;
 pub mod hooks;
 pub mod index;
 pub mod repo;

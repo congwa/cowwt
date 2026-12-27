@@ -77,9 +77,9 @@ impl Git {
             cmd.env_remove(name);
         }
         cmd.args(self.config_globals())
-            .env("GIT_DIR", git_dir)
-            .env("GIT_WORK_TREE", tree)
-            .env("GIT_INDEX_FILE", index)
+            .env("GIT_DIR", as_git_writes(git_dir))
+            .env("GIT_WORK_TREE", as_git_writes(tree))
+            .env("GIT_INDEX_FILE", as_git_writes(index))
             .current_dir(tree);
         cmd
     }
@@ -111,7 +111,14 @@ impl Git {
 
     /// 命令行是否临时覆盖了会影响检出内容的配置。
     pub fn overrides_checkout_config(&self) -> bool {
-        const KEYS: [&str; 3] = ["core.autocrlf", "core.eol", "filter."];
+        const KEYS: [&str; 6] = [
+            "core.autocrlf",
+            "core.eol",
+            "core.symlinks",
+            "core.attributesfile",
+            "core.sparsecheckout",
+            "filter.",
+        ];
         self.globals.iter().any(|a| {
             let text = a.to_string_lossy().to_ascii_lowercase();
             KEYS.iter()
@@ -198,6 +205,41 @@ pub fn pipe(cmd: &mut Command, input: Vec<u8>, ok_codes: &[i32]) -> Result<Vec<u
         ));
     }
     Ok(out.stdout)
+}
+
+/// 用来在 git 的输出里标出边界的随机文字，不会与内容相同。
+pub fn random_marker() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = || std::hash::RandomState::new().build_hasher().finish();
+    format!("cowwt-{:016x}{:016x}", random(), random())
+}
+
+/// `git cat-file --batch` 的查询能否表达这个路径：查询以换行分隔，开头的空白会被略去，
+/// 行尾的回车也会被当作换行的一部分去掉。
+pub fn fits_batch(path: &[u8]) -> bool {
+    !path.contains(&b'\n')
+        && !path.starts_with(b" ")
+        && !path.starts_with(b"\t")
+        && !path.ends_with(b"\r")
+}
+
+/// git 在各个平台上都用 `/` 分隔路径，过滤器与 hook 会原样看到环境变量里的写法。
+fn as_git_writes(path: &Path) -> OsString {
+    match path.to_str() {
+        Some(text) if cfg!(windows) => text.replace('\\', "/").into(),
+        _ => path.into(),
+    }
+}
+
+/// git 的提示一定是英文。拿不准时返回 `false`：没有环境变量时可能采用系统语言。
+pub fn speaks_english() -> bool {
+    let get = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let Some(locale) = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(get) else {
+        return false;
+    };
+    let english = |tag: &str| tag == "en" || tag.starts_with("en_");
+    matches!(&*locale, "C" | "POSIX" | "C.UTF-8")
+        || (english(&locale) && get("LANGUAGE").is_none_or(|l| l.split(':').all(english)))
 }
 
 /// 子进程退出码；被信号终止时按惯例返回 128 + 信号值。

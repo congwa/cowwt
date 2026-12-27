@@ -117,12 +117,20 @@ Explicit commands are available too. `cowwt` and `git cow` are equivalent:
 | `git cow add -b feat/pay` | Create a worktree; the path is optional |
 | `git cow add --strict …` / `--warm …` | Choose whether to bring caches along, for this run only |
 | `git cow remove --warm <path>` | Hand the caches over to the warm baseline before removing |
+| `git cow add --verify …` | Check the content of every file again after cloning |
 | `git cow compact --all` | Make existing worktrees share identical content with the main worktree |
+| `git cow recover list` / `restore` / `drop` | View, put back or delete files that cowwt kept |
 | `git cow baseline refresh` / `status` / `clear` | Manage the warm baseline |
 | `git cow stats` | Show the size of each worktree and how much of it is shared |
 | `git cow doctor` | Check the environment and explain why copy-on-write is not being used |
 
-`compact` replaces files, so run it when no program is reading or writing the target worktree.
+### Sharing after the fact
+
+`compact` runs at background priority by default and pauses while a worktree is being created. `--fast` uses normal priority, and `--dry-run` only shows how many files it would process and their size.
+
+You can run it while an editor or development server is open. Files that another program has open, even just for reading, are skipped and counted as "in use"; run it again after closing those programs. Directories that cannot be read are skipped and listed, and caches kept on another volume are skipped too; neither counts as an error. On macOS, the files opened by processes of other users and root cannot be listed. While a process started with `sudo` is running, files are skipped and counted as "in use" without any further message, and the next run after that process exits handles them. To share them right away, set the environment variable `COWWT_IGNORE_UNLISTED=1` once you are sure it does not touch the worktree. If a background service running as root (a container, for example) is writing to the worktree, stop it first. Inside a sandbox that does not allow looking at other processes, every file is counted as "in use" in the same way, and a compact that was killed earlier is finished only when you run cowwt again outside the sandbox.
+
+If a program saves a file at the very moment it is processed, both versions are kept and the command exits with code 3. View them with `cowwt recover list` and put them back with `cowwt recover restore <id>`. If the original location already has a file, the kept one is placed next to it and nothing is overwritten.
 
 ### Warm baseline
 
@@ -141,7 +149,7 @@ include = ["node_modules", "target", ".venv", ".next", ".env", ".env.local"]
 
 Content is brought along only if it matches `include` and is actually ignored by git. A `.worktreeinclude` file in the repository (`.gitignore` syntax) works too and is added to `include`.
 
-`.env` and `.env.local` are brought along by default. If you do not want secrets in every worktree, remove them from `include`.
+`.env` and `.env.local` are brought along by default, taken from the main worktree. Set `local_from = "current"` to take them from the worktree you run the command in. If you do not want secrets in every worktree, remove them from `include`.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -175,7 +183,7 @@ Availability is decided by an actual test, not by the file system's name.
 cowwt uninstall
 ```
 
-This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. Then remove the program itself the same way you installed it, for example with `npm uninstall -g cowwt`.
+This removes the shim, the marked blocks in your startup files, the global git configuration entries, the hooks and the warm baselines. Any other changes you made to those files after installation are kept, and no worktree is affected. If a cowwt operation is running in a repository, that repository is not cleaned up and the command exits with 1; run it again once the operation has finished. Then remove the program itself the same way you installed it, for example with `npm uninstall -g cowwt`.
 
 Run `cowwt uninstall` before deleting the program. Doing it in the other order does not break git, because a dead shim is skipped. If you had enabled `--claude-hook`, however, you need to remove it from the Claude Code settings by hand.
 
@@ -188,8 +196,10 @@ mise install
 ```
 
 ```bash
-cargo test --workspace
+cargo test --workspace --features cowwt-cli/checkpoints
 ```
+
+The `checkpoints` feature enables the pause points that the concurrency and crash tests need. Without it, those two test files are not compiled.
 
 Set `COWWT_TEST_DIR` to run the integration tests on a particular volume, such as Btrfs or a Dev Drive. For the design, see [docs/architecture.en.md](docs/architecture.en.md). For releases, see [docs/releasing.en.md](docs/releasing.en.md).
 

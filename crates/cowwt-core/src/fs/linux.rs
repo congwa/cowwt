@@ -26,7 +26,11 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
             ),
         ));
     }
-    let from = File::open(src)?;
+    clone_handle(&File::open(src)?, dst)
+}
+
+pub fn clone_handle(from: &File, dst: &Path) -> io::Result<()> {
+    let meta = from.metadata()?;
     let to = OpenOptions::new()
         .write(true)
         .create_new(true)

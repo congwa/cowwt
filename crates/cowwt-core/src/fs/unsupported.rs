@@ -9,6 +9,10 @@ pub fn clone_file(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub fn clone_handle(_src: &std::fs::File, _dst: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 pub fn clone_dir(_src: &Path, _dst: &Path) -> Option<io::Result<()>> {
     None
 }

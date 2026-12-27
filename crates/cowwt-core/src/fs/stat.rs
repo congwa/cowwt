@@ -1,9 +1,11 @@
-//! 与 git 索引字段对应的文件状态。
+//! 与 git 索引字段对应的文件状态。只用于读写索引，判断文件是否变过请用 [`FileId`]。
 
+use super::FileId;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
     File { executable: bool },
     Symlink,
@@ -26,70 +28,29 @@ pub struct Stat {
 
 impl Stat {
     pub fn read(path: &Path) -> io::Result<Self> {
-        let meta = path.symlink_metadata()?;
-        let ft = meta.file_type();
-        let kind = if ft.is_symlink() {
-            Kind::Symlink
-        } else if ft.is_dir() {
-            Kind::Dir
-        } else if ft.is_file() {
-            Kind::File {
-                executable: executable(&meta),
-            }
+        Ok(Self::from(&FileId::read(path)?))
+    }
+}
+
+impl From<&FileId> for Stat {
+    fn from(id: &FileId) -> Self {
+        const NANOS: i64 = 1_000_000_000;
+        let split = |t: i64| (t.div_euclid(NANOS) as u32, t.rem_euclid(NANOS) as u32);
+        // git for Windows 不记录 dev/ino/uid/gid，ctime 字段存的是创建时间。
+        let (ctime, dev, ino) = if cfg!(windows) {
+            (id.created, 0, 0)
         } else {
-            Kind::Other
-        };
-        Ok(Self::fill(&meta, kind))
-    }
-
-    #[cfg(unix)]
-    fn fill(m: &std::fs::Metadata, kind: Kind) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            ctime: (m.ctime() as u32, m.ctime_nsec() as u32),
-            mtime: (m.mtime() as u32, m.mtime_nsec() as u32),
-            dev: m.dev() as u32,
-            ino: m.ino() as u32,
-            uid: m.uid(),
-            gid: m.gid(),
-            size: m.size() as u32,
-            kind,
-        }
-    }
-
-    /// git for Windows 不记录 dev/ino/uid/gid，ctime 取创建时间。
-    #[cfg(windows)]
-    fn fill(m: &std::fs::Metadata, kind: Kind) -> Self {
-        use std::os::windows::fs::MetadataExt;
-        const TICKS_PER_SEC: u64 = 10_000_000;
-        const NANOS_PER_TICK: u64 = 100;
-        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-        let split = |t: u64| {
-            (
-                (t / TICKS_PER_SEC).wrapping_sub(EPOCH_DIFF_SECS) as u32,
-                ((t % TICKS_PER_SEC) * NANOS_PER_TICK) as u32,
-            )
+            (id.ctime, id.dev as u32, id.ino.0 as u32)
         };
         Self {
-            ctime: split(m.creation_time()),
-            mtime: split(m.last_write_time()),
-            dev: 0,
-            ino: 0,
-            uid: 0,
-            gid: 0,
-            size: m.file_size() as u32,
-            kind,
+            ctime: split(ctime),
+            mtime: split(id.mtime),
+            dev,
+            ino,
+            uid: id.uid,
+            gid: id.gid,
+            size: id.size as u32,
+            kind: id.kind,
         }
     }
-}
-
-#[cfg(unix)]
-fn executable(m: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    m.permissions().mode() & 0o100 != 0
-}
-
-#[cfg(windows)]
-fn executable(_: &std::fs::Metadata) -> bool {
-    false
 }

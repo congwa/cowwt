@@ -4,15 +4,22 @@
 //! 它不登记为 git worktree，因此不会出现在 `git worktree list` 里。
 
 use super::repo::Repo;
-use crate::fs::{remove_any, write_atomic};
+use crate::fs::write_atomic;
 use crate::lock::FileLock;
+use crate::txn;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// 当前的基线格式。旧格式没有核对过内容，还可能含有 `.env`，一律视为不存在。
+pub const FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Baseline {
+    #[serde(default)]
+    pub format: u32,
     pub generation: String,
     pub commit: String,
     /// 创建时间，Unix 秒。
@@ -25,7 +32,7 @@ impl Baseline {
     pub fn current(repo: &Repo) -> Option<Self> {
         let bytes = std::fs::read(state_file(repo)).ok()?;
         let me: Self = serde_json::from_slice(&bytes).ok()?;
-        me.tree(repo).is_dir().then_some(me)
+        (me.format == FORMAT && me.tree(repo).is_dir()).then_some(me)
     }
 
     pub fn dir(&self, repo: &Repo) -> PathBuf {
@@ -58,7 +65,7 @@ pub fn prune_generations(repo: &Repo, keep: Option<&str>, in_use: &[PathBuf]) {
         let kept = keep.is_some_and(|k| entry.file_name() == k)
             || in_use.iter().any(|p| p.starts_with(&path));
         if !kept {
-            let _ = remove_any(&path);
+            let _ = txn::discard_state(repo, &path);
         }
     }
 }
@@ -75,11 +82,39 @@ fn lock_file(repo: &Repo) -> PathBuf {
     repo.state_dir().join("baseline.lock")
 }
 
-/// 作为克隆源读取基线期间持有，防止它被并发的刷新清理掉。
-pub fn read_lock(repo: &Repo) -> std::io::Result<FileLock> {
-    FileLock::shared(&lock_file(repo))
+/// 读取基线的命令克隆完就放开，移除工作区时最多为它们等这么久。
+const READERS: Duration = Duration::from_secs(3);
+/// 等读取方期间两次尝试的间隔。
+const POLL: Duration = Duration::from_millis(5);
+
+/// 作为克隆源读取基线期间持有，防止它被并发的重建清理掉。
+/// 正在重建时返回 `None`，不为它等待：`baseline refresh` 以后台优先级运行；移除工作区时的
+/// 移交则在结束之后才给那个工作区加上移除标记，这期间它自己仍然可以作为来源。
+pub fn read_lock(repo: &Repo) -> Option<FileLock> {
+    FileLock::within(&lock_file(repo), false, Duration::ZERO)
 }
 
 pub fn write_lock(repo: &Repo) -> std::io::Result<FileLock> {
     FileLock::exclusive(&lock_file(repo))
+}
+
+/// 不为别的重建排队：有命令正在重建基线时返回 `Ok(None)`。占用方都只是在读取时等它们
+/// 读完，过了上限仍返回 `Ok(None)`。同时给出有没有等过。
+pub fn write_lock_after_readers(repo: &Repo) -> std::io::Result<Option<(FileLock, bool)>> {
+    let path = lock_file(repo);
+    let deadline = Instant::now() + READERS;
+    let mut waited = false;
+    loop {
+        if let Some(lock) = FileLock::attempt(&path, true)? {
+            return Ok(Some((lock, waited)));
+        }
+        // 拿得到共享锁，说明没有人在重建。试完立刻放开，否则自己就挡住了上面的独占锁。
+        // 每一轮都要看：一起等读取方的另一个命令可能已经抢先开始重建。
+        let rebuilding = FileLock::attempt(&path, false)?.is_none();
+        if rebuilding || Instant::now() >= deadline || crate::interrupt::requested() {
+            return Ok(None);
+        }
+        waited = true;
+        std::thread::sleep(POLL);
+    }
 }

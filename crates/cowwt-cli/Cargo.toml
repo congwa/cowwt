@@ -12,6 +12,18 @@ publish.workspace = true
 name = "cowwt"
 path = "src/main.rs"
 
+[features]
+# 测试用暂停点，发布构建不启用。
+checkpoints = ["cowwt-core/checkpoints"]
+
+[[test]]
+name = "concurrency"
+required-features = ["checkpoints"]
+
+[[test]]
+name = "crash"
+required-features = ["checkpoints"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
@@ -21,6 +33,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+xxhash-rust.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

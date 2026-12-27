@@ -3,7 +3,7 @@
 //! 只接受确切认识的写法；任何不认识的选项都返回 `None`，由调用方原样交给 git，
 //! 这样新版 git 增加选项时行为不会被改变。
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AddArgs {
@@ -11,9 +11,6 @@ pub struct AddArgs {
     pub commitish: Option<OsString>,
     /// `-b` 或 `-B` 指定的分支名。
     pub branch: Option<OsString>,
-    /// 是否使用了 `-B`。
-    pub reset_branch: bool,
-    pub detach: bool,
     pub quiet: bool,
     /// 转发给 git 的参数，已去掉与 `--no-checkout` 冲突的 `--checkout`。
     pub forward: Vec<OsString>,
@@ -55,10 +52,7 @@ impl AddArgs {
                     continue;
                 }
                 _ if text.starts_with("--reason=") => {}
-                _ if PLAIN_LONG.contains(&text) => {
-                    out.quiet |= text == "--quiet";
-                    out.detach |= text == "--detach";
-                }
+                _ if PLAIN_LONG.contains(&text) => out.quiet |= text == "--quiet",
                 _ if text.starts_with("--") => return None,
                 _ => {
                     out.forward.push(arg.clone());
@@ -85,11 +79,9 @@ impl AddArgs {
     fn short_cluster(&mut self, cluster: &str) -> Option<bool> {
         for (i, c) in cluster.char_indices() {
             match c {
-                'f' => {}
-                'd' => self.detach = true,
+                'f' | 'd' => {}
                 'q' => self.quiet = true,
                 'b' | 'B' => {
-                    self.reset_branch = c == 'B';
                     let rest = &cluster[i + 1..];
                     if rest.is_empty() {
                         return Some(true);
@@ -101,21 +93,6 @@ impl AddArgs {
             }
         }
         Some(false)
-    }
-
-    /// 本次调用可能新建或重置的分支名：显式给出，或由目录名推断。
-    pub fn candidate_branch(&self) -> Option<OsString> {
-        if self.branch.is_some() {
-            return self.branch.clone();
-        }
-        if self.detach {
-            return None;
-        }
-        let base = std::path::Path::new(&self.path)
-            .file_name()
-            .map(OsStr::to_owned);
-        // 给出了 commit-ish 时，git 可能据此从远端分支推断出同名本地分支。
-        self.commitish.clone().or(base)
     }
 }
 
@@ -135,7 +112,7 @@ mod tests {
         assert_eq!(a.commitish.unwrap(), "origin/main");
 
         let a = parse(&["../a", "-fBx", "-q", "--checkout"]).unwrap();
-        assert!(a.reset_branch && a.quiet);
+        assert!(a.quiet);
         assert_eq!(a.branch.unwrap(), "x");
         assert!(!a.forward.contains(&"--checkout".into()));
 

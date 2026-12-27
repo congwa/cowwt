@@ -41,6 +41,26 @@ pub enum Fallback {
     Overlay,
 }
 
+/// 怎样证明克隆的内容正确。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Verify {
+    /// 每个文件核对一次内容，之后凭文件身份判断有没有变过。
+    Stat,
+    /// 另外在每次克隆之后重新核对全部内容，能发现通过内存映射进行的改写。
+    Content,
+}
+
+/// `.env` 这类单个文件取自哪里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalFrom {
+    /// 主工作区；裸仓库没有主工作区，取执行命令时所在的工作区。
+    Main,
+    /// 执行命令时所在的工作区。
+    Current,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub enabled: bool,
@@ -49,6 +69,10 @@ pub struct Config {
     pub warm_baseline: bool,
     /// 省略路径时新 worktree 的位置模板，相对主工作区。
     pub worktree_dir: String,
+    pub verify: Verify,
+    /// 工作线程上限；0 表示自动。
+    pub jobs: usize,
+    pub local_from: LocalFrom,
     pub include: Vec<Pattern>,
     pub exclude: Vec<Pattern>,
     pub relocate: Relocate,
@@ -70,6 +94,8 @@ struct FileConfig {
     fallback: Option<Fallback>,
     warm_baseline: Option<bool>,
     worktree_dir: Option<String>,
+    verify: Option<Verify>,
+    jobs: Option<usize>,
     copy_ignored: FileCopyIgnored,
     relocate: FileRelocate,
 }
@@ -77,6 +103,7 @@ struct FileConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FileCopyIgnored {
+    local_from: Option<LocalFrom>,
     include: Option<Vec<String>>,
     exclude: Option<Vec<String>>,
 }
@@ -106,6 +133,9 @@ impl Default for Config {
             fallback: Fallback::Auto,
             warm_baseline: true,
             worktree_dir: DEFAULT_WORKTREE_DIR.into(),
+            verify: Verify::Stat,
+            jobs: 0,
+            local_from: LocalFrom::Main,
             include: patterns(DEFAULT_INCLUDE),
             exclude: patterns(DEFAULT_EXCLUDE),
             relocate: Relocate {
@@ -158,6 +188,9 @@ impl Config {
         set(&mut self.fallback, f.fallback);
         set(&mut self.warm_baseline, f.warm_baseline);
         set(&mut self.worktree_dir, f.worktree_dir);
+        set(&mut self.verify, f.verify);
+        set(&mut self.jobs, f.jobs);
+        set(&mut self.local_from, f.copy_ignored.local_from);
         set(
             &mut self.include,
             f.copy_ignored.include.map(|v| patterns(&v)),

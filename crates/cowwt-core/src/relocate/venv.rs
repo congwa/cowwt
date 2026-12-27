@@ -2,7 +2,6 @@
 
 use super::{Cache, Move, Relocator};
 use crate::config::Relocate;
-use crate::fs::rewrite_preserving;
 use anyhow::Result;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -72,7 +71,7 @@ fn relocate_script(cache: &Cache, rel: &Path) -> Result<bool> {
     let Some(new) = cache.text(rel).and_then(|t| cache.mv.rewrite(&t)) else {
         return Ok(false);
     };
-    rewrite_preserving(&cache.dst.join(rel), &shorten_shebang(new))?;
+    cache.write(rel, &shorten_shebang(new))?;
     Ok(true)
 }
 
@@ -96,14 +95,13 @@ fn shorten_shebang(script: Vec<u8>) -> Vec<u8> {
 
 /// Windows 启动器结构为“可执行文件 + shebang 行 + zip”，只替换中间的 shebang。
 fn relocate_launcher(cache: &Cache, rel: &Path) -> Result<bool> {
-    let path = cache.dst.join(rel);
-    let Ok(data) = std::fs::read(&path) else {
+    let Ok(data) = std::fs::read(cache.at.join(rel)) else {
         return Ok(false);
     };
     let Some(new) = rewrite_launcher(&data, cache.mv) else {
         return Ok(false);
     };
-    rewrite_preserving(&path, &new)?;
+    cache.write(rel, &new)?;
     Ok(true)
 }
 
