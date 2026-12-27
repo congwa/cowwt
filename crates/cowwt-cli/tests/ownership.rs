@@ -5,11 +5,6 @@ mod common;
 
 use common::*;
 use std::path::{Path, PathBuf};
-use std::process::Output;
-
-fn log(out: &Output) -> String {
-    text(&out.stdout) + &text(&out.stderr)
-}
 
 fn registered(sb: &Sandbox, repo: &Path) -> usize {
     text(&ok(&sb.native(repo, &["worktree", "list", "--porcelain"])).stdout)
@@ -178,7 +173,7 @@ fn caches_are_installed_all_or_nothing() {
     write(&repo.join("target/t"), "old\n");
 
     // 还在准备：目标里没有任何缓存，取消后完全清理。
-    let run = doomed(&sb, &repo, "add.cache-cloned");
+    let run = doomed(&sb, &repo, "capture.cloned");
     assert!(!wt.join("node_modules").exists() && !wt.join("target").exists());
     interrupt(&run);
     assert_eq!(run.resume().status.code(), Some(130));

@@ -2,7 +2,7 @@
 //!
 //! 所属进程在整个事务期间持有文件锁；拿得到锁就说明那个进程已经不在。
 
-use crate::lock::FileLock;
+use crate::lock::{Attempt, FileLock, Share};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -287,10 +287,11 @@ pub fn abandoned(state_dir: &Path) -> (Vec<Abandoned>, Vec<Broken>) {
             }
             continue;
         }
-        let lock = match FileLock::existing(&path) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => continue,
-            Err(e) => {
+        let lock = match FileLock::existing(&path, Share::Exclusive) {
+            Some(Attempt::Taken(lock)) => lock,
+            // 还在运行，或刚好收尾完毕。
+            Some(Attempt::Busy) | None => continue,
+            Some(Attempt::Unopenable(e)) => {
                 broken.push(Broken::unreadable(path, e));
                 continue;
             }

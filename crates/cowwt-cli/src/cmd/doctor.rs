@@ -4,10 +4,9 @@ use super::setup::{claude_settings, shims_dir};
 use crate::cli::DoctorArgs;
 use anyhow::Result;
 use cowwt_core::config::{home, Config, Fallback, Mode};
+use cowwt_core::facts::{baseline, Donor};
 use cowwt_core::fs::{can_clone, canonical, filesystem_name, mechanism, overlay, unique_sibling};
-use cowwt_core::git::baseline::Baseline;
 use cowwt_core::git::cmd::{capture_text, succeeds};
-use cowwt_core::git::donor::Donor;
 use cowwt_core::git::hooks::{supports_config_hooks, HOOK_NAME};
 use cowwt_core::git::{Git, Repo};
 use cowwt_core::ops::add::config_root;
@@ -283,14 +282,14 @@ fn check_repo(repo: &Repo) -> Result<()> {
     };
     Line::info(pick("仓库模式", "Repository mode"), mode);
     check_leftovers(repo);
-    match Baseline::current(repo) {
+    match baseline::current(repo) {
         Some(b) => Line::info(
             pick("热基线", "Warm baseline"),
             tr!(
                 "{}，缓存 {}",
                 "{}, caches: {}",
                 &b.commit[..b.commit.len().min(12)],
-                b.caches.join(pick("、", ", "))
+                cowwt_core::ui::list(&b.names())
             ),
         ),
         None => Line::info(

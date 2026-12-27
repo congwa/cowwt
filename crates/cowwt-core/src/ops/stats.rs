@@ -1,7 +1,7 @@
 //! 统计各工作区的逻辑大小与共享情况。
 
-use crate::fs::{first_extent, scan_tree};
-use crate::git::baseline::Baseline;
+use crate::facts::baseline;
+use crate::fs::{first_extent, scan};
 use crate::git::Repo;
 use crate::sched::{self, Channel};
 use anyhow::Result;
@@ -32,14 +32,14 @@ pub fn collect(repo: &Repo) -> Result<Vec<Usage>> {
         .map(|w| w.root)
         .collect();
     let mut targets: Vec<(PathBuf, bool)> = roots.iter().map(|r| (r.clone(), false)).collect();
-    if let Some(b) = Baseline::current(repo) {
-        targets.insert(targets.len().min(1), (b.tree(repo), true));
+    if let Some(tree) = baseline::tree(repo) {
+        targets.insert(targets.len().min(1), (tree, true));
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for (root, baseline) in targets {
         let skip = |rel: &Path| rel == Path::new(".git") || roots.contains(&root.join(rel));
-        let scan = scan_tree(&root, &skip)?;
+        let (scan, _) = scan(&root, &skip)?.partial();
         let sizes = scan.files.iter().zip(&scan.ids).collect();
         let facts = sched::map(Channel::Read, sizes, |(rel, id)| {
             Ok((id.size, first_extent(&root.join(rel)).ok().flatten()))

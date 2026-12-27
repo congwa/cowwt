@@ -15,6 +15,7 @@ mod id;
 #[cfg(target_os = "macos")]
 pub mod meta;
 mod rename;
+mod replica;
 mod stat;
 mod tree;
 
@@ -43,26 +44,16 @@ pub use rename::installs_exclusively;
 pub use rename::rename_new;
 #[cfg(target_os = "macos")]
 pub use rename::swap;
+pub use replica::{can_clone, clone_file, clone_handle, clone_tree, copy_file, copy_tree};
+pub(crate) use replica::{clone_dir, copy_dir_attrs, is_locked, make_link};
 pub use stat::{Kind, Stat};
-pub(crate) use tree::copy_dir_attrs;
-pub use tree::{clone_tree, copy_tree, scan_readable, scan_tree, TreeScan};
+pub(crate) use tree::is_elsewhere;
+pub use tree::{scan, Gap, Scanned, TreeScan, Why};
 
 use cowwt_git_shim::lang::pick;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-
-/// 以写时复制方式克隆单个文件或符号链接，保留 mtime 与权限。
-///
-/// 目标必须不存在。文件系统不支持时返回错误，绝不静默退化为字节拷贝。
-pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
-    imp::clone_file(src, dst)
-}
-
-/// 从已打开的普通文件克隆，来源不会因为路径被替换而改变。
-pub fn clone_handle(src: &std::fs::File, dst: &Path) -> io::Result<()> {
-    imp::clone_handle(src, dst)
-}
 
 /// 打开普通文件读取；最后一级是链接时失败，不会读到别处。
 pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
@@ -84,11 +75,6 @@ pub fn open_nofollow(path: &Path) -> io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// 整个目录一次系统调用克隆。平台不支持时返回 `None`。
-pub(crate) fn clone_dir_native(src: &Path, dst: &Path) -> Option<io::Result<()>> {
-    imp::clone_dir(src, dst)
-}
-
 /// 当前平台使用的克隆机制名称。
 pub fn mechanism() -> &'static str {
     imp::MECHANISM
@@ -97,14 +83,6 @@ pub fn mechanism() -> &'static str {
 /// `path` 所在卷的文件系统名称，仅用于展示。
 pub fn filesystem_name(path: &Path) -> String {
     imp::filesystem_name(path).unwrap_or_else(|| pick("未知", "unknown").into())
-}
-
-/// 实测能否把 `sample` 克隆到 `dst_dir`。
-pub fn can_clone(sample: &Path, dst_dir: &Path) -> bool {
-    let probe = unique_sibling(&dst_dir.join("probe"));
-    let ok = clone_file(sample, &probe).is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
 }
 
 /// 在同一目录里生成不会冲突的临时文件名。
@@ -120,38 +98,6 @@ pub fn unique_sibling(path: &Path) -> PathBuf {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ))
-}
-
-/// 普通字节拷贝，保留 mtime 与权限。
-pub fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = src.symlink_metadata()?;
-    if meta.file_type().is_symlink() {
-        return copy_link(src, dst);
-    }
-    std::fs::copy(src, dst)?;
-    // 系统的拷贝会把锁定标志一并带过来，带着它连修改时间都设不了。
-    unlock(dst)?;
-    if let Ok(mtime) = meta.modified() {
-        set_mtime(dst, mtime)?;
-    }
-    Ok(())
-}
-
-/// 复制符号链接本身（不跟随）。
-pub(crate) fn copy_link(src: &Path, dst: &Path) -> io::Result<()> {
-    let target = std::fs::read_link(src)?;
-    make_link(src, &target, dst)
-}
-
-/// 创建与 `like` 同类的链接，指向 `target`。
-#[cfg(unix)]
-pub(crate) fn make_link(_like: &Path, target: &Path, dst: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, dst)
-}
-
-#[cfg(windows)]
-pub(crate) fn make_link(like: &Path, target: &Path, dst: &Path) -> io::Result<()> {
-    imp::make_link(like, target, dst)
 }
 
 /// `root` 里通往某个条目的各级上级目录，不跟随链接。
@@ -181,7 +127,7 @@ pub fn parents(root: &Path, rel: &Path) -> Parents {
 }
 
 /// 设置 mtime；只读文件需要先临时放开写权限。
-pub(crate) fn set_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
+pub fn set_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
     let times = std::fs::FileTimes::new().set_modified(mtime);
     let set = || {
         // 目录只能以只读方式打开，普通文件在 Windows 上必须有写权限。
@@ -328,29 +274,6 @@ fn make_removable(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// 带有“已锁定”或“只能追加”标志。只有 macOS 有这类标志；克隆会把它们一并带过来，
-/// 带着它们的文件、目录与链接以后改不了也删不掉。
-pub fn is_locked(id: &FileId) -> bool {
-    #[cfg(target_os = "macos")]
-    return id.flags & meta::LOCKED != 0;
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = id;
-        false
-    }
-}
-
-/// 去掉 `path` 上的这类标志，不跟随链接；没有时什么都不做。只用于自己刚做出来的副本。
-pub(crate) fn unlock(path: &Path) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    return meta::unlock(path, &path.symlink_metadata()?);
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
-
 /// 规范化路径；在 Windows 上去掉 `\\?\` 前缀，否则许多外部工具无法识别。
 pub fn canonical(path: &Path) -> PathBuf {
     let Ok(real) = path.canonicalize() else {
@@ -392,32 +315,9 @@ mod tests {
             .status()
             .unwrap();
         assert!(done.success());
-        assert!(is_locked(&FileId::read(&dir.join("inner/link")).unwrap()));
+        let link = FileId::read(&dir.join("inner/link")).unwrap();
+        assert!(replica::is_locked(&link));
         remove_any(&dir).unwrap();
         assert!(!dir.exists());
-    }
-
-    /// 系统的拷贝会把锁定标志带到副本上；副本是新的，不能带着它。
-    #[test]
-    fn a_copy_of_a_locked_file_is_not_locked() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
-        std::fs::write(&src, "x").unwrap();
-        let flags = |how: &str| {
-            let done = std::process::Command::new("/usr/bin/chflags")
-                .arg(how)
-                .arg(&src)
-                .status()
-                .unwrap();
-            assert!(done.success());
-        };
-        flags("uchg");
-        let copied = copy_file(&src, &dst);
-        let locked = FileId::read(&dst).map(|id| is_locked(&id));
-        flags("nouchg");
-        let _ = unlock(&dst);
-        copied.unwrap();
-        assert!(!locked.unwrap());
-        assert_eq!(std::fs::read(&dst).unwrap(), b"x");
     }
 }

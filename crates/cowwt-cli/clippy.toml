@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::fs::copy", reason = "用 cowwt_core::fs::copy_file，副本不带锁定标志，也保留修改时间" },
+]

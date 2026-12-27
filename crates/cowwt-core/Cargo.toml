@@ -14,6 +14,7 @@ checkpoints = []
 
 [dependencies]
 anyhow.workspace = true
+cowwt-decide.workspace = true
 cowwt-git-shim.workspace = true
 serde.workspace = true
 serde_json.workspace = true

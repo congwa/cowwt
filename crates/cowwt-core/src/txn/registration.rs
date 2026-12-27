@@ -39,6 +39,12 @@ const OURS: [&str; 6] = [
 /// 先在这里写好标记，再改名为 `index.lock`：锁一出现，里面就是完整的标记，
 /// 中途被终止也不会留下认不出归属的锁。
 const LOCK_DRAFT: &str = "cowwt-lock";
+/// 移除标记，后面是随机后缀。每个移除命令各建各的，只要存在任何一个，就算正在移除。
+///
+/// 标记与登记同生共死：登记被注销或重新建立之后自然不在了，所以不必另外记身份，也不需要
+/// 清扫。移除方被强制终止时它会留下来：那个工作区可能已经删到一半，不再作为来源，直到
+/// 再次移除它。
+const REMOVING: &str = "cowwt-removing.";
 /// 有些 git 版本会在后台启动它，文件名带有后缀。
 const FSMONITOR: &str = "fsmonitor--daemon";
 const HEAD_LOG: &str = "logs/HEAD";
@@ -78,6 +84,34 @@ pub struct Registration {
     files: BTreeMap<PathBuf, Vec<u8>>,
     /// 认定归属之前就已经出现、说明有人用过它的文件。
     early: Vec<PathBuf>,
+}
+
+/// 登记目录 `dir` 里有移除标记。
+pub(crate) fn is_marked(dir: &Path) -> bool {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names = entries.map(|e| e.file_name());
+    names.any(|name| name.to_string_lossy().starts_with(REMOVING))
+}
+
+/// 本次命令建立的移除标记。
+#[derive(Debug)]
+pub struct Removing(PathBuf);
+
+impl Removing {
+    /// 从这里起，登记在 `dir` 的工作区随时会被删除，之后开始的命令不再把它选作来源。
+    pub fn mark(dir: &Path) -> std::io::Result<Self> {
+        let path = dir.join(format!("{REMOVING}{}", new_id()));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self(path))
+    }
+
+    /// 删除自己建立的这一个。登记已经消失时它也随之消失了。
+    pub fn withdraw(self) {
+        let _ = std::fs::remove_file(self.0);
+    }
 }
 
 /// 已移出、等待判定的登记：`<状态目录>/unregistered/<标记>/<名称>`。
@@ -200,7 +234,7 @@ fn is_pristine(repo: &Repo, rel: &Path, from: &Path, copy: &[u8]) -> Result<bool
 
 fn is_ours_to_write(rel: &Path) -> bool {
     let first = rel.iter().next().unwrap_or_default().to_string_lossy();
-    OURS.iter().any(|n| first == *n) || first.starts_with(FSMONITOR)
+    OURS.iter().any(|n| first == *n) || first.starts_with(FSMONITOR) || first.starts_with(REMOVING)
 }
 
 /// 不存在，或者没有任何条目：有些编辑器查询状态时会写下空的索引。

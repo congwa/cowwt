@@ -83,7 +83,7 @@ struct AddArgs {
 
 #[derive(Args)]
 struct RemoveArgs {
-    #[arg(help = pick("删除前把缓存移交给热基线", "Hand the caches over to the warm baseline before removing"), long, conflicts_with = "no_warm")]
+    #[arg(help = pick("删除前把缓存移交给热基线；缓存比现有的少、旧或与锁文件不一致时报错并保留工作区", "Hand the caches over to the warm baseline before removing. Fails and keeps the worktree if they are fewer, older or do not match the lock files"), long, conflicts_with = "no_warm")]
     warm: bool,
     #[arg(help = pick("不更新热基线", "Do not update the warm baseline"), long)]
     no_warm: bool,
@@ -116,16 +116,16 @@ pub struct CompactArgs {
 
 #[derive(Subcommand)]
 pub enum BaselineAction {
-    #[command(about = pick("用最新的默认分支和现有缓存重建基线", "Rebuild the baseline from the latest default branch and existing caches"))]
+    #[command(about = pick("让热基线跟上默认分支，并换上更新的缓存；不会丢掉仍然有效的缓存", "Bring the baseline up to the default branch and to newer caches, without losing caches that are still valid"))]
     Refresh {
-        #[arg(help = pick("指定缓存来源", "Worktree to take the caches from"), long, value_name = "WORKTREE")]
+        #[arg(help = pick("以这个工作区为准，即使会减少或换成更旧的缓存", "Rebuild from this worktree, even if that means fewer or older caches"), long, value_name = "WORKTREE")]
         from: Option<PathBuf>,
         #[arg(help = pick("先从远端获取最新提交", "Fetch the latest commits from the remote first"), long)]
         fetch: bool,
     },
-    #[command(about = pick("显示当前基线", "Show the current baseline"))]
+    #[command(about = pick("显示当前的热基线，以及各个工作区没有选用的原因", "Show the current baseline and why each worktree would not be used"))]
     Status,
-    #[command(about = pick("删除基线", "Delete the baseline"))]
+    #[command(about = pick("删除热基线", "Delete the baseline"))]
     Clear,
 }
 

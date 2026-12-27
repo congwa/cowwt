@@ -3,15 +3,16 @@
 use crate::cli::{BaselineAction, CompactArgs, OverlayAction};
 use anyhow::{bail, Context, Result};
 use cowwt_core::config::Config;
+use cowwt_core::facts::baseline::{self, Record};
 use cowwt_core::fs::{canonical, overlay};
 use cowwt_core::git::args::AddArgs;
-use cowwt_core::git::baseline::Baseline;
 use cowwt_core::git::cmd::succeeds;
 use cowwt_core::git::{Git, Repo};
 use cowwt_core::ops::add::{config_root, Outcome, Overrides};
+use cowwt_core::ops::baseline::{Next, Refreshed, Status};
 use cowwt_core::ops::compact::{Options, Report};
 use cowwt_core::ops::{self, stats as usage};
-use cowwt_core::ui::human_bytes;
+use cowwt_core::ui::{human_bytes, list};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use std::ffi::OsString;
@@ -232,11 +233,13 @@ pub fn baseline(action: BaselineAction) -> Result<i32> {
                 ));
             }
             cowwt_core::interrupt::install();
-            let b = ops::baseline::refresh(&repo, &cfg, from.as_deref())?;
-            show_baseline(&repo, &b);
+            show_refreshed(
+                &repo,
+                &ops::baseline::refresh(&repo, &cfg, from.as_deref())?,
+            );
         }
-        BaselineAction::Status => match Baseline::current(&repo) {
-            Some(b) => show_baseline(&repo, &b),
+        BaselineAction::Status => match ops::baseline::status(&repo, &cfg)? {
+            Some(status) => show_status(&repo, &status),
             None => println!(
                 "{}",
                 pick(
@@ -246,35 +249,134 @@ pub fn baseline(action: BaselineAction) -> Result<i32> {
             ),
         },
         BaselineAction::Clear => {
-            let existed = ops::baseline::clear(&repo)?;
+            let cleared = ops::baseline::clear(&repo)?;
             println!(
                 "{}",
-                if existed {
+                if cleared.existed {
                     pick("已删除热基线", "Warm baseline deleted")
                 } else {
                     pick("没有热基线", "No warm baseline")
                 }
             );
+            if cleared.left > 0 {
+                println!(
+                    "{}",
+                    tr!(
+                        "还有 {} 代正在被读取或挂载，放开之后由下一次 remove、prune、compact 或 baseline refresh 清理",
+                        "{} generation(s) are still being read or mounted; once released, the next remove, prune, compact or baseline refresh cleans them up",
+                        cleared.left
+                    )
+                );
+            }
         }
     }
     Ok(0)
 }
 
-fn show_baseline(repo: &Repo, b: &Baseline) {
-    println!("{}", tr!("提交: {}", "Commit: {}", b.commit));
+fn show_refreshed(repo: &Repo, done: &Refreshed) {
+    let (record, outcome) = match done {
+        Refreshed::Switched {
+            record,
+            from: Some(from),
+            ..
+        } => (
+            record,
+            tr!(
+                "已更新热基线，缓存取自 {}",
+                "Warm baseline updated with the caches of {}",
+                from.display()
+            ),
+        ),
+        Refreshed::Switched { record, .. } => (
+            record,
+            pick(
+                "已更新热基线的源码，沿用当前的缓存",
+                "Updated the source files of the warm baseline and kept its current caches",
+            )
+            .into(),
+        ),
+        Refreshed::UpToDate(record) => (
+            record,
+            pick(
+                "热基线已是最新，没有重建",
+                "The warm baseline is already up to date, so it was not rebuilt",
+            )
+            .into(),
+        ),
+    };
+    println!("{outcome}");
+    if let Refreshed::Switched {
+        worse: Some(worse), ..
+    } = done
+    {
+        println!(
+            "{}",
+            tr!(
+                "与原来的热基线相比: {worse}",
+                "Compared with the previous warm baseline: {worse}"
+            )
+        );
+    }
+    show_baseline(repo, record);
+}
+
+fn show_status(repo: &Repo, status: &Status) {
+    show_baseline(repo, &status.record);
+    let next = match &status.next {
+        Next::Switch(from) => tr!(
+            "换成 {} 的缓存",
+            "switches to the caches of {}",
+            from.display()
+        ),
+        Next::FollowSource => pick(
+            "源码跟上默认分支，沿用当前的缓存",
+            "brings the source files up to the default branch and keeps the current caches",
+        )
+        .into(),
+        Next::UpToDate => pick("已是最新，不重建", "already up to date, nothing to rebuild").into(),
+        Next::Nothing(why) => tr!("不更新: {why}", "no update: {why}"),
+    };
     println!(
         "{}",
-        tr!("位置: {}", "Location: {}", b.tree(repo).display())
+        tr!(
+            "执行 baseline refresh: {next}",
+            "On baseline refresh: {next}"
+        )
     );
+    if status.others.is_empty() {
+        return;
+    }
+    println!(
+        "{}",
+        pick("没有选用的工作区:", "Worktrees that would not be used:")
+    );
+    for (root, why) in &status.others {
+        println!("  {}: {why}", root.display());
+    }
+    println!(
+        "{}",
+        pick(
+            "要以某个工作区为准，运行 cowwt baseline refresh --from <工作区>；不再需要现有的缓存，运行 cowwt baseline clear",
+            "To rebuild from a particular worktree, run cowwt baseline refresh --from <WORKTREE>. To discard the current caches, run cowwt baseline clear",
+        )
+    );
+}
+
+fn show_baseline(repo: &Repo, record: &Record) {
+    println!("{}", tr!("提交: {}", "Commit: {}", record.commit));
+    if let Some(tree) = baseline::tree(repo) {
+        println!("{}", tr!("位置: {}", "Location: {}", tree.display()));
+    }
+    let names = record.names();
     println!(
         "{}",
         tr!(
             "缓存: {}",
             "Caches: {}",
-            if b.caches.is_empty() {
+            if names.is_empty() {
                 pick("无", "none").into()
             } else {
-                b.caches.join(pick("、", ", "))
+                list(&names)
             }
         )
     );

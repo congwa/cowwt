@@ -5,6 +5,11 @@ disallowed-methods = [
     { path = "std::fs::remove_file", reason = "用 txn 提供的删除接口" },
     { path = "std::fs::remove_dir", reason = "用 txn 提供的删除接口" },
     { path = "std::fs::remove_dir_all", reason = "用 txn 提供的删除接口" },
+    { path = "std::fs::copy", reason = "用 fs::copy_file，副本不带锁定标志，也保留修改时间" },
     { path = "cowwt_core::fs::remove_any", reason = "用 txn 提供的删除接口" },
     { path = "cowwt_core::fs::rename_new", reason = "用 txn 安装" },
+]
+# 热基线里的目录只有观察、采集与提交可以接触，其他代码只见到记录。
+disallowed-types = [
+    { path = "cowwt_core::facts::baseline::Generation", reason = "只在 facts、capture、commit 内使用" },
 ]

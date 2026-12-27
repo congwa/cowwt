@@ -14,7 +14,7 @@ pub const MECHANISM: &str = "ioctl(FICLONE)";
 pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = src.symlink_metadata()?;
     if meta.file_type().is_symlink() {
-        super::copy_link(src, dst)?;
+        super::replica::copy_link(src, dst)?;
         return set_link_mtime(dst, meta.mtime(), meta.mtime_nsec());
     }
     if !meta.is_file() {

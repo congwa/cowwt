@@ -79,9 +79,9 @@ pub fn backup(path: &Path) -> Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let dir = home().join("backups");
     std::fs::create_dir_all(&dir)?;
-    std::fs::copy(
+    cowwt_core::fs::copy_file(
         path,
-        dir.join(format!("{}.{stamp}", name.trim_start_matches('.'))),
+        &dir.join(format!("{}.{stamp}", name.trim_start_matches('.'))),
     )?;
     Ok(())
 }

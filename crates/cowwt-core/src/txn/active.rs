@@ -3,8 +3,8 @@
 //! 事务进行期间，状态目录里可能是某个文件唯一的一份内容，此时不能清理。
 
 use crate::git::Repo;
-use crate::lock::FileLock;
-use anyhow::{ensure, Context, Result};
+use crate::lock::{Attempt, FileLock, Patience, Share};
+use anyhow::{bail, ensure, Context, Result};
 use cowwt_git_shim::lang::pick;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,11 +28,11 @@ pub fn enter(repo: &Repo) -> Result<Active> {
     let path = lock_file(&repo.common_dir);
     let started = Instant::now();
     loop {
-        match FileLock::attempt(&path, false) {
+        match FileLock::lock(&path, Share::Shared, Patience::None) {
             // 等到锁时，文件可能已被刚完成的清理删除，此时要锁住新的那个。
-            Ok(Some(lock)) if lock.is_at(&path) => return Ok(Active(lock)),
+            Attempt::Taken(lock) if lock.is_at(&path) => return Ok(Active(lock)),
             // Windows 上刚被删除的文件会短暂地拒绝访问。
-            Err(e) if started.elapsed() > SETTLE => {
+            Attempt::Unopenable(e) if started.elapsed() > SETTLE => {
                 return Err(e).with_context(|| {
                     pick(
                         "无法建立仓库锁文件",
@@ -40,7 +40,7 @@ pub fn enter(repo: &Repo) -> Result<Active> {
                     )
                 })
             }
-            _ => {}
+            Attempt::Taken(_) | Attempt::Busy | Attempt::Unopenable(_) => {}
         }
         crate::interrupt::check()?;
         ensure!(
@@ -63,15 +63,19 @@ pub struct Alone {
 /// 有操作正在进行时立即返回错误。
 pub fn alone(repo: &Repo) -> Result<Alone> {
     let path = lock_file(&repo.common_dir);
-    FileLock::attempt(&path, true)?
-        .filter(|l| l.is_at(&path))
-        .map(|lock| Alone { path, _lock: lock })
-        .with_context(|| {
+    match FileLock::lock(&path, Share::Exclusive, Patience::None) {
+        Attempt::Taken(lock) if lock.is_at(&path) => Ok(Alone { path, _lock: lock }),
+        Attempt::Taken(_) | Attempt::Busy => bail!(pick(
+            "有 cowwt 操作正在该仓库中运行，没有清理",
+            "a cowwt operation is running in this repository, so nothing was cleaned up",
+        )),
+        Attempt::Unopenable(e) => Err(e).with_context(|| {
             pick(
-                "有 cowwt 操作正在该仓库中运行，没有清理",
-                "a cowwt operation is running in this repository, so nothing was cleaned up",
+                "打不开仓库锁文件，没有清理",
+                "cannot open the lock file of the repository, so nothing was cleaned up",
             )
-        })
+        }),
+    }
 }
 
 impl Drop for Alone {

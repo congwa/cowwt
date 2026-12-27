@@ -5,10 +5,6 @@ mod common;
 use common::*;
 use std::path::{Path, PathBuf};
 
-fn log(out: &std::process::Output) -> String {
-    text(&out.stdout) + &text(&out.stderr)
-}
-
 /// 目录里 cowwt 暂存区的残留。
 fn leftovers(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
@@ -287,7 +283,7 @@ fn a_cache_that_changes_while_cloning() {
     }
     // 只变化一次：重新克隆，得到的是完整的新状态。
     let args = ["worktree", "add", "--detach", "../once"];
-    let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
+    let run = sb.pause_at(&repo, "git", &args, "capture.cloned");
     write(&repo.join("node_modules/p1/index.js"), "new\n");
     write(&repo.join("node_modules/p2/index.js"), "new\n");
     ok(&run.resume());
@@ -296,15 +292,19 @@ fn a_cache_that_changes_while_cloning() {
         assert_eq!(read(&file), "new\n");
     }
 
+    // 它没有再变过，会比刚写过的主工作区优先；这里要测的是后者。
+    let args = ["worktree", "remove", "--force", "../once"];
+    ok(&sb.native(&repo, &args));
+
     // 变化只出在工具随时改写的临时目录里（开发服务器开着就是这样）：其余部分前后一致，
     // 去掉这个目录就能用，不必把整个目录再克隆一遍。
     write(&repo.join("node_modules/.cache/loader/kept.json"), "0\n");
     write(&repo.join("node_modules/p9/.cache/t.json"), "0\n");
     let args = ["worktree", "add", "--detach", "../served"];
-    let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
+    let run = sb.pause_at(&repo, "git", &args, "capture.cloned");
     write(&repo.join("node_modules/.cache/loader/a.json"), "1\n");
     std::fs::remove_file(repo.join("node_modules/.cache/loader/kept.json")).unwrap();
-    let out = run.resume_avoiding("add.cache-recloned");
+    let out = run.resume_avoiding("capture.recloned");
     assert!(!log(ok(&out)).contains("警告"), "{}", log(&out));
     let served = sb.root.join("served");
     for i in 0..50 {
@@ -317,12 +317,14 @@ fn a_cache_that_changes_while_cloning() {
     assert_eq!(sb.status(&served), "");
     assert!(leftovers(&sb.root).is_empty());
     std::fs::remove_dir_all(repo.join("node_modules/.cache")).unwrap();
+    let args = ["worktree", "remove", "--force", "../served"];
+    ok(&sb.native(&repo, &args));
 
     // 别处一直在变化：放弃，不打扰用户。
     let args = ["worktree", "add", "--detach", "../busy"];
-    let run = sb.pause_at(&repo, "git", &args, "add.cache-cloned");
+    let run = sb.pause_at(&repo, "git", &args, "capture.cloned");
     write(&repo.join("node_modules/p3/index.js"), "1\n");
-    let run = run.until("add.cache-recloned");
+    let run = run.until("capture.recloned");
     write(&repo.join("node_modules/p3/index.js"), "2\n");
     let out = run.resume();
     ok(&out);
@@ -648,14 +650,6 @@ fn local_config_comes_from_the_main_worktree() {
 }
 
 // ---------- compact ----------
-
-/// 与主工作区内容相同、但没有共享的工作区。
-fn separate(sb: &Sandbox) -> (PathBuf, PathBuf) {
-    let repo = sb.repo("repo");
-    ok(&sb.native(&repo, &["worktree", "add", "-b", "w", "../wt"]));
-    settle();
-    (repo, sb.root.join("wt"))
-}
 
 const VICTIM: &str = "src/m1/f1.txt";
 
@@ -1174,130 +1168,6 @@ fn mapped_writes_never_enter_a_new_worktree() {
     drop((map, other));
 }
 
-/// 缓存里读不了的目录只跳过它自己，其余照常处理，并指出是哪一个。
-#[cfg(unix)]
-#[test]
-fn an_unreadable_cache_directory_does_not_stop_compact() {
-    use std::os::unix::fs::PermissionsExt;
-    let sb = Sandbox::new();
-    if !supports_compact(&sb) || unsafe { libc::geteuid() } == 0 {
-        return;
-    }
-    let (repo, wt) = separate(&sb);
-    for root in [&repo, &wt] {
-        for name in ["open/a.js", "theirs/b.js", "ours/c.js"] {
-            write(&root.join("node_modules").join(name), &name.repeat(4000));
-        }
-    }
-    let (theirs, ours) = (
-        repo.join("node_modules/theirs"),
-        wt.join("node_modules/ours"),
-    );
-    let mode = |m| std::fs::Permissions::from_mode(m);
-    for dir in [&theirs, &ours] {
-        std::fs::set_permissions(dir, mode(0o000)).unwrap();
-    }
-    let out = sb.cowwt(&repo, &["compact", "--fast", wt.to_str().unwrap()]);
-    for dir in [&theirs, &ours] {
-        std::fs::set_permissions(dir, mode(0o755)).unwrap();
-    }
-    let said = log(&out);
-    assert_eq!(out.status.code(), Some(0), "{said}");
-    if cfg!(target_os = "macos") {
-        assert!(said.contains("新共享 41 个文件"), "{said}");
-    }
-    for dir in [&theirs, &ours] {
-        let line = format!("无法读取，已跳过: {}", dir.display());
-        assert!(said.contains(&line), "{said}");
-    }
-    assert_eq!(sb.status(&wt), "");
-}
-
-/// 挂在工作区里的另一个卷。
-#[cfg(target_os = "macos")]
-struct Volume(PathBuf);
-
-#[cfg(target_os = "macos")]
-impl Volume {
-    /// 在 `at` 上挂一个新的 APFS 卷；机器不允许时返回 `None`。
-    fn mount(image: &Path, at: &Path) -> Option<Self> {
-        // 系统的磁盘映像服务偶尔不响应，不能让整套测试等下去。
-        let run = |args: &[&str]| {
-            let mut tool = std::process::Command::new("/usr/bin/hdiutil")
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            loop {
-                if let Some(status) = tool.try_wait().ok()? {
-                    return status.success().then_some(());
-                }
-                if std::time::Instant::now() > limit {
-                    let _ = tool.kill();
-                    let _ = tool.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        };
-        let run = |args: &[&str]| run(args).is_some();
-        let (image, at) = (image.to_str().unwrap(), at.to_str().unwrap());
-        let made = run(&[
-            "create", "-quiet", "-size", "20m", "-fs", "APFS", "-volname", "cowwt", image,
-        ]);
-        (made && run(&["attach", "-quiet", "-nobrowse", "-mountpoint", at, image]))
-            .then(|| Self(at.into()))
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for Volume {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(&self.0)
-            .output();
-    }
-}
-
-/// 缓存放在另一个卷上（例如内存盘）时无法共享，但这不是错误。
-#[cfg(target_os = "macos")]
-#[test]
-fn a_cache_on_another_volume_is_not_an_error() {
-    let sb = Sandbox::new();
-    if !supports_compact(&sb) {
-        return;
-    }
-    let (repo, wt) = separate(&sb);
-    let (theirs, ours) = (repo.join("node_modules"), wt.join("node_modules"));
-    std::fs::create_dir(&ours).unwrap();
-    let Some(volume) = Volume::mount(&sb.root.join("other.dmg"), &ours) else {
-        return;
-    };
-    for root in [&theirs, &ours] {
-        for i in 0..5 {
-            write(
-                &root.join(format!("pkg/m{i}.js")),
-                &format!("{i}").repeat(30000),
-            );
-        }
-    }
-    let out = sb.cowwt(&repo, &["compact", "--fast", wt.to_str().unwrap()]);
-    let said = log(&out);
-    assert_eq!(out.status.code(), Some(0), "{said}");
-    assert!(said.contains("新共享 40 个文件"), "{said}");
-    assert!(said.contains("不支持 5 个"), "{said}");
-    assert!(!said.contains("os error"), "{said}");
-    for i in 0..5 {
-        let name = format!("pkg/m{i}.js");
-        assert_eq!(read(&ours.join(&name)), read(&theirs.join(&name)));
-    }
-    assert!(empty(&sb.state(&repo).join("txn")));
-    drop(volume);
-}
-
 /// 换下来的替换品只是被人只读打开着：没有人能改它，内容也与路径上的文件相同，
 /// 这不是两个版本。
 #[cfg(target_os = "macos")]
@@ -1387,98 +1257,4 @@ fn an_interrupted_compact_is_not_settled_inside_a_sandbox() {
     assert!(empty(&sb.state(&repo).join("txn")));
     assert_eq!(snapshot(&wt), before);
     assert_eq!(sb.status(&wt), "");
-}
-
-/// 已跟踪的目录读不了时同样只跳过它自己，并指出是哪一个；在参考工作区里也不例外。
-#[cfg(unix)]
-#[test]
-fn an_unreadable_tracked_directory_does_not_stop_compact() {
-    use std::os::unix::fs::PermissionsExt;
-    let sb = Sandbox::new();
-    if !supports_compact(&sb) || unsafe { libc::geteuid() } == 0 {
-        return;
-    }
-    let (repo, wt) = separate(&sb);
-    let mode = |m| std::fs::Permissions::from_mode(m);
-    // 第二次处理的是第一次跳过的那 8 个；参考工作区里读不了的，这边早已共享。
-    for (dir, shared) in [(wt.join("src/m1"), 32), (repo.join("src/m2"), 8)] {
-        std::fs::set_permissions(&dir, mode(0o000)).unwrap();
-        let out = sb.cowwt(&repo, &["compact", "--fast", "--all"]);
-        std::fs::set_permissions(&dir, mode(0o755)).unwrap();
-        let said = log(&out);
-        assert_eq!(out.status.code(), Some(0), "{said}");
-        let line = format!("无法读取，已跳过: {}", dir.display());
-        assert_eq!(said.matches(&line).count(), 1, "{said}");
-        if cfg!(target_os = "macos") {
-            let line = format!("新共享 {shared} 个文件");
-            assert!(said.contains(&line), "{said}");
-        }
-    }
-    assert_eq!(sb.status(&wt), "");
-}
-
-/// 锁文件打不开（主目录只读、文件属于别的用户）不等于有人占着：去重不能为此一直等下去。
-#[cfg(unix)]
-#[test]
-fn compact_does_not_wait_for_locks_it_cannot_open() {
-    use std::os::unix::fs::PermissionsExt;
-    let sb = Sandbox::new();
-    if !sb.supports_cow() || unsafe { libc::geteuid() } == 0 {
-        return;
-    }
-    let repo = sb.repo("repo");
-    for name in ["a", "b", "c"] {
-        ok(&sb.native(
-            &repo,
-            &["worktree", "add", "--detach", &format!("../{name}")],
-        ));
-    }
-    settle();
-    // 各运行一次，留下排队用的锁文件与前台标记。
-    ok(&sb.cowwt(&repo, &["compact", "--fast", "../a"]));
-    ok(&sb.git(&repo, &["worktree", "add", "--detach", "../d"]));
-    let run = sb.home.join(".cowwt/run");
-    let files = |wanted: &str| -> Vec<std::path::PathBuf> {
-        let all = std::fs::read_dir(&run).unwrap().flatten();
-        all.map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(wanted))
-            .collect()
-    };
-    for (wanted, args, tree) in [
-        ("compact-", &["compact", "--fast", "../b"][..], "b"),
-        ("foreground", &["compact", "../c"][..], "c"),
-    ] {
-        let locks = files(wanted);
-        assert!(!locks.is_empty(), "{wanted}");
-        for lock in &locks {
-            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o444)).unwrap();
-        }
-        let mut cmd = std::process::Command::new(EXE);
-        sb.env(&mut cmd, &repo);
-        cmd.args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        let started = std::time::Instant::now();
-        let finished = loop {
-            if child.try_wait().unwrap().is_some() {
-                break true;
-            }
-            if started.elapsed() > std::time::Duration::from_secs(60) {
-                break false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        if !finished {
-            child.kill().unwrap();
-        }
-        let out = child.wait_with_output().unwrap();
-        for lock in &locks {
-            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        assert!(finished, "{wanted}: 一直在等待");
-        let said = text(&ok(&out).stdout);
-        assert!(said.contains("新共享 40 个文件"), "{said}");
-        assert_eq!(sb.status(&sb.root.join(tree)), "");
-    }
 }

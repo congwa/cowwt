@@ -8,7 +8,7 @@ use cowwt_core::fs::{canonical, remove_any, write_atomic};
 use cowwt_core::git::cmd::{capture_text, succeeds};
 use cowwt_core::git::hooks::{supports_config_hooks, HOOK_NAME};
 use cowwt_core::git::Git;
-use cowwt_core::ops::populate::{purge_state, registered_repos};
+use cowwt_core::repos::{purge_state, registered_repos};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use cowwt_git_shim::SHIM_MARKER;
@@ -192,7 +192,7 @@ fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 pub fn link_program(exe: &Path, link: &Path) -> std::io::Result<()> {
     npm::place(link, |tmp| {
-        std::fs::hard_link(exe, tmp).or_else(|_| std::fs::copy(exe, tmp).map(drop))
+        std::fs::hard_link(exe, tmp).or_else(|_| cowwt_core::fs::copy_file(exe, tmp).map(drop))
     })
 }
 

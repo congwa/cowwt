@@ -1,5 +1,57 @@
 # 更新记录 / Changelog
 
+## 0.3.0
+
+**行为变化**
+
+- 新工作区或热基线里的缓存全部来自同一个来源，不再把上一代热基线的缓存拼进新的一代，也不再改动源码文件的修改时间。
+- 移除工作区时，它缺少热基线带着的某项仍然有效的缓存，或其中一项更差（热基线的与锁文件一致而它的不一致，或者一致的项没有增多而它的更旧），就保留现有的热基线，它其余较新的缓存也不移交。
+- `git cow remove --warm` 遇到上面的情况会报错并保留工作区，不再接着带上旧缓存并照常移除。依赖它的脚本请改用不带 `--warm` 的移除，或先执行 `baseline refresh --from <路径>`。
+- `baseline refresh` 不再把较新的缓存换成某个工作区里较旧的；没有更合适的工作区时，用当前的热基线自己跟上默认分支，缓存不变；已是最新时不重建。
+- `baseline refresh --from` 以指定的工作区为准，热基线的缓存可能变少或变旧，会明确列出。
+- 选择缓存来源时：空目录不算缓存；正在变化的排在完好的之后；依赖与目标的锁文件一致的优先，即使源码差异更多；其他条件相同时用缓存较新的，不再总是优先用热基线；工作区超过 8 个时，后面的也参与比较。
+- 移除工作区不再为正在读取它的命令等待最多 3 秒。
+- `baseline status` 列出各个来源缺少哪些缓存、哪些更旧或与锁文件不一致，以及处理办法。
+
+**升级影响**
+
+- 不需要手工操作，配置项没有变化。
+- 旧版本建立的热基线可能混有不同来源的缓存，不再使用，下次更新时重建；升级后第一次新建工作区可能需要重新安装依赖。旧的热基线与 `.git/cowwt/leaving/` 会自动清理。
+
+**修复**
+
+- 新建工作区或更新热基线途中，来源改了源码并完成构建时，不再得到旧源码配新产物、构建工具却认为已是最新的结果。
+- 重新构建过 `.next` 之类产物、但依赖较旧的工作区移除后，热基线里已升级的依赖不再退回旧版本；在较旧的提交上执行过 `npm ci` 的也一样。
+- 更新热基线期间新建工作区，照常从现有的热基线带上缓存，不再改用别的来源；新建正在读取热基线时，移除工作区照常移交缓存。
+- 来源在新建途中被移除，或其中的缓存正在被改写时，换用另一个带着这些缓存的来源。
+- 锁文件打不开不再被当成有别的命令占用着。
+- 比较各个来源时，也算上深层子目录里的缓存。
+
+**Behavior changes**
+
+- All caches in a new worktree or in the warm baseline now come from one source. Caches of the previous baseline are no longer mixed into a new one, and modification times of source files are no longer changed.
+- When a worktree being removed lacks a cache of the warm baseline that is still valid, or has a worse one (the baseline's matches the lock files and its own does not, or no more of them match than before and its own is older), the current baseline is kept and the worktree's other, newer caches are not handed over either.
+- In that situation `git cow remove --warm` reports an error and keeps the worktree, instead of carrying the old caches over and removing it. Scripts that rely on it should remove without `--warm`, or run `baseline refresh --from <path>` first.
+- `baseline refresh` no longer replaces newer caches with older ones from some worktree. If no worktree is a better choice, the current baseline itself catches up with the default branch and keeps its caches; if it is up to date, nothing is rebuilt.
+- `baseline refresh --from` goes by the worktree you name. The baseline may lose caches or get older ones, and these are listed.
+- When picking a source for caches: empty directories no longer count; caches that are changing rank after intact ones; dependencies that match the target's lock files come first, even if the source files differ more; if everything else is equal, the source with newer caches wins rather than always the warm baseline; with more than 8 worktrees, the later ones are compared too.
+- Removing a worktree no longer waits up to 3 seconds for commands that are reading it.
+- `baseline status` lists which caches each source lacks, which are older or do not match the lock files, and what to do about it.
+
+**Upgrading**
+
+- Nothing needs to be done by hand, and no setting has changed.
+- Warm baselines built by older versions may mix caches from different sources. They are no longer used and are rebuilt at the next update, so the first worktree you create after upgrading may need its dependencies installed again. Old baselines and `.git/cowwt/leaving/` are cleaned up automatically.
+
+**Fixes**
+
+- When the source is edited and built while a worktree is being created or the warm baseline is being updated, the result no longer combines old source files with new build output that build tools take for up to date.
+- Removing a worktree that rebuilt something like `.next` but has older dependencies no longer takes upgraded dependencies in the warm baseline back to the old version; the same goes for a worktree where `npm ci` was run on an older commit.
+- Worktrees created while the warm baseline is being updated take their caches from the current baseline as usual instead of from another source, and removing a worktree hands its caches over even while the baseline is being read.
+- When the source is removed while a worktree is being created, or its caches are being rewritten, another source that has them is used.
+- A lock file that cannot be opened is no longer taken for one held by another command.
+- Caches in deeply nested directories now count when sources are compared.
+
 ## 0.2.0
 
 **行为变化**

@@ -116,11 +116,12 @@ Explicit commands are available too. `cowwt` and `git cow` are equivalent:
 | --- | --- |
 | `git cow add -b feat/pay` | Create a worktree; the path is optional |
 | `git cow add --strict …` / `--warm …` | Choose whether to bring caches along, for this run only |
-| `git cow remove --warm <path>` | Hand the caches over to the warm baseline before removing |
+| `git cow remove --warm <path>` | Hand the caches over to the warm baseline before removing; if any is missing, older or does not match the lock files, report an error and keep the worktree |
 | `git cow add --verify …` | Check the content of every file again after cloning |
 | `git cow compact --all` | Make existing worktrees share identical content with the main worktree |
 | `git cow recover list` / `restore` / `drop` | View, put back or delete files that cowwt kept |
-| `git cow baseline refresh` / `status` / `clear` | Manage the warm baseline |
+| `git cow baseline refresh` / `status` / `clear` | Update the warm baseline / show how it compares to each worktree / clear it |
+| `git cow baseline refresh --from <path>` | Update the warm baseline from the worktree you name; caches may be lost or become older |
 | `git cow stats` | Show the size of each worktree and how much of it is shared |
 | `git cow doctor` | Check the environment and explain why copy-on-write is not being used |
 
@@ -135,6 +136,10 @@ If a program saves a file at the very moment it is processed, both versions are 
 ### Warm baseline
 
 The warm baseline is a hidden directory inside `.git/cowwt` that holds only clean source files and prepared caches. It does not appear in `git worktree list`. When you remove a worktree that has been merged and has newer caches, cowwt hands its caches over to the baseline automatically, and the next worktree benefits right away.
+
+All caches in the baseline come from a single worktree, and updates only make it better: a cache that is still valid is never lost, and dependencies are compared by whether they match the lock files of the default branch first, then by age. If a worktree lacks one of the caches, or one of its caches is worse, the current baseline is kept. When `baseline refresh` finds no better worktree, only the source files of the baseline catch up with the default branch and the caches stay the same.
+
+If the caches do not get updated, `git cow baseline status` shows what each worktree lacks and which of its caches are older or do not match the lock files. If the project no longer uses a cache, or you want to switch to a particular worktree, use `baseline refresh --from <path>` or `baseline clear`.
 
 ## Configuration
 
@@ -199,7 +204,7 @@ mise install
 cargo test --workspace --features cowwt-cli/checkpoints
 ```
 
-The `checkpoints` feature enables the pause points that the concurrency and crash tests need. Without it, those two test files are not compiled.
+The `checkpoints` feature enables the pause points that the concurrency, crash and sequence tests need. Without it, those test files are not compiled. The sequence tests (`--test model`) take a few minutes; on failure they print the shortest failing sequence, which you can replay by setting `COWWT_MODEL_REPLAY`.
 
 Set `COWWT_TEST_DIR` to run the integration tests on a particular volume, such as Btrfs or a Dev Drive. For the design, see [docs/architecture.en.md](docs/architecture.en.md). For releases, see [docs/releasing.en.md](docs/releasing.en.md).
 
