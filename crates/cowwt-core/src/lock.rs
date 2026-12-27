@@ -69,6 +69,15 @@ impl FileLock {
         Ok(text)
     }
 
+    /// 通过持锁的句柄把内容换成 `data`。
+    pub fn write(&self, data: &[u8]) -> io::Result<()> {
+        use std::io::{Seek, Write};
+        let mut f = &self.0;
+        f.set_len(0)?;
+        f.rewind()?;
+        f.write_all(data)
+    }
+
     /// 只试一次；被占用时返回 `Ok(None)`，无法建立锁文件时返回错误。
     pub fn attempt(path: &Path, exclusive: bool) -> io::Result<Option<Self>> {
         let f = open(path)?;

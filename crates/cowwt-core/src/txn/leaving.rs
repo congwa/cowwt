@@ -9,11 +9,14 @@
 //! 移除方先建立标记、再看有没有人在读；读取方先留下记号、再看标记。两边总有一方看得到对方。
 //!
 //! 标记以文件存在为准，移除结束时删除。移除方被强制终止时文件会留下来：那个工作区可能
-//! 已经删到一半，只要它还登记在册就一直不作为来源，直到再次移除它。记号以锁为准，
-//! 进程退出时由系统释放。
+//! 已经删到一半，只要它还登记在册就一直不作为来源，直到再次移除它。标记里记着登记的
+//! 身份：`git worktree add -f` 会在同一个名字下重新建立登记，那是另一个完好的工作区，
+//! 旧标记对它不算数。记号以锁为准，进程退出时由系统释放。
 
+use crate::fs::FileId;
 use crate::git::{Repo, Worktree};
 use crate::lock::FileLock;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,15 +31,42 @@ fn dir(repo: &Repo) -> PathBuf {
     repo.state_dir().join("leaving")
 }
 
-/// 以工作区私有 git 目录的名字区分，它在仓库里是唯一的。主工作区不会被移除，没有对应的文件。
-fn file(repo: &Repo, tree: &Worktree, kind: &str) -> Option<PathBuf> {
+/// 工作区的登记目录（它私有的 git 目录）。主工作区不会被移除，没有登记。
+fn registration(tree: &Worktree) -> Option<PathBuf> {
     let git_dir = tree.git_dir()?;
-    if git_dir.parent()?.file_name()? != "worktrees" {
-        return None;
-    }
-    let mut name = git_dir.file_name()?.to_owned();
+    (git_dir.parent()?.file_name()? == "worktrees").then_some(git_dir)
+}
+
+/// 以登记目录的名字区分，它在仓库里是唯一的。
+fn file(repo: &Repo, registration: &Path, kind: &str) -> Option<PathBuf> {
+    let mut name = registration.file_name()?.to_owned();
     name.push(kind);
     Some(dir(repo).join(name))
+}
+
+/// 登记的身份。`commondir` 只在建立登记时写一次，之后不再改动；登记被删掉重建时它是
+/// 另一个文件。读不到时为 `None`。
+fn identity(registration: &Path) -> Option<String> {
+    let id = FileId::read(&registration.join("commondir")).ok()?;
+    let (high, low) = id.ino;
+    Some(format!(
+        "{}:{high}:{low}:{}:{}",
+        id.dev, id.mtime, id.created
+    ))
+}
+
+/// `mark` 是不是给现在登记在 `registration` 的这个工作区加的标记。分不清时按是处理：
+/// 内容还没写进去、读不了（Windows 上移除方独占着它）、或登记的身份读不出来。
+fn applies(mark: &Path, registration: &Path) -> bool {
+    match std::fs::read(mark) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(text) => {
+            let text = String::from_utf8_lossy(&text);
+            let text = text.trim();
+            text.is_empty() || identity(registration).is_none_or(|now| now == text)
+        }
+    }
 }
 
 /// 持有期间该工作区不会被选作来源。释放时一并删除标记文件。
@@ -66,12 +96,16 @@ pub fn mark(repo: &Repo, tree: &Worktree) -> Option<Leaving> {
     if !repo.state_dir().is_dir() {
         return None;
     }
-    let path = file(repo, tree, ".lock")?;
-    let reading = file(repo, tree, ".reading")?;
+    let registration = registration(tree)?;
+    let path = file(repo, &registration, ".lock")?;
+    let reading = file(repo, &registration, ".reading")?;
     // 目录和文件可能刚好被另一个结束的移除删掉，再试一次。
     for _ in 0..2 {
         match FileLock::attempt(&path, true) {
             Ok(Some(lock)) if lock.is_at(&path) => {
+                // 写不进去时留着空的内容，一样算数。
+                let id = identity(&registration).unwrap_or_default();
+                let _ = lock.write(id.as_bytes());
                 let readers = after_readers(&reading).map(|lock| (reading, lock));
                 return Some(Leaving {
                     path,
@@ -112,15 +146,17 @@ fn discard_unused(path: &Path) {
 }
 
 /// 删除被强制终止的命令留下的文件。工作区还登记在册的标记留着：它的移除没有做完。
-/// 工作区已经不在的要及时删掉，否则以后同名的新工作区会被当成正在移除。
+/// 工作区已经不在、或同一个名字下已经是重新建立的登记时要及时删掉，否则那个新的工作区
+/// 会一直被当成没移除完的。
 pub fn sweep(repo: &Repo) {
     let registered = repo.common_dir.join("worktrees");
     for entry in std::fs::read_dir(dir(repo)).into_iter().flatten().flatten() {
         let path = entry.path();
         let unfinished = path.extension().is_some_and(|e| e == "lock")
-            && path
-                .file_stem()
-                .is_some_and(|n| registered.join(n).exists());
+            && path.file_stem().is_some_and(|name| {
+                let registration = registered.join(name);
+                registration.exists() && applies(&path, &registration)
+            });
         if !unfinished {
             discard_unused(&path);
         }
@@ -147,10 +183,16 @@ impl Drop for Reading {
 /// 记号留不下来时照常读取：少了它只是移除方不会等，与没有这层保护时一样。
 pub fn read(repo: &Repo, tree: &Worktree) -> Option<Reading> {
     let unguarded = Some(Reading(None));
-    let (Some(mark), Some(path)) = (file(repo, tree, ".lock"), file(repo, tree, ".reading")) else {
+    let Some(registration) = registration(tree) else {
         return unguarded;
     };
-    let marked = || mark.symlink_metadata().is_ok();
+    let (Some(mark), Some(path)) = (
+        file(repo, &registration, ".lock"),
+        file(repo, &registration, ".reading"),
+    ) else {
+        return unguarded;
+    };
+    let marked = || applies(&mark, &registration);
     if marked() {
         return None;
     }

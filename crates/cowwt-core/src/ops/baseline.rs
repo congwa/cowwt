@@ -230,7 +230,18 @@ fn build(
     };
     let ask = || git.detached(&repo.common_dir, tree, &index);
     let target = Anchor::open(tree)?;
-    let mut bring = |job: &CacheJob, stage: &Path| -> Result<()> {
+    // 现有的一代里，上级目录仍在检出结果中的缓存。上级目录已经从默认分支删除的到不了新
+    // 工作区，留着只会让以后每次重建都多克隆一遍。要在带入缓存之前看：之后那个目录可能
+    // 只是被别的缓存撑着。
+    let old = Baseline::current(repo);
+    let reachable: Vec<PathBuf> = old
+        .iter()
+        .flat_map(|old| &old.caches)
+        .map(PathBuf::from)
+        .filter(|rel| rel.parent().is_some_and(|dir| tree.join(dir).is_dir()))
+        .collect();
+    // 返回到此为止带入的缓存数。
+    let mut bring = |job: &CacheJob, stage: &Path| -> Result<usize> {
         let ready = prepare_caches(job, stage, &ask)?;
         crate::interrupt::check()?;
         // 询问用的是基线自己的索引，主工作区的索引怎么变都与它无关。
@@ -245,20 +256,25 @@ fn build(
             &ask,
             &mut report,
         )?;
-        Ok(())
+        Ok(report.placed.len())
     };
-    bring(&job, txn.stage())?;
+    let from_source = bring(&job, txn.stage())?;
     let mut missed = job.missed.take();
     // 来源里没有、现有的一代里有的缓存接着带上：只是这个工作区里没有，不代表以后新建的
     // 工作区用不着。来源里有却没带进来的不用旧的顶替，留给调用方决定要不要切换。
     // 当前持有独占锁，读现有的一代是安全的。
-    if let Some(old) = Baseline::current(repo) {
+    //
+    // 这些缓存是照着上一代的源码构建的，而这一代的源码来自另一个工作区。两代之间改过的
+    // 文件如果带着比旧产物更早的修改时间，靠修改时间判断新旧的构建工具会把旧产物当成
+    // 最新的。所以先要知道改过哪些文件：比不出来（上一代的提交已被回收）就不带。
+    let changed = old
+        .as_ref()
+        .and_then(|old| donor::changed_between(repo, &old.commit, commit));
+    if let (Some(old), Some(changed)) = (&old, changed) {
         let root = old.tree(repo);
-        let unknown: Vec<Unknown> = old
-            .caches
-            .iter()
-            .filter(|c| !missed.contains(c))
-            .map(PathBuf::from)
+        let unknown: Vec<Unknown> = reachable
+            .into_iter()
+            .filter(|rel| !missed.iter().any(|m| Path::new(m) == rel))
             .filter(|rel| root.join(rel).is_dir() && !tree.join(rel).exists())
             .map(|rel| Unknown { rel, is_dir: true })
             .collect();
@@ -274,8 +290,15 @@ fn build(
                 missed: Default::default(),
                 ..job
             };
-            bring(&kept, &stage)?;
+            let all = bring(&kept, &stage)?;
             missed.extend(kept.missed.take());
+            if all > from_source && freshen(tree, &changed)? > 0 {
+                // 让索引记下新的时间，以后新建时这些文件仍然可以直接克隆。对不上的由 git
+                // 重新写出，不影响安全，所以不看结果。
+                let mut refresh = git.detached(&repo.common_dir, tree, &index);
+                refresh.arg("-c").arg(rules.attributes_option());
+                let _ = capture(refresh.args(["update-index", "-q", "--refresh"]));
+            }
         }
     }
     txn.finish();
@@ -293,6 +316,22 @@ fn build(
         caches: report.placed,
     };
     Ok((baseline, missed))
+}
+
+/// 把 `paths` 里的普通文件的修改时间设为现在，返回改了多少个。设不了就是错误：
+/// 留着旧时间等于让过期的构建产物继续被当成最新的。
+fn freshen(tree: &Path, paths: &[PathBuf]) -> Result<usize> {
+    let now = SystemTime::now();
+    let mut done = 0;
+    for rel in paths {
+        let at = tree.join(rel);
+        if at.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            crate::fs::set_mtime(&at, now)
+                .with_context(|| tr!("无法更新 {}", "cannot update {}", at.display()))?;
+            done += 1;
+        }
+    }
+    Ok(done)
 }
 
 fn placement(can_clone: bool) -> Placement {

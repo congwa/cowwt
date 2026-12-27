@@ -559,6 +559,144 @@ fn rebuilding_keeps_caches_the_source_does_not_have() {
     assert_eq!(sb.status(&last), "");
 }
 
+/// 接着带上的旧缓存是照着上一代的源码构建的，而这一代的源码来自另一个工作区。两代之间
+/// 改过的文件必须比旧产物新，否则靠修改时间判断新旧的构建工具（cargo、make）会把
+/// 过期的产物当成最新的。
+#[test]
+fn sources_changed_since_a_kept_cache_was_built_are_newer_than_it() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    // 先在分支上改了源码……
+    ok(&sb.git(&repo, &["worktree", "add", "-b", "feat", "../feat"]));
+    let feat = sb.root.join("feat");
+    write(&feat.join("a.txt"), "beta\n");
+    sb.commit(&feat, "beta");
+    // ……之后才在另一个仍是旧源码的工作区里构建，移除它时产物进了热基线。
+    ok(&sb.git(&repo, &["worktree", "add", "../built"]));
+    let built = sb.root.join("built");
+    settle();
+    write(&built.join("target/debug/app"), "built from alpha");
+    ok(&sb.git(&repo, &["worktree", "remove", "../built"]));
+    // 改动合入默认分支。那个分支的工作区里没有构建产物，但有更新的依赖。
+    ok(&sb.native(&repo, &["merge", "-q", "--ff-only", "feat"]));
+    settle();
+    write(&feat.join("node_modules/dep/i.js"), "dep");
+    let out = sb.git(&repo, &["worktree", "remove", "../feat"]);
+    assert_eq!(text(&ok(&out).stderr), "");
+
+    ok(&sb.git(&repo, &["worktree", "add", "../new"]));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("a.txt")), "beta\n");
+    assert_eq!(read(&new.join("node_modules/dep/i.js")), "dep");
+    assert_eq!(read(&new.join("target/debug/app")), "built from alpha");
+    let modified = |rel: &str| new.join(rel).metadata().unwrap().modified().unwrap();
+    assert!(
+        modified("a.txt") > modified("target/debug/app"),
+        "改过的源码不能比旧产物还旧"
+    );
+    assert_eq!(sb.status(&new), "");
+}
+
+/// 所在目录已经从默认分支删除的缓存到不了新工作区，重建时不再带上：留着只会让以后
+/// 每次重建都多克隆一遍。
+#[test]
+fn rebuilding_drops_caches_whose_directory_is_gone() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("packages/a/a.txt"), "a");
+    sb.commit(&repo, "package");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    write(&repo.join("packages/a/node_modules/dep/i.js"), "dep");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    let status = || text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(status().contains("packages/a/node_modules"), "{}", status());
+
+    ok(&sb.native(&repo, &["rm", "-rq", "packages/a"]));
+    sb.commit(&repo, "drop the package");
+    // 只剩基线带着缓存。
+    std::fs::remove_dir_all(repo.join("packages")).unwrap();
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    assert!(status().contains("node_modules"), "{}", status());
+    assert!(!status().contains("packages"), "{}", status());
+    let generations = std::fs::read_dir(repo.join(".git/cowwt/baseline")).unwrap();
+    for generation in generations.flatten() {
+        assert!(!generation.path().join("tree/packages").exists());
+    }
+
+    ok(&sb.git(&repo, &["worktree", "add", "../new"]));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("node_modules/old/i.js")), "old");
+    assert!(!new.join("packages").exists());
+    assert_eq!(sb.status(&new), "");
+}
+
+/// 上一代的提交已经找不到（被回收）时，比不出两代之间改过哪些文件，旧缓存就不带了：
+/// 带上却分不清哪些源码比它新，等于让过期的产物继续被当成最新的。
+#[test]
+fn caches_built_for_a_commit_that_is_gone_are_not_kept() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    let status = || text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(status().contains("node_modules"), "{}", status());
+
+    let state = repo.join(".git/cowwt/baseline.json");
+    let head = text(&ok(&sb.native(&repo, &["rev-parse", "HEAD"])).stdout);
+    let gone = "0123456789".repeat(head.trim().len() / 10);
+    write(&state, &read(&state).replace(head.trim(), &gone));
+    assert!(status().contains("node_modules"), "{}", status());
+
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    assert!(!status().contains("node_modules"), "{}", status());
+}
+
+/// 移除被打断后，用户删掉残留的目录、按 git 的提示用 `add -f` 在原处重建：登记名没变，
+/// 却是另一个完好的工作区，上一次留下的标记对它不算数。
+#[test]
+fn a_worktree_created_again_under_the_same_name_is_a_source_again() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    unmerged(&sb, &wt);
+    write(&wt.join("node_modules/fresh/i.js"), "fresh");
+
+    let args = ["worktree", "remove", "../wt"];
+    sb.pause_at(&repo, "git", &args, "remove.leaving").kill();
+    let leaving = repo.join(".git/cowwt/leaving");
+    assert!(leaving.join("wt.lock").exists());
+    std::fs::remove_dir_all(&wt).unwrap();
+    ok(&sb.git(&repo, &["worktree", "add", "-f", "../wt", "wt"]));
+    assert!(repo.join(".git/worktrees/wt").exists(), "登记名应当没变");
+    write(&wt.join("node_modules/again/i.js"), "again");
+
+    ok(&sb.git(&repo, &["worktree", "add", "../new"]));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("node_modules/again/i.js")), "again");
+    assert_eq!(sb.status(&new), "");
+    assert!(!leaving.exists());
+
+    let out = sb.git(&repo, &["worktree", "remove", "--force", "../wt"]);
+    assert_eq!(text(&ok(&out).stderr), "");
+    assert!(!wt.exists());
+    assert!(!leaving.exists());
+}
+
 /// 把锁文件换成目录：任何用户都打不开它，包括 root。
 fn unopenable(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
