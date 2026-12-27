@@ -818,6 +818,88 @@ fn a_directory_that_became_a_symlink_is_not_followed() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
 }
 
+/// 带着缓存的目录在目标里是子模块时，只跳过那一份：其余的照常带入，热基线照常更新，
+/// 移除时照常移交。
+#[test]
+fn a_directory_that_became_a_submodule_only_loses_its_own_cache() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let inner = sb.repo("inner");
+    write(&inner.join("s.txt"), "s");
+    sb.commit(&inner, "inner");
+
+    let repo = sb.repo("repo");
+    write(&repo.join("packages/a/a.txt"), "a");
+    write(&repo.join("packages/b/b.txt"), "b");
+    sb.commit(&repo, "packages");
+    ok(&sb.git(&repo, &["worktree", "add", "../wt"]));
+    let wt = sb.root.join("wt");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    write(&repo.join("packages/a/node_modules/dep/i.js"), "dep");
+    write(&repo.join("packages/b/node_modules/dep/i.js"), "dep");
+
+    ok(&sb.native(&wt, &["rm", "-rq", "packages/a"]));
+    let url = inner.to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    let add = ["-c", allow, "submodule", "add", "-q", url, "packages/a"];
+    ok(&sb.native(&wt, &add));
+    sb.commit(&wt, "submodule");
+
+    // 其余的缓存都在，子模块的目录里什么也没有多出来。
+    let check = |name: &str| {
+        let new = sb.root.join(name);
+        assert_eq!(read(&new.join("node_modules/old/i.js")), "old");
+        assert_eq!(read(&new.join("packages/b/node_modules/dep/i.js")), "dep");
+        assert_eq!(
+            std::fs::read_dir(new.join("packages/a")).unwrap().count(),
+            0
+        );
+        assert_eq!(sb.status(&new), "");
+        ok(&sb.native(
+            &repo,
+            &["worktree", "remove", "--force", &format!("../{name}")],
+        ));
+    };
+    // 没有热基线，来源是还停在普通目录的工作区。
+    let from = |name: &str| {
+        let at = format!("../{name}");
+        ok(&sb.git(&repo, &["worktree", "add", "--detach", &at, "wt"]));
+    };
+    from("direct");
+    check("direct");
+
+    // 热基线是旧的，里面有放不进来的那一份。
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    let caches = || text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(caches().contains("packages/a/node_modules"), "{}", caches());
+    ok(&sb.native(&repo, &["merge", "-q", "--ff-only", "wt"]));
+    for dir in [
+        "node_modules",
+        "packages/a/node_modules",
+        "packages/b/node_modules",
+    ] {
+        let _ = std::fs::remove_dir_all(repo.join(dir));
+    }
+    from("stale");
+    check("stale");
+
+    // 移除时移交：新的缓存进得去，旧的除了那一份都接着带上。
+    ok(&sb.git(&repo, &["worktree", "add", "../last"]));
+    let last = sb.root.join("last");
+    write(&last.join("packages/b/node_modules/fresh/i.js"), "fresh");
+    ok(&sb.cowwt(&repo, &["remove", "--warm", "../last"]));
+    assert!(!last.exists());
+    let now = caches();
+    assert!(!now.contains("packages/a"), "{now}");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    from("fresh");
+    let fresh = sb.root.join("fresh/packages/b/node_modules/fresh/i.js");
+    assert_eq!(read(&fresh), "fresh");
+    check("fresh");
+}
+
 /// 移除被打断后，用户删掉残留的目录、按 git 的提示用 `add -f` 在原处重建：登记名没变，
 /// 却是另一个完好的工作区，上一次留下的标记对它不算数。
 #[test]

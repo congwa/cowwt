@@ -224,6 +224,47 @@ fn ignored(ask: Ask, names: &[String]) -> Result<Vec<Ignored>> {
     Ok(found.into_iter().map(|(verdict, _)| verdict).collect())
 }
 
+/// 逐个判断 `items`，连同询问时用的名字一起返回。落在目标的子模块里的去掉。
+///
+/// 子模块里的路径不归目标管，git 遇到一个就拒绝回答整批。子模块在磁盘上与普通目录没有
+/// 区别，要看目标的索引才知道；很少遇到，所以等 git 拒绝了再去看。
+fn judge(ask: Ask, mut items: Vec<Unknown>) -> Result<Vec<(Unknown, String, Ignored)>> {
+    let name = |u: &Unknown| slashed(&u.rel) + if u.is_dir { "/" } else { "" };
+    let mut names: Vec<String> = items.iter().map(name).collect();
+    let found = match ignored(ask, &names) {
+        Ok(found) => found,
+        Err(e) => {
+            let inner = submodules(ask)?;
+            items.retain(|item| {
+                let inside = item.rel.ancestors().skip(1).any(|dir| inner.contains(dir));
+                if inside {
+                    occupied(&item.rel);
+                }
+                !inside
+            });
+            if items.len() == names.len() {
+                return Err(e);
+            }
+            names = items.iter().map(name).collect();
+            ignored(ask, &names)?
+        }
+    };
+    let named = items.into_iter().zip(names).zip(found);
+    Ok(named.map(|((item, name), f)| (item, name, f)).collect())
+}
+
+/// 目标的索引里的子模块。
+fn submodules(ask: Ask) -> Result<HashSet<PathBuf>> {
+    let out = pipe(ask().args(["ls-files", "--stage", "-z"]), Vec::new(), &[0])?;
+    // 每个条目是“模式 对象 阶段<制表符>路径”。
+    Ok(out
+        .split(|&b| b == 0)
+        .filter(|entry| entry.starts_with(b"160000 "))
+        .filter_map(|entry| entry.splitn(2, |&b| b == b'\t').nth(1))
+        .map(local_path)
+        .collect())
+}
+
 /// 同 [`ignored`]，并给出匹配的规则所在的文件；没有匹配时为空。
 fn matching(ask: Ask, names: &[String]) -> Result<Vec<(Ignored, PathBuf)>> {
     if names.is_empty() {
@@ -428,12 +469,7 @@ pub fn prepare_caches(job: &CacheJob, stage: &Path, ask: Ask) -> Result<Vec<Read
     checkpoint::reach("add.caching");
     let mut ready = Vec::new();
     // 没有被忽略的会变成新工作区里的未跟踪文件，不带入。
-    let names: Vec<String> = items
-        .iter()
-        .map(|u| slashed(&u.rel) + if u.is_dir { "/" } else { "" })
-        .collect();
-    let found = ignored(ask, &names)?;
-    for (n, ((item, name), found)) in items.into_iter().zip(names).zip(found).enumerate() {
+    for (n, (item, name, found)) in judge(ask, items)?.into_iter().enumerate() {
         interrupt::check()?;
         if found == Ignored::No {
             continue;
