@@ -238,6 +238,34 @@ fn check_not_worse(facts: &Facts, needs_gain: bool) {
     }
 }
 
+/// 热基线不需要重建时，刷新换成来源 0 至少要有一项改进。与自动移交不同，不要求这一项
+/// 在带入之后变化过。
+fn check_refresh_gains(facts: &Facts) {
+    let (tree, old) = (&facts.sources[0], &facts.sources[1]);
+    let all = 0..facts.fits.len();
+    let has =
+        |source: &Source, i: usize| !matches!(source.caches[i].state, State::Absent | State::Empty);
+    let fits = |i: usize| facts.fits[i].allows();
+    let needs_rebuild = !old.same_commit || all.clone().any(|i| has(old, i) && !fits(i));
+    if needs_rebuild {
+        return;
+    }
+    let same = |source: &Source| {
+        let valid = all.clone().filter(|&i| has(old, i) && fits(i));
+        valid
+            .filter(|&i| has(source, i) && source.caches[i].matching == Matching::Same)
+            .count()
+    };
+    let gains = |i: usize| {
+        let newer = tree.caches[i].changed > old.caches[i].changed;
+        fits(i) && has(tree, i) && (!has(old, i) || newer)
+    };
+    assert!(
+        same(tree) > same(old) || all.clone().any(gains),
+        "刷新没有改进: {facts:?}"
+    );
+}
+
 /// 默认分支不变时，两份内容不能轮流替换对方。
 fn check_one_way(facts: &Facts, intent: Intent) {
     // 换过去之后，原来那一份以工作区的身份再来一次。
@@ -313,6 +341,9 @@ fn check_intents(facts: &Facts) {
         match decision.step {
             Step::Capture(0) => {
                 check_not_worse(facts, matches!(intent, Intent::HandOver(_)));
+                if intent == Intent::Refresh {
+                    check_refresh_gains(facts);
+                }
                 // `--warm` 每次都照做，不要求有改进，也就谈不上来回切换。
                 if !matches!(intent, Intent::Warm(_)) {
                     check_one_way(facts, intent);

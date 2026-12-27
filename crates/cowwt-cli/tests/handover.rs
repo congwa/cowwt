@@ -99,6 +99,31 @@ fn a_generation_being_read_outlives_the_switch() {
     }
 }
 
+/// 正在读取的热基线被 `clear`：不使用这一代的缓存，改从别的带着缓存的来源带入。
+#[test]
+fn a_cleared_baseline_makes_way_for_other_sources() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    for name in ["node_modules", "target"] {
+        cache(&repo, name, "baseline");
+    }
+    sb.baseline(&repo, &["refresh"]);
+    assert_eq!(sb.kept(&repo), ["node_modules", "target"]);
+    std::fs::remove_dir_all(repo.join("target")).unwrap();
+    // 热基线多一项，所以会先选它。
+    cache(&repo, "node_modules", "main");
+    let args = ["worktree", "add", "../wt"];
+    let reading = sb.pause_at(&repo, "git", &args, "capture.listed");
+    let said = sb.baseline(&repo, &["clear"]);
+    assert!(said.contains("还有 1 代"), "没有在读热基线: {said}");
+    ok(&reading.resume());
+    let wt = sb.root.join("wt");
+    assert_eq!(from(&wt, "node_modules").as_deref(), Some("main"));
+    assert_eq!(read(&wt.join("node_modules/dep/i.js")), "main");
+    assert!(!wt.join("target").exists());
+    assert_eq!(sb.status(&wt), "");
+}
+
 /// 采集期间来源被移除，热基线带着缓存：换用热基线，不会带入残缺的内容。
 #[test]
 fn the_source_disappears_while_it_is_captured() {

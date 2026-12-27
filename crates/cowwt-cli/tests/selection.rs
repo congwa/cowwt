@@ -385,6 +385,32 @@ fn refreshing_never_goes_back_unless_told_to() {
     assert_eq!(from(&tree, DEPS).as_deref(), Some("old"));
 }
 
+/// 默认分支没有新提交时，工作区有改进才重建热基线。
+#[test]
+fn refreshing_an_up_to_date_baseline_needs_an_improvement() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    cache(&repo, DEPS, "main");
+    sb.baseline(&repo, &["refresh"]);
+    assert_eq!(sb.kept(&repo), [DEPS]);
+
+    let record = sb.state(&repo).join("baseline.json");
+    let before = read(&record);
+    let said = sb.baseline(&repo, &["refresh"]);
+    assert!(said.contains("已是最新"), "{said}");
+    assert_eq!(read(&record), before);
+
+    cache(&repo, "target", "main");
+    let said = sb.baseline(&repo, &["refresh"]);
+    assert!(said.contains("缓存取自"), "{said}");
+    assert_ne!(read(&record), before);
+    assert_eq!(sb.kept(&repo), [DEPS, "target"]);
+    let tree = sb.kept_tree(&repo).unwrap();
+    for name in [DEPS, "target"] {
+        assert_eq!(from(&tree, name).as_deref(), Some("main"), "{name}");
+    }
+}
+
 /// 采集途中，来源的登记被删除又在原处重建：身份已经变了。
 #[test]
 fn a_source_replaced_in_place_is_noticed() {
