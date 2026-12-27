@@ -637,10 +637,96 @@ fn rebuilding_drops_caches_whose_directory_is_gone() {
     assert_eq!(sb.status(&new), "");
 }
 
-/// 上一代的提交已经找不到（被回收）时，比不出两代之间改过哪些文件，旧缓存就不带了：
-/// 带上却分不清哪些源码比它新，等于让过期的产物继续被当成最新的。
+/// `steps` 的全部排列中，满足“前者先于后者”的那些。
+fn orders(steps: &[char], before: &[(char, char)]) -> Vec<Vec<char>> {
+    fn extend(done: &[char], left: &[char], out: &mut Vec<Vec<char>>) {
+        if left.is_empty() {
+            out.push(done.to_vec());
+        }
+        for (i, step) in left.iter().enumerate() {
+            let rest = [&left[..i], &left[i + 1..]].concat();
+            extend(&[done, &[*step]].concat(), &rest, out);
+        }
+    }
+    let mut out = Vec::new();
+    extend(&[], steps, &mut out);
+    out.retain(|order| {
+        let at = |c: char| order.iter().position(|s| *s == c);
+        before.iter().all(|(a, b)| at(*a) < at(*b))
+    });
+    out
+}
+
+/// 不论合并、构建与移除各个工作区的先后，也不论热基线重建过几次、构建时的提交落后多少：
+/// 新工作区里与产物对不上的源码都比产物新。
 #[test]
-fn caches_built_for_a_commit_that_is_gone_are_not_kept() {
+fn kept_caches_never_look_newer_than_changed_sources_in_any_order() {
+    // m 合并 feat；b 在旧源码的工作区里构建；v、w、x 移除各个工作区。
+    let steps = ['m', 'b', 'v', 'w', 'x'];
+    let orders = orders(&steps, &[('b', 'v'), ('m', 'w'), ('m', 'x')]);
+    assert_eq!(orders.len(), 20);
+    let check = |order: &[char]| {
+        let sb = Sandbox::new();
+        if !sb.supports_cow() {
+            return;
+        }
+        let repo = sb.repo("repo");
+        for name in ["v", "w", "x"] {
+            let path = format!("../{name}");
+            ok(&sb.git(&repo, &["worktree", "add", "-b", name, &path]));
+        }
+        // 两个工作区很早就有新源码，其中没有构建产物，但各有新的依赖。
+        write(&sb.root.join("w/a.txt"), "beta\n");
+        sb.commit(&sb.root.join("w"), "beta");
+        ok(&sb.native(&sb.root.join("x"), &["merge", "-q", "--ff-only", "w"]));
+        settle();
+        for step in order {
+            match step {
+                'm' => {
+                    ok(&sb.native(&repo, &["merge", "-q", "--ff-only", "w"]));
+                }
+                'b' => write(&sb.root.join("v/target/debug/app"), "built from alpha"),
+                name => {
+                    let path = format!("../{name}");
+                    if *name != 'v' {
+                        let dep = format!("{name}/node_modules/{name}/i.js");
+                        write(&sb.root.join(dep), "dep");
+                    }
+                    ok(&sb.cowwt(&repo, &["remove", "--warm", &path]));
+                }
+            }
+            settle();
+        }
+        for name in ["first", "refreshed"] {
+            ok(&sb.git(&repo, &["worktree", "add", &format!("../{name}")]));
+            let new = sb.root.join(name);
+            assert_eq!(read(&new.join("a.txt")), "beta\n", "{order:?}");
+            let built = new.join("target/debug/app");
+            assert_eq!(read(&built), "built from alpha", "{order:?} {name}");
+            let modified = |at: &std::path::Path| at.metadata().unwrap().modified().unwrap();
+            assert!(
+                modified(&new.join("a.txt")) > modified(&built),
+                "{order:?} {name}: 改过的源码不能比旧产物还旧"
+            );
+            assert_eq!(sb.status(&new), "", "{order:?}");
+            // 不让它当来源，下一次重建仍要靠现有的热基线。
+            ok(&sb.native(
+                &repo,
+                &["worktree", "remove", "--force", &format!("../{name}")],
+            ));
+            ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+        }
+    };
+    std::thread::scope(|scope| {
+        for part in orders.chunks(5) {
+            scope.spawn(move || part.iter().for_each(|order| check(order)));
+        }
+    });
+}
+
+/// 上一代的提交已经找不到（被回收）也不影响：要比的是两代热基线自己的文件，不是提交。
+#[test]
+fn caches_built_for_a_commit_that_is_gone_are_kept() {
     let sb = Sandbox::new();
     if !sb.supports_cow() {
         return;
@@ -650,7 +736,6 @@ fn caches_built_for_a_commit_that_is_gone_are_not_kept() {
     ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
     std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
     let status = || text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
-    assert!(status().contains("node_modules"), "{}", status());
 
     let state = repo.join(".git/cowwt/baseline.json");
     let head = text(&ok(&sb.native(&repo, &["rev-parse", "HEAD"])).stdout);
@@ -659,7 +744,78 @@ fn caches_built_for_a_commit_that_is_gone_are_not_kept() {
     assert!(status().contains("node_modules"), "{}", status());
 
     ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
-    assert!(!status().contains("node_modules"), "{}", status());
+    assert!(status().contains("node_modules"), "{}", status());
+    assert!(status().contains(head.trim()), "{}", status());
+}
+
+/// 上级目录完全没有被跟踪的缓存（用带斜杠的模式写明）照样到得了新工作区，重建时接着带上。
+#[test]
+fn rebuilding_keeps_caches_inside_untracked_directories() {
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join(".gitignore"), "node_modules/\nvendor/\n");
+    write(&repo.join(".worktreeinclude"), "vendor/ruby/bundle\n");
+    sb.commit(&repo, "vendor");
+    write(&repo.join("vendor/ruby/bundle/gem.rb"), "gem");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    std::fs::remove_dir_all(repo.join("vendor")).unwrap();
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+
+    ok(&sb.git(&repo, &["worktree", "add", "../new"]));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("vendor/ruby/bundle/gem.rb")), "gem");
+    assert_eq!(sb.status(&new), "");
+}
+
+/// 带着缓存的目录在默认分支上改成了指向仓库外面的符号链接：不碰链接那一头的任何东西，
+/// 其余的缓存照常带入，热基线也照常更新。
+#[cfg(unix)]
+#[test]
+fn a_directory_that_became_a_symlink_is_not_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    if !sb.supports_cow() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join("packages/a/a.txt"), "a");
+    sb.commit(&repo, "package");
+    write(&repo.join("node_modules/old/i.js"), "old");
+    write(&repo.join("packages/a/node_modules/dep/i.js"), "dep");
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+
+    let outside = sb.root.join("outside");
+    let theirs = outside.join("a.txt");
+    write(&theirs, "theirs");
+    std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::remove_dir_all(repo.join("packages/a")).unwrap();
+    link(&outside, &repo.join("packages/a"));
+    sb.commit(&repo, "link");
+    std::fs::remove_dir_all(repo.join("node_modules")).unwrap();
+    let look = || {
+        use std::os::unix::fs::MetadataExt;
+        let m = theirs.metadata().unwrap();
+        // 状态变更时间也不能变：临时改过权限同样算碰过。
+        (m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode())
+    };
+    let before = look();
+
+    // 此时热基线还是旧的，里面有放不进来的那一份。
+    ok(&sb.git(&repo, &["worktree", "add", "../new"]));
+    let new = sb.root.join("new");
+    assert_eq!(read(&new.join("node_modules/old/i.js")), "old");
+    assert_eq!(sb.status(&new), "");
+    ok(&sb.native(&repo, &["worktree", "remove", "--force", "../new"]));
+
+    ok(&sb.cowwt(&repo, &["baseline", "refresh"]));
+    let status = text(&ok(&sb.cowwt(&repo, &["baseline", "status"])).stdout);
+    assert!(status.contains("node_modules"), "{status}");
+    assert!(!status.contains("packages"), "{status}");
+    assert_eq!(look(), before);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
 }
 
 /// 移除被打断后，用户删掉残留的目录、按 git 的提示用 `add -f` 在原处重建：登记名没变，

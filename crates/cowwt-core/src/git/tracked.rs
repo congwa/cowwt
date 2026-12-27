@@ -5,7 +5,10 @@ use super::donor::Donor;
 use super::index::{HashKind, Index};
 use crate::checkpoint;
 use crate::evidence::{self, Item, Rules, Verdict, Workspace};
-use crate::fs::{bulk, clone_file, open_nofollow, unique_sibling, FileId, Kind, Stat};
+use crate::fs::{
+    bulk, clone_file, open_nofollow, parents, set_mtime, unique_sibling, FileId, Kind, Parents,
+    Stat,
+};
 use crate::sched::{self, Channel};
 use crate::txn::discard_staged;
 use anyhow::{Context, Result};
@@ -219,11 +222,7 @@ fn scan_with(
     let mtime = Stat::read(&donor.index)
         .with_context(|| pick("无法读取源索引", "cannot read the source index"))?
         .mtime;
-    let index = std::fs::read(&donor.index)
-        .with_context(|| pick("无法读取源索引", "cannot read the source index"))
-        .and_then(|bytes| Index::parse(bytes, hash))
-        // 拆分索引与稀疏目录索引：让 git 在临时副本上转换，不改动源的索引。
-        .or_else(|_| converted(git, donor, hash, scratch))?;
+    let index = read_index(git, donor, hash, scratch)?;
     let comparing = target
         .map(|commit| Comparing::start(git, donor, &index, commit, scratch))
         .transpose()?;
@@ -232,6 +231,14 @@ fn scan_with(
         scan.tainted = comparing.tainted()?;
     }
     Ok(scan)
+}
+
+/// 读取源的索引。拆分索引与稀疏目录索引让 git 在临时副本上转换，不改动源的索引。
+pub fn read_index(git: &Git, donor: &Donor, hash: HashKind, scratch: &Path) -> Result<Index> {
+    std::fs::read(&donor.index)
+        .with_context(|| pick("无法读取源索引", "cannot read the source index"))
+        .and_then(|bytes| Index::parse(bytes, hash))
+        .or_else(|_| converted(git, donor, hash, scratch))
 }
 
 /// 比较源索引与目标提交，与目录扫描同时进行。
@@ -895,6 +902,67 @@ fn inspect<'a>(
         },
     )?;
     Ok(parts.into_iter().flatten().collect())
+}
+
+/// 一份检出好的源码：索引与它所在的目录。
+pub type Checkout<'a> = (&'a Index, &'a Path);
+
+/// `old` 里的缓存带到 `new` 之后，让 `new` 的源码在时间上与它们对得上：靠修改时间判断新旧的
+/// 构建工具才不会把过期的产物当成最新的。返回改了多少个文件。
+///
+/// 只看 `old` 自己，不问缓存当初是照着哪个提交构建的：在 `old` 里，比缓存旧的文件就是缓存
+/// 用过的那一份。所以内容相同的文件不能比 `old` 里的更旧，内容不同的一律设为现在。`old` 的
+/// 索引读不出来（`None`）时全部设为现在，至多是多编译一些。
+pub fn catch_up(new: Checkout, old: Option<Checkout>) -> Result<usize> {
+    let mut known = HashMap::new();
+    if let Some((index, tree)) = old {
+        let times = Before::collect(index, tree)?;
+        for (i, entry) in index.entries.iter().enumerate() {
+            if let Some(id) = times.get(&local_path(&entry.path)) {
+                known.insert(entry.path.as_slice(), (index.oid(i), id.mtime));
+            }
+        }
+    }
+    let (index, tree) = new;
+    let found = Before::collect(index, tree)?;
+    let now = SystemTime::now();
+    let mut late = Vec::new();
+    for (i, entry) in index.entries.iter().enumerate() {
+        if !entry.is_regular() {
+            continue;
+        }
+        let rel = local_path(&entry.path);
+        let id = match found.get(&rel) {
+            Some(id) => *id,
+            // 磁盘上的名字与索引只差大小写或 Unicode 写法。上级目录是链接时那里是别处的
+            // 文件，不能碰。
+            None if parents(tree, &rel) == Parents::Real => match FileId::read(&tree.join(&rel)) {
+                Ok(id) => id,
+                Err(_) => continue,
+            },
+            None => continue,
+        };
+        if !id.is_file() {
+            continue;
+        }
+        let time = match known.get(entry.path.as_slice()) {
+            Some((oid, mtime)) if *oid == index.oid(i) => {
+                if *mtime <= id.mtime {
+                    continue;
+                }
+                let since = u64::try_from(*mtime).map(std::time::Duration::from_nanos);
+                since.map_or(now, |since| UNIX_EPOCH + since)
+            }
+            _ => now,
+        };
+        late.push((rel, time));
+    }
+    let count = late.len();
+    sched::each(Channel::Metadata, late, |(rel, time)| {
+        let at = tree.join(rel);
+        set_mtime(&at, time).with_context(|| tr!("无法更新 {}", "cannot update {}", at.display()))
+    })?;
+    Ok(count)
 }
 
 /// 文件内容或链接目标的摘要。

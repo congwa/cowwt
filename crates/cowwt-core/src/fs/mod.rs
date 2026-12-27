@@ -154,6 +154,32 @@ pub(crate) fn make_link(like: &Path, target: &Path, dst: &Path) -> io::Result<()
     imp::make_link(like, target, dst)
 }
 
+/// `root` 里通往某个条目的各级上级目录，不跟随链接。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Parents {
+    /// 全都是真正的目录。
+    Real,
+    /// 从这一级（相对 `root`）起不存在，它上面的都是真正的目录。
+    Missing(PathBuf),
+    /// 其中有一级是链接或文件：按路径走下去会到别处，或者根本走不通。
+    Blocked,
+}
+
+pub fn parents(root: &Path, rel: &Path) -> Parents {
+    let mut above: Vec<&Path> = rel.ancestors().skip(1).collect();
+    above.pop(); // `root` 自己
+    for dir in above.into_iter().rev() {
+        match root.join(dir).symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Parents::Missing(dir.to_path_buf());
+            }
+            _ => return Parents::Blocked,
+        }
+    }
+    Parents::Real
+}
+
 /// 设置 mtime；只读文件需要先临时放开写权限。
 pub(crate) fn set_mtime(path: &Path, mtime: SystemTime) -> io::Result<()> {
     let times = std::fs::FileTimes::new().set_modified(mtime);

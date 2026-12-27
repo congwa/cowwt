@@ -2,8 +2,8 @@
 
 use super::fill::worktree_roots;
 use super::populate::{
-    install_caches, overlays_in_use, prepare_caches, register_repo, CacheJob, CacheReport, Dirs,
-    Placement,
+    install_caches, overlays_in_use, prepare_caches, reaches, register_repo, CacheJob, CacheReport,
+    Dirs, Placement,
 };
 use crate::config::{Config, Fallback, Verify};
 use crate::evidence::Rules;
@@ -151,6 +151,17 @@ fn build(
 ) -> Result<(Baseline, Vec<String>)> {
     let git = &repo.git;
     let index = dir.join("index");
+    let mut baseline = Baseline {
+        format: FORMAT,
+        generation: dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        commit: commit.to_owned(),
+        created_at: 0,
+        caches: Vec::new(),
+    };
     // 当前已持有独占锁，不能再把旧基线列为候选（那需要共享锁）。
     let without_baseline = Config {
         warm_baseline: false,
@@ -230,7 +241,7 @@ fn build(
     };
     let ask = || git.detached(&repo.common_dir, tree, &index);
     let target = Anchor::open(tree)?;
-    // 现有的一代里，上级目录仍在检出结果中的缓存。上级目录已经从默认分支删除的到不了新
+    // 现有的一代里，以后新建时仍然找得到的缓存。所在目录已经从默认分支删除的到不了新
     // 工作区，留着只会让以后每次重建都多克隆一遍。要在带入缓存之前看：之后那个目录可能
     // 只是被别的缓存撑着。
     let old = Baseline::current(repo);
@@ -238,7 +249,7 @@ fn build(
         .iter()
         .flat_map(|old| &old.caches)
         .map(PathBuf::from)
-        .filter(|rel| rel.parent().is_some_and(|dir| tree.join(dir).is_dir()))
+        .filter(|rel| reaches(tree, rel, cfg))
         .collect();
     // 返回到此为止带入的缓存数。
     let mut bring = |job: &CacheJob, stage: &Path| -> Result<usize> {
@@ -263,14 +274,7 @@ fn build(
     // 来源里没有、现有的一代里有的缓存接着带上：只是这个工作区里没有，不代表以后新建的
     // 工作区用不着。来源里有却没带进来的不用旧的顶替，留给调用方决定要不要切换。
     // 当前持有独占锁，读现有的一代是安全的。
-    //
-    // 这些缓存是照着上一代的源码构建的，而这一代的源码来自另一个工作区。两代之间改过的
-    // 文件如果带着比旧产物更早的修改时间，靠修改时间判断新旧的构建工具会把旧产物当成
-    // 最新的。所以先要知道改过哪些文件：比不出来（上一代的提交已被回收）就不带。
-    let changed = old
-        .as_ref()
-        .and_then(|old| donor::changed_between(repo, &old.commit, commit));
-    if let (Some(old), Some(changed)) = (&old, changed) {
+    if let Some(old) = &old {
         let root = old.tree(repo);
         let unknown: Vec<Unknown> = reachable
             .into_iter()
@@ -292,7 +296,8 @@ fn build(
             };
             let all = bring(&kept, &stage)?;
             missed.extend(kept.missed.take());
-            if all > from_source && freshen(tree, &changed)? > 0 {
+            // 这些缓存与上一代的源码配套，而这一代的源码来自另一个工作区。
+            if all > from_source && catch_up(repo, old, &baseline)? > 0 {
                 // 让索引记下新的时间，以后新建时这些文件仍然可以直接克隆。对不上的由 git
                 // 重新写出，不影响安全，所以不看结果。
                 let mut refresh = git.detached(&repo.common_dir, tree, &index);
@@ -302,36 +307,23 @@ fn build(
         }
     }
     txn.finish();
-    let baseline = Baseline {
-        format: FORMAT,
-        generation: dir
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        commit: commit.to_owned(),
-        created_at: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_secs(),
-        caches: report.placed,
-    };
+    baseline.created_at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs();
+    baseline.caches = report.placed;
     Ok((baseline, missed))
 }
 
-/// 把 `paths` 里的普通文件的修改时间设为现在，返回改了多少个。设不了就是错误：
-/// 留着旧时间等于让过期的构建产物继续被当成最新的。
-fn freshen(tree: &Path, paths: &[PathBuf]) -> Result<usize> {
-    let now = SystemTime::now();
-    let mut done = 0;
-    for rel in paths {
-        let at = tree.join(rel);
-        if at.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            crate::fs::set_mtime(&at, now)
-                .with_context(|| tr!("无法更新 {}", "cannot update {}", at.display()))?;
-            done += 1;
-        }
-    }
-    Ok(done)
+/// 见 [`tracked::catch_up`]。
+fn catch_up(repo: &Repo, old: &Baseline, new: &Baseline) -> Result<usize> {
+    let read = |b: &Baseline| {
+        let donor = Donor::from_baseline(repo, b);
+        tracked::read_index(&repo.git, &donor, repo.hash, &repo.state_dir())
+    };
+    let (now, before) = (read(new)?, read(old).ok());
+    let old = old.tree(repo);
+    let before = before.as_ref().map(|index| (index, old.as_path()));
+    tracked::catch_up((&now, &new.tree(repo)), before)
 }
 
 fn placement(can_clone: bool) -> Placement {

@@ -7,7 +7,6 @@
 use super::baseline::{self, Baseline};
 use super::cmd::{pipe, Git};
 use super::repo::{Repo, Worktree};
-use super::tracked::local_path;
 use crate::config::{Config, LocalFrom};
 use crate::fs::{can_clone, canonical};
 use crate::lock::FileLock;
@@ -189,12 +188,6 @@ pub fn select(
         donor,
         reading,
     })
-}
-
-/// `from` 与 `to` 两个提交之间内容不同的路径；有对象缺失（例如已被回收）时为 `None`。
-pub fn changed_between(repo: &Repo, from: &str, to: &str) -> Option<Vec<PathBuf>> {
-    let list = changed_paths(repo, &[from], to).pop()??;
-    Some(list.iter().map(|rel| local_path(rel)).collect())
 }
 
 /// 各个提交与 `target` 之间不同的路径；对象缺失（例如已被回收）的为 `None`。

@@ -3,7 +3,9 @@
 //! 每一项都先在暂存区里做完（克隆、确认源没有变化、改正路径），再不覆盖地装到最终位置。
 
 use crate::config::{Config, Fallback};
-use crate::fs::{self, overlay, scan_tree, unique_sibling, write_atomic, Anchor, FileId, TreeScan};
+use crate::fs::{
+    self, overlay, scan_tree, unique_sibling, write_atomic, Anchor, FileId, Parents, TreeScan,
+};
 use crate::git::baseline::Baseline;
 use crate::git::cmd::pipe;
 use crate::git::donor::{local_root, wanted, Donor};
@@ -151,6 +153,30 @@ fn slashed(rel: &Path) -> String {
     parts.join("/")
 }
 
+/// 要不要深入未跟踪目录 `rel` 查找缓存：只有带斜杠的模式值得。
+fn may_contain(rel: &Path, cfg: &Config) -> bool {
+    let name = slashed(rel);
+    rel.file_name() != Some(".git".as_ref())
+        && cfg
+            .include
+            .iter()
+            .any(|p| !p.is_floating() && p.matches(&name) == Match::Prefix)
+}
+
+/// 放在 `tree`（只有检出的源码）里的缓存 `rel`，以后从那里新建时还找不找得到。
+/// 与 [`candidates`] 的查找方式一致：已跟踪的目录都会看，未跟踪的只按带斜杠的模式深入。
+pub fn reaches(tree: &Path, rel: &Path, cfg: &Config) -> bool {
+    match fs::parents(tree, rel) {
+        Parents::Real => true,
+        Parents::Blocked => false,
+        Parents::Missing(top) => rel
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&top))
+            .all(|dir| may_contain(dir, cfg)),
+    }
+}
+
 /// 从源的未跟踪条目中挑出命中白名单的缓存；必要时深入未跟踪目录查找锚定模式。
 fn candidates(root: &Path, unknown: &[Unknown], cfg: &Config) -> Vec<Unknown> {
     let mut out = Vec::new();
@@ -161,13 +187,7 @@ fn candidates(root: &Path, unknown: &[Unknown], cfg: &Config) -> Vec<Unknown> {
             out.push(item);
             continue;
         }
-        let may_contain = item.is_dir
-            && item.rel.file_name() != Some(".git".as_ref())
-            && cfg
-                .include
-                .iter()
-                .any(|p| !p.is_floating() && p.matches(&rel) == Match::Prefix);
-        if !may_contain {
+        if !item.is_dir || !may_contain(&item.rel, cfg) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(root.join(&item.rel)) else {
@@ -396,6 +416,15 @@ pub fn prepare_caches(job: &CacheJob, stage: &Path, ask: Ask) -> Result<Vec<Read
         let found = candidates(&l.root, &l.unknown, job.cfg);
         items.extend(found.into_iter().filter(|u| !u.is_dir));
     }
+    // 上级目录在目标里是链接或文件的放不进去。git 遇到链接后面的路径会直接报错，
+    // 不先去掉的话其余的缓存也一起带不成。
+    items.retain(|item| {
+        let blocked = fs::parents(job.present, &item.rel) == Parents::Blocked;
+        if blocked {
+            occupied(&item.rel);
+        }
+        !blocked
+    });
     checkpoint::reach("add.caching");
     let mut ready = Vec::new();
     // 没有被忽略的会变成新工作区里的未跟踪文件，不带入。
