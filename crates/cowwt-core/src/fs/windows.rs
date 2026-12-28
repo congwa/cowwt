@@ -101,7 +101,7 @@ fn cluster_size(path: &Path) -> io::Result<u64> {
 pub fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = src.symlink_metadata()?;
     if meta.file_type().is_symlink() {
-        return super::copy_link(src, dst);
+        return super::replica::copy_link(src, dst);
     }
     if !meta.is_file() {
         return Err(io::Error::new(

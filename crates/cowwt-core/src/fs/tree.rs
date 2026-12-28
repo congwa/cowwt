@@ -1,38 +1,115 @@
-//! 目录树级别的扫描与克隆。
+//! 目录树级别的扫描。
+//!
+//! 结果分成列出的条目与缺口两部分，调用方必须说明怎样对待缺口才拿得到条目，见 [`Scanned`]。
 
-use super::{
-    bulk, clone_dir_native, clone_file, copy_file, is_locked, make_link, remove_any, set_mtime,
-    unlock, FileId, Kind,
-};
+use super::{bulk, replica::is_locked, FileId, Kind};
 use crate::sched::{self, Channel};
 use anyhow::Result;
+use cowwt_git_shim::lang::pick;
 use std::collections::HashSet;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// 没能列出的内容：路径相对扫描根，以及原因。
+#[derive(Debug)]
+pub struct Gap {
+    pub rel: PathBuf,
+    pub why: Why,
+}
+
+#[derive(Debug)]
+pub enum Why {
+    /// 目录读不了：没有权限、路径过长等。
+    Unreadable(io::Error),
+    /// 那里挂载着另一个卷。
+    OtherVolume,
+    /// 套接字、管道、设备等。
+    Special,
+}
+
+impl fmt::Display for Why {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Unreadable(e) => e.fmt(f),
+            Self::OtherVolume => f.write_str(pick("在另一个卷上", "it is on another volume")),
+            Self::Special => f.write_str(pick(
+                "不是普通文件、目录或链接",
+                "it is not a regular file, directory or link",
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Gap {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.rel.as_os_str().is_empty() {
+            return self.why.fmt(f);
+        }
+        write!(f, "{}: {}", self.rel.display(), self.why)
+    }
+}
+
+/// 扫描的结果。选定怎样对待缺口之后才能取出列出的内容。
+#[must_use]
+#[derive(Debug)]
+pub struct Scanned<T> {
+    found: T,
+    gaps: Vec<Gap>,
+}
+
+impl<T> Scanned<T> {
+    pub(crate) fn new(found: T, gaps: Vec<Gap>) -> Self {
+        Self { found, gaps }
+    }
+
+    /// 要的是完整的清单：有任何缺口就整个失败。
+    pub fn complete(self) -> Result<T, Gap> {
+        match self.gaps.into_iter().next() {
+            Some(gap) => Err(gap),
+            None => Ok(self.found),
+        }
+    }
+
+    /// 套接字、管道等只跳过它自己；其余缺口让整个目录不能用，不留下残缺的内容。
+    pub fn sound(self) -> Result<T, Gap> {
+        let real = |gap: &Gap| !matches!(gap.why, Why::Special);
+        match self.gaps.into_iter().find(real) {
+            Some(gap) => Err(gap),
+            None => Ok(self.found),
+        }
+    }
+
+    /// 跳过缺口，并交给调用方列出或用别的办法补上。
+    pub fn partial(self) -> (T, Vec<Gap>) {
+        (self.found, self.gaps)
+    }
+}
 
 /// 目录树清单，路径均相对扫描根；`dirs` 保证父目录在前。
 #[derive(Debug, Default)]
 pub struct TreeScan {
     pub dirs: Vec<PathBuf>,
+    /// 与 `dirs` 一一对应的修改时间，纳秒。
+    pub dir_times: Vec<i64>,
     pub files: Vec<PathBuf>,
     /// 与 `files` 一一对应。
     pub ids: Vec<FileId>,
     /// 与 `files` 一一对应的数据流标识，见 [`bulk::Found::stream`]。
     pub streams: Vec<Option<u64>>,
     pub links: Vec<(PathBuf, PathBuf)>,
-    /// 被排除规则命中的条目，以及 socket / FIFO 等特殊文件。
+    /// 被排除规则命中的条目，以及套接字、管道等特殊文件。
     pub skipped: Vec<PathBuf>,
     /// `skipped` 中是否含有目录。
     pub skipped_dir: bool,
-    /// 带有锁定标志的文件、目录与链接，见 [`is_locked`]。
+    /// 带有锁定标志的文件、目录与链接，上级目录在前。
     pub locked: Vec<PathBuf>,
-    /// 读不了的目录与原因，其中的内容不在清单里。只有 [`scan_readable`] 会留下它们。
-    pub unreadable: Vec<(PathBuf, io::Error)>,
 }
 
 impl TreeScan {
     fn absorb(&mut self, other: Self) {
         self.dirs.extend(other.dirs);
+        self.dir_times.extend(other.dir_times);
         self.files.extend(other.files);
         self.ids.extend(other.ids);
         self.streams.extend(other.streams);
@@ -40,24 +117,25 @@ impl TreeScan {
         self.skipped.extend(other.skipped);
         self.skipped_dir |= other.skipped_dir;
         self.locked.extend(other.locked);
-        self.unreadable.extend(other.unreadable);
     }
 
     /// 去掉 `roots` 中各目录及其下的全部条目。
     pub fn without(&mut self, roots: &HashSet<PathBuf>) {
-        let gone = |rel: &Path| roots.iter().any(|root| rel.starts_with(root));
-        let keep: Vec<bool> = self.files.iter().map(|rel| !gone(rel)).collect();
+        let kept = |rel: &Path| !roots.iter().any(|root| rel.starts_with(root));
         fn pick<T>(items: &mut Vec<T>, keep: &[bool]) {
             let mut at = keep.iter();
             items.retain(|_| *at.next().unwrap_or(&true));
         }
+        let keep: Vec<bool> = self.files.iter().map(|rel| kept(rel)).collect();
         pick(&mut self.files, &keep);
         pick(&mut self.ids, &keep);
         pick(&mut self.streams, &keep);
-        self.dirs.retain(|rel| !gone(rel));
-        self.links.retain(|(rel, _)| !gone(rel));
-        self.skipped.retain(|rel| !gone(rel));
-        self.locked.retain(|rel| !gone(rel));
+        let keep: Vec<bool> = self.dirs.iter().map(|rel| kept(rel)).collect();
+        pick(&mut self.dirs, &keep);
+        pick(&mut self.dir_times, &keep);
+        self.links.retain(|(rel, _)| kept(rel));
+        self.skipped.retain(|rel| kept(rel));
+        self.locked.retain(|rel| kept(rel));
     }
 
     /// 普通文件与链接的数量。
@@ -66,45 +144,55 @@ impl TreeScan {
     }
 }
 
-/// 源目录可能正在被其他进程修改，途中消失的条目直接忽略。
-fn ignore_missing(r: io::Result<()>) -> io::Result<()> {
-    match r {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
+/// 一个目录里的条目在不在 `dev` 这个卷上。挂载点在 macOS 上显示为被盖住的那个目录，进去
+/// 之后里面的条目才属于另一个卷；在 Linux 上它自己就显示为另一个卷。只看目录：叠加
+/// 文件系统上，文件与目录报告的设备编号本来就可能不同。
+pub(crate) fn is_elsewhere(id: &FileId, dev: u64) -> bool {
+    id.dev != dev && (id.kind == Kind::Dir || cfg!(target_os = "macos"))
 }
 
 /// 扫描 `root`。`skip` 接收相对路径，返回 true 表示排除（目录则整棵排除）。
-/// 有目录读不了时整个失败：调用方要的是完整的清单。
-pub fn scan_tree(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> Result<TreeScan> {
-    scan(root, skip, false)
-}
-
-/// 同 [`scan_tree`]，但读不了的目录（没有权限、路径过长）只记入 [`TreeScan::unreadable`]，
-/// 其余照常列出。用于只挑选文件、不需要完整清单的场合。
-pub fn scan_readable(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> Result<TreeScan> {
-    scan(root, skip, true)
-}
-
-fn scan(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync), lenient: bool) -> Result<TreeScan> {
+/// 只有 `root` 自己读不了时才返回错误。
+pub fn scan(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync)) -> Result<Scanned<TreeScan>> {
+    let dev = FileId::read(root)?.dev;
     let parts = sched::walk(Channel::Read, vec![PathBuf::new()], |rel, more| {
-        let mut out = TreeScan::default();
+        let (mut out, mut gaps) = (TreeScan::default(), Vec::new());
         let entries = match bulk::read_dir(&root.join(&rel)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.as_os_str().is_empty() => {
-                return Ok(out)
+            Ok(entries) => entries,
+            Err(e) if rel.as_os_str().is_empty() => return Err(e.into()),
+            // 来源可能正在被其他进程修改，途中消失的条目直接忽略。
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((out, gaps)),
+            Err(e) => {
+                gaps.push(Gap {
+                    rel,
+                    why: Why::Unreadable(e),
+                });
+                return Ok((out, gaps));
             }
-            Err(e) if lenient => {
-                out.unreadable.push((rel, e));
-                return Ok(out);
-            }
-            other => other?,
         };
+        let whole = !rel.as_os_str().is_empty()
+            && !entries.is_empty()
+            && entries.iter().all(|e| is_elsewhere(&e.id, dev));
+        if whole {
+            gaps.push(Gap {
+                rel,
+                why: Why::OtherVolume,
+            });
+            return Ok((out, gaps));
+        }
         for entry in entries {
             let child = rel.join(&entry.name);
             let is_dir = entry.id.kind == Kind::Dir;
             if skip(&child) {
                 out.skipped_dir |= is_dir;
                 out.skipped.push(child);
+                continue;
+            }
+            if is_elsewhere(&entry.id, dev) {
+                gaps.push(Gap {
+                    rel: child,
+                    why: Why::OtherVolume,
+                });
                 continue;
             }
             if is_locked(&entry.id) {
@@ -118,6 +206,7 @@ fn scan(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync), lenient: bool) -> Re
                 }
                 Kind::Dir => {
                     out.dirs.push(child.clone());
+                    out.dir_times.push(entry.id.mtime);
                     more.push(child);
                 }
                 Kind::File { .. } => {
@@ -125,95 +214,60 @@ fn scan(root: &Path, skip: &(dyn Fn(&Path) -> bool + Sync), lenient: bool) -> Re
                     out.ids.push(entry.id);
                     out.streams.push(entry.stream);
                 }
-                Kind::Other => out.skipped.push(child),
+                Kind::Other => {
+                    out.skipped.push(child.clone());
+                    gaps.push(Gap {
+                        rel: child,
+                        why: Why::Special,
+                    });
+                }
             }
         }
-        Ok(out)
+        Ok((out, gaps))
     })?;
-    let mut all = TreeScan::default();
-    for part in parts {
+    let (mut all, mut gaps) = (TreeScan::default(), Vec::new());
+    for (part, missed) in parts {
         all.absorb(part);
+        gaps.extend(missed);
     }
     // 按字节排序时，父目录是子目录的前缀，总在前面。
-    all.dirs
+    let mut dirs: Vec<(PathBuf, i64)> = all.dirs.into_iter().zip(all.dir_times).collect();
+    dirs.sort_unstable_by(|a, b| a.0.as_os_str().cmp(b.0.as_os_str()));
+    (all.dirs, all.dir_times) = dirs.into_iter().unzip();
+    all.locked
         .sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    Ok(all)
+    gaps.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(Scanned::new(all, gaps))
 }
 
-/// 以写时复制方式克隆整棵目录树。`dst` 必须不存在，且位于暂存区：失败时残留由调用方丢弃。
-pub fn clone_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
-    // 被排除的目录可能很大（例如嵌套的 worktree），此时逐项克隆，不先复制再删除。
-    if !scan.skipped_dir {
-        if let Some(result) = clone_dir_native(src, dst) {
-            result?;
-            // 先去掉标志：锁定的目录里删不了东西。
-            unlock_clones(dst, scan)?;
-            for rel in &scan.skipped {
-                remove_any(&dst.join(rel))?;
-            }
-            return Ok(());
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn callers_choose_what_a_gap_means() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/file"), "x").unwrap();
+        let _socket = UnixListener::bind(root.join("a/s")).unwrap();
+        let look = || scan(root, &|_| false).unwrap();
+
+        assert!(matches!(look().complete().unwrap_err().why, Why::Special));
+        assert_eq!(look().sound().unwrap().files, [Path::new("a/file")]);
+
+        let shut = root.join("a/b");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::read_dir(&shut).is_err() {
+            let gap = look().sound().unwrap_err();
+            assert_eq!(gap.rel, Path::new("a/b"));
+            assert!(matches!(gap.why, Why::Unreadable(_)));
+            let (found, gaps) = look().partial();
+            assert_eq!((found.count(), gaps.len()), (1, 2));
         }
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(scan(&root.join("none"), &|_| false).is_err());
     }
-    materialize(src, dst, scan, Channel::Metadata, clone_file)?;
-    unlock_clones(dst, scan)
-}
-
-/// 克隆会带上“已锁定”一类的标志，带着它们的文件、目录与链接以后改不了也删不掉，连同
-/// 所在的工作区。副本是新的，不需要这种保护。
-fn unlock_clones(dst: &Path, scan: &TreeScan) -> Result<()> {
-    // 根目录本身不在清单里。
-    for rel in scan
-        .locked
-        .iter()
-        .map(PathBuf::as_path)
-        .chain([Path::new("")])
-    {
-        ignore_missing(unlock(&dst.join(rel)))?;
-    }
-    Ok(())
-}
-
-/// 普通字节拷贝整棵目录树，仅用于用户显式要求的场景。对 `dst` 的要求同 [`clone_tree`]。
-pub fn copy_tree(src: &Path, dst: &Path, scan: &TreeScan) -> Result<()> {
-    materialize(src, dst, scan, Channel::Read, copy_file)?;
-    // 系统的拷贝在能克隆时也会克隆。
-    unlock_clones(dst, scan)
-}
-
-fn materialize(
-    src: &Path,
-    dst: &Path,
-    scan: &TreeScan,
-    channel: Channel,
-    place: fn(&Path, &Path) -> io::Result<()>,
-) -> Result<()> {
-    std::fs::create_dir(dst)?;
-    for rel in &scan.dirs {
-        std::fs::create_dir(dst.join(rel))?;
-    }
-    sched::each(channel, scan.files.iter().collect(), |rel| {
-        Ok(ignore_missing(place(&src.join(rel), &dst.join(rel)))?)
-    })?;
-    for (rel, target) in &scan.links {
-        ignore_missing(make_link(&src.join(rel), target, &dst.join(rel)))?;
-    }
-    // 目录属性最后设置，且子目录先于父目录，避免只读目录挡住写入或 mtime 被改掉。
-    for rel in scan
-        .dirs
-        .iter()
-        .rev()
-        .map(PathBuf::as_path)
-        .chain([Path::new("")])
-    {
-        ignore_missing(copy_dir_attrs(&src.join(rel), &dst.join(rel)))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn copy_dir_attrs(src: &Path, dst: &Path) -> io::Result<()> {
-    let meta = std::fs::metadata(src)?;
-    set_mtime(dst, meta.modified()?)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(dst, meta.permissions())?;
-    Ok(())
 }

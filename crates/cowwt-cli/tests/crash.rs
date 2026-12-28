@@ -47,7 +47,7 @@ fn killed_while_creating() {
         "add.installed",
         "add.indexing",
         "add.caching",
-        "add.cache-cloned",
+        "capture.cloned",
         "add.cache-installing",
         "add.cache-installed",
     ]

@@ -3,12 +3,13 @@
 use super::cmd::{capture, capture_text, Git};
 use super::index::HashKind;
 use crate::fs::canonical;
-use crate::lock::FileLock;
+use crate::lock::{Attempt, FileLock, Patience, Share};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 /// 登记一个工作区只需几十毫秒；等得更久说明对方不正常，此时按原生 git 的行为继续。
@@ -56,6 +57,7 @@ pub struct Repo {
     pub git: Git,
     pub common_dir: PathBuf,
     pub hash: HashKind,
+    default_branches: OnceLock<Vec<(String, String)>>,
 }
 
 impl Repo {
@@ -103,6 +105,7 @@ impl Repo {
             git: git.clone(),
             common_dir: canonical(&base.join(common)),
             hash,
+            default_branches: OnceLock::new(),
         })
     }
 
@@ -114,11 +117,17 @@ impl Repo {
     /// 保护 `.git/worktrees` 登记信息的锁。git 自己不加锁：登记到一半的条目会让
     /// 其他正在遍历工作区的 git 进程直接报错退出。增删登记时独占，读取时共享。
     pub fn registry_lock(&self, exclusive: bool) -> Option<FileLock> {
-        FileLock::within(
-            &self.state_dir().join("worktrees.lock"),
-            exclusive,
-            REGISTRY_WAIT,
-        )
+        let share = if exclusive {
+            Share::Exclusive
+        } else {
+            Share::Shared
+        };
+        let path = self.state_dir().join("worktrees.lock");
+        match FileLock::lock(&path, share, Patience::UpTo(REGISTRY_WAIT)) {
+            Attempt::Taken(lock) => Some(lock),
+            // 等得太久说明对方不正常；打不开则无从协调。都按原生 git 的方式继续。
+            Attempt::Busy | Attempt::Unopenable(_) => None,
+        }
     }
 
     /// 等待正在进行的登记完成，但不占用锁。
@@ -169,24 +178,28 @@ impl Repo {
             .map(|w| w.root)
     }
 
-    /// 默认分支：优先远端 HEAD，其次常见的本地分支名。
-    pub fn default_branches(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Ok(name) =
-            capture_text(
-                self.git_cmd()
-                    .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
-            )
-        {
-            if let Some(short) = name.strip_prefix("refs/remotes/origin/") {
-                out.push(format!("refs/heads/{short}"));
+    /// 默认分支与它此刻的提交：优先远端 HEAD，其次常见的本地分支名。一条命令里只查一次。
+    pub fn default_branches(&self) -> &[(String, String)] {
+        self.default_branches.get_or_init(|| {
+            let mut names = Vec::new();
+            if let Ok(name) = capture_text(self.git_cmd().args([
+                "symbolic-ref",
+                "-q",
+                "refs/remotes/origin/HEAD",
+            ])) {
+                if let Some(short) = name.strip_prefix("refs/remotes/origin/") {
+                    names.push(format!("refs/heads/{short}"));
+                }
+                names.push(name);
+            } else {
+                names.extend(["refs/heads/main", "refs/heads/master"].map(String::from));
             }
-            out.push(name);
-        } else {
-            out.extend(["refs/heads/main", "refs/heads/master"].map(String::from));
-        }
-        out.retain(|r| self.commit(r).is_some());
-        out
+            let found = names.into_iter().filter_map(|name| {
+                let commit = self.commit(&name)?;
+                Some((name, commit))
+            });
+            found.collect()
+        })
     }
 
     pub fn commit(&self, rev: &str) -> Option<String> {

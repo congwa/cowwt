@@ -9,9 +9,13 @@
 //! 3. 先移出路径，再判定，最后删除；判断不了就保留（`txn`、`share`）。
 //! 4. 按需付费：不重复读取没变过的内容，后台工作让位给前台（`evidence`、`sched`）。
 
+mod capture;
 pub mod checkpoint;
+pub mod commit;
+mod compose;
 pub mod config;
 pub mod evidence;
+pub mod facts;
 pub mod fs;
 pub mod git;
 pub mod interrupt;
@@ -20,6 +24,7 @@ pub mod ops;
 pub mod origin;
 pub mod pattern;
 pub mod relocate;
+pub mod repos;
 pub mod sched;
 pub mod share;
 pub mod txn;

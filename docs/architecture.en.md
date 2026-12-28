@@ -13,6 +13,60 @@ Every write follows four rules:
 3. **Move out of the path, then judge, then delete**. Anything that cannot be shown to be safe to delete is put back or kept.
 4. **Pay only for what is needed**. Unchanged content is not read again, and background work gives way to foreground work.
 
+## Five steps
+
+Which caches to use depends entirely on the current state of things. Code that decides while it reads the disk cannot be tested exhaustively, so creating a worktree, filling in caches, handing them over and updating the warm baseline all follow the same path: collect the state into one table of facts, let a pure function decide, then act.
+
+```text
+Observe ──► Decide ──► Capture ──► Compose ──► Commit
+ facts       a plan     one copy    a prepared   installed or
+   ▲          │  ▲         │        directory    switched to
+   └─ look ───┘  └─ news ──┘
+     closer
+```
+
+| Step | What it does | What it must not do |
+| --- | --- | --- |
+| Observe (`facts/`) | Finds out the state of each source, each cache and each place in the target | Clone content, make choices |
+| Decide (`cowwt-decide`) | Picks a source, or names the ones that need a closer look, and says why the others lost | Any I/O, starting processes, reading the clock |
+| Capture (`capture/`) | Makes one immutable copy of one source | Judge whether it was the right choice |
+| Compose (`compose/`) | Lets git write the remaining files in a private directory and corrects absolute paths in caches | Read the source |
+| Commit (`commit/`, `txn/`) | Installs into the new worktree, or switches to a new generation of the warm baseline | Pick another source |
+
+| Command | The copy comes from | It is committed to |
+| --- | --- | --- |
+| `add` | A worktree or the warm baseline | The new worktree |
+| `fill` (the hook after a git checkout) | A worktree or the warm baseline, caches only | The worktree git checked out |
+| The hand-over in `remove` | The worktree being removed | A new generation of the warm baseline |
+| `baseline refresh` | A worktree or the current warm baseline | A new generation of the warm baseline |
+| `baseline status` | Nothing is captured; it shows the decision and the reasons | Nothing |
+
+`cowwt-decide` is declared `no_std`, so code that does I/O, starts processes or reads the clock does not compile there. The decision function and the judgements of the concurrency protocol are covered by exhaustive tests, which share their code with the program.
+
+### Observe
+
+A cache is in one of five states: missing, empty, has content (not looked at closely yet), changing (changed within the last 10 seconds, or a build tool holds its lock) or intact. All worktrees get a quick look first, and the decision function then names the few that need a closer one, so a suitable source is never missed however many worktrees there are.
+
+- **The time of the last change is kept per cache.** It is the latest modification time of the cache directory and two levels of subdirectories, plus `site-packages` for Python virtual environments. `.cache`, `cache` and `.vite` are rewritten by tools all the time and do not count. When a cache is brought along, its time in the source is recorded in `cowwt-filled` in the registration directory; otherwise every cloned directory would look like the newest.
+- **For caches with a lock file, what counts first is which lock file they were installed from.** A time says when something was installed, not what: after `npm ci` on an older commit, the old dependencies have the latest time. A cache matches only if the path and content of its lock files equal those in the target commit; line endings converted by git do not matter. A lock file more than 10 seconds newer than the cache means it was replaced without reinstalling, and counts as unknown.
+- **One function answers whether a cache fits the target.** Caches that are not ignored, whose place is taken, whose parent directory is a link or a file, that belong to a submodule, or whose parent directory is not part of the checkout are left out, and nothing else is affected.
+
+### Decide
+
+Sources are compared by the number of intact caches, the number of changing ones, the number that match the lock files, the difference in source files and the times of the last change, in that order; if all are equal, the warm baseline wins. Worktrees being removed do not take part.
+
+If the capture turns out differently from what was observed (the source was removed, a cache is being written, something does not fit the target), the result goes back into the facts and the decision is made again. Another source is used if it can bring more. There are at most two captures, and the result is never worse than the first.
+
+### Capture
+
+The order is fixed: **list → caches → check them all together → source files, checking identities → confirm**. Git writes the remaining files last.
+
+Build tools rely on modification times to tell what is up to date. With this order, build output that is brought along is never newer than a source file whose content differs: source files from the copy did not change during the whole capture, and those written by git are newer than all of it. Caches depend on each other too (`.next` is built from `node_modules`), so they are checked together after all of them have been cloned, not one by one.
+
+A cache that differs between the two scans is left out; if no other source has it, it is cloned and checked once more. If only `.cache`, `cache` or `.vite` changed, only those directories are dropped. Finally, cowwt confirms that the source is still the same one and is not being removed. If not, all caches are given up, while source files, whose content was checked one by one, are kept. After that nothing that happens to the source affects the copy, which is why removing a worktree does not wait for commands that are reading it.
+
+When `fill` runs, git has already written the source files, so a cache that has any file not older than the registration is left out.
+
 ## Creation flow
 
 ```text
@@ -21,16 +75,15 @@ git worktree add <args>
   ▼
 git worktree add --no-checkout <args>      git handles branches, validation and errors
   ▼
-Pick a source: same volume, most complete caches, smallest diff to the target commit
+Observe and decide: pick a source
   ▼
-Check: find the source files whose content equals the target commit
-  ▼
-Clone into a private directory next to the target, then confirm the source has not changed
+Capture into a private directory next to the target: caches first,
+then the source files whose content equals the target commit
   ▼
 Run git read-tree in that directory         Fill in the differences without touching any ref
   ▼
-Prepare caches: allowlist ∩ content the target worktree really ignores
-                → relocate absolute paths in the staging area
+Drop caches the target does not ignore      Capture once more if another source
+and correct absolute paths                  can bring more
   ▼
 Confirm the target was not moved, replaced or used
   ▼
@@ -86,16 +139,47 @@ On macOS, the git index must be updated for files that were swapped. Before that
 
 Operations that change worktrees or cowwt state hold `.git/cowwt.lock` in shared mode; `cowwt uninstall` holds it exclusively while it cleans a repository. During an operation, the staging area may hold the only copy of a file. So if an operation is running, or one could not be finished, `uninstall` leaves that repository alone, explains why and exits with 1.
 
+## Warm baseline
+
+The warm baseline is simply a stored copy: it comes from one source and never changes once it is built.
+
+```text
+.git/cowwt/
+├── baseline.json            The current generation, its caches, when each last changed and the lock files it was installed from
+├── baseline.lock            Excludes rebuilds from each other, nothing else
+└── baseline/
+    ├── <id>/{tree,index}    Immutable
+    └── <id>.pin             Held in shared mode by readers and by the command building it;
+                             a generation is deleted only by whoever holds it exclusively
+```
+
+- **Updating**: the new generation is built alongside, then `baseline.json` is replaced atomically. Meanwhile new worktrees keep reading the current generation without waiting.
+- **It only gets better**: a source must have every cache of the baseline that is still valid. Those that match the lock files must still match, and unless more of them match than before, none may be older. Otherwise the automatic hand-over keeps the current generation, `remove --warm` reports an error and keeps the worktree, and `baseline refresh` uses the current baseline itself as the source, so that only the source files catch up with the default branch.
+- **Your choice**: `baseline refresh --from` goes by the worktree you name. Caches may be lost or become older, and are listed.
+- **Cleanup**: old generations that nobody reads and no mount uses are deleted after a rebuild and when `remove`, `prune` or `compact` starts. What a killed rebuild leaves behind is cleaned up the same way.
+- **Visible reasons**: `baseline status` lists which caches each source lacks, which are older or do not match the lock files, and what to do about it.
+
+Removing a worktree hands its caches over first. It is still intact meanwhile, and other commands can keep using it. Before git starts deleting, `cowwt-removing.<random suffix>` is created in `.git/worktrees/<name>/`; a worktree that has one is no longer used as a source. The marker disappears together with the registration. If git refuses the removal, the command deletes its own marker; if the removal is killed halfway, the marker stays until the worktree is removed again. The automatic hand-over does not queue behind another rebuild: it is skipped while one is running. `remove --warm`, `baseline refresh` and `clear` wait.
+
 ## Invariants
 
-1. **Source equivalence**. The first time each state of a file is used, its content is read and checked against the git object. The result is stored in `.git/cowwt/evidence` by path, object and file identity. The identity covers device, inode, size, permissions, mtime and ctime; if any of them changes, the file is checked again, and it must be exactly the same before and after cloning. Everything is checked again when settings that affect checkout change, such as line endings or filters. If any `.gitattributes` differs between the source's index (including staged but uncommitted changes) and the target commit, git checks out the whole corresponding subtree. When `core.symlinks` is off, git checks out symbolic links as well.
-2. **Single source**. Source files and cache directories come from the same worktree. Build tools rely on mtime to tell what is up to date, so mixing sources would make stale artifacts look valid. Single files such as `.env` describe an environment rather than a build, so they come from the main worktree by default; `local_from` changes this. Inside a hook the current directory is already the new worktree, so cowwt walks up the parent processes to find where git was run. Windows does not offer this; cowwt says so and uses the main worktree.
-3. **Same-volume operations**. Temporary files are created next to the target directory or inside `.git/cowwt`, never in the system temporary directory.
-4. **Index takeover**. Supports v2, v3 and v4, with SHA-1 and SHA-256. Split indexes and sparse directory indexes are first converted by git on a temporary copy; the source's index is not modified.
-5. **Path relocation**. Absolute paths in caches are changed to the new worktree. A cache that cannot be relocated is discarded entirely, because it could end up modifying the source directory.
-6. **Concurrency safety**. Baselines are built in generations and switched atomically. Readers hold a shared lock and writers hold an exclusive lock. The automatic hand-over while removing a worktree does not queue behind another rebuild: it is skipped when another command is rebuilding the baseline. When the lock is only held by readers it waits for them (3 seconds at most) and then checks once more that the hand-over is still worth doing. `remove --warm` and `baseline refresh` still wait. If a cache that the source has could not be brought into the new generation and the current baseline has it, the switch does not happen and the current baseline is kept. Caches the source does not have but the current baseline does are carried into the new generation, and the modification times of source files are adjusted to match (changed files get the current time, unchanged ones are never older than in the previous generation), so build tools that compare modification times do not take the older output for up to date. A removal hands the caches over first; the worktree is still intact meanwhile, so other commands can keep cloning from it. It then creates a removal marker under `.git/cowwt/leaving/` and waits for commands that are reading the worktree (3 seconds at most) before git deletes it. Source selection avoids marked worktrees and leaves a reading note while it clones; when a removal is killed the marker stays, and that worktree is no longer used as a source until it is removed again. Registering a worktree is locked too: git itself takes no lock there, so when several worktrees are created at once, one process can fail on a registration another has only half written. Creations handed over to git unchanged also hold the lock while registering and release it right after. A removal first waits for registrations in progress, but holds no lock while deleting. The wait is capped at 10 seconds, after which cowwt proceeds the way plain git would.
-7. **Clean output**. stdout matches plain git; messages go only to stderr.
-8. **Restrained resource use**. All cowwt processes together use at most half of the cores for worker threads. `compact` and `baseline refresh` run at background priority (the hand-over while removing a worktree runs at normal priority, because the user is waiting for that command), only one `compact` runs per volume, and it pauses while a worktree is being created.
+1. **Source equivalence**. The files of a new worktree and its `git status` match a plain `git worktree add`. The first time each state of a file is used, its content is read and checked against the git object. The result is stored in `.git/cowwt/evidence` by path, object and file identity. The identity covers device, inode, size, permissions, mtime and ctime; if any of them changes, the file is checked again, and it must be exactly the same before and after cloning. Everything is checked again when settings that affect checkout change, such as line endings or filters. A relative `core.attributesFile` is resolved against the new worktree, as git does. If any `.gitattributes` differs between the source's index (including staged but uncommitted changes) and the target commit, git checks out the whole corresponding subtree. When `core.symlinks` is off, git checks out symbolic links as well.
+2. **No user content is lost**. Whatever fails, is interrupted or runs at the same time, content you wrote is still in place or among the kept files.
+3. **Single source**. All cache directories of a worktree or of a baseline generation come from one copy. Each source file either comes from that copy too, or is written by git after those caches. Composing accepts only one copy, so caches from different sources cannot be mixed, and modification times are never adjusted to make up for it. Single files such as `.env` describe an environment rather than a build, so they come from the main worktree by default; `local_from` changes this. Inside a hook the current directory is already the new worktree, so cowwt walks up the parent processes to find where git was run. Windows does not offer this; cowwt says so and uses the main worktree.
+4. **The warm baseline never gets worse**. Unless you name a source or clear it, an update never loses a cache that is still valid and never replaces one that matches the lock files with one that does not; unless more of them match than before, it never replaces one with an older one either. It does not promise that the content of a directory is complete.
+5. **Creating never waits**. Creating a worktree does not wait for a rebuild of the warm baseline or for the removal of a worktree.
+6. **Problems stay isolated**. A problem with one file, directory or cache affects only that one. Scans report what cannot be read, is on another volume, or is a socket, pipe and so on as gaps, and callers have to say what to do with them.
+7. **Copies are clean**. A copy made by cowwt can always be renamed, changed and deleted: all cloning and copying goes through `fs/replica.rs`, and copies are never locked or append-only.
+
+The implementation also follows these rules:
+
+- **Same-volume operations**. Temporary files are created next to the target directory or inside `.git/cowwt`, never in the system temporary directory.
+- **Index takeover**. Supports v2, v3 and v4, with SHA-1 and SHA-256. Split indexes and sparse directory indexes are first converted by git on a temporary copy; the source's index is not modified.
+- **Path relocation**. Absolute paths in caches are changed to the new worktree. A cache that cannot be relocated is discarded entirely, because it could end up modifying the source directory.
+- **Locking has three outcomes**: taken, busy, or cannot be opened. If a lock cannot be opened, operations that only affect speed give up the speed-up and finish normally. For those that delete content or change shared state, cowwt stops its own part and says why; the git command you ran still goes ahead.
+- **Registering a worktree is locked**. Git itself takes no lock there, so when several worktrees are created at once, one process can fail on a registration another has only half written. Creations handed over to git unchanged also hold the lock while registering and release it right after. A removal first waits for registrations in progress, but holds no lock while deleting. The wait is capped at 10 seconds, after which cowwt proceeds the way plain git would.
+- **Clean output**. stdout matches plain git; messages go only to stderr. Reasons that do not affect the correctness of the result are shown only with `COWWT_VERBOSE=1`.
+- **Restrained resource use**. All cowwt processes together use at most half of the cores for worker threads. `compact` and `baseline refresh` run at background priority (the hand-over while removing a worktree runs at normal priority, because the user is waiting for that command), only one `compact` runs per volume, and it pauses while a worktree is being created.
 
 ## Guarantees and limits
 
@@ -105,6 +189,12 @@ Operations that change worktrees or cowwt state hold `.git/cowwt.lock` in shared
 | `compact`, Linux | No write can happen between comparing and sharing | None |
 | `compact`, Windows | No other program has the target open while it is processed | Programs with an existing memory map are not kept out; since the operation is in place, their writes do not go to a different file |
 | `compact`, macOS | Files that the current user's programs have open or mapped (even read-only; watchers that only receive change events excepted) are never replaced, so writes are not lost; when a file is opened and written only after the check, both versions are kept | The files opened by processes of other users and root cannot be listed. While a process started with `sudo` is running (it has a terminal, or one of its ancestors belongs to the current user), everything is skipped (set `COWWT_IGNORE_UNLISTED=1` once you are sure they do not touch the worktree); while another logged-in user has processes, files that others can write to are skipped (judged by permission bits, owner and ACL). Skipped files are only counted as "in use", with no further message, and are handled by a later run. Root background processes that detached from the terminal cannot be told apart, so do not run it while they keep writing; inside a sandbox that does not allow looking at other processes everything is skipped, and a compact that was killed is finished only outside it; for a file opened only after the check, the path briefly holds a replacement with the same content between the swap and the swap back |
+| The source is removed while a worktree is being created | Incomplete content is never brought along | Deletions that bypass cowwt leave no marker, for example plain git run by its absolute path, `rm -rf`, or deleting in Finder or File Explorer. Changes during the capture are still noticed, but a worktree left incomplete by a deletion that stopped halfway cannot be told apart |
+| Updating the warm baseline | No cache that is still valid is lost | Only whether the cache is there counts: if you delete a few packages from `node_modules` and then remove the worktree, the baseline takes over that incomplete directory. A cache the project no longer uses but still ignores keeps other, newer caches out. So does one cache that is older than the baseline's in a worktree that does not bring more caches matching the lock files. In both cases, follow the advice of `baseline status` |
+| Never switching to a worse cache | Caches are compared by whether they match the lock files of the default branch, then by when each last changed | Only the lock files are compared, not what is actually installed. If the lock file is replaced within 10 seconds of installing, the cache is wrongly taken to match; if it is rewritten with the same content, the cache is wrongly taken not to match and only times are compared. If several branches upgrade different dependencies, none matches after merging; times decide, and a new worktree has to install once more. For caches without a lock file, one generated later on an older commit is taken to be newer. Changes that only delete content without adding a directory cannot be seen at the level that contains `.vite` and the like |
+| Single source | Source files and cache directories belong together | Build output that was already outdated in the source worktree is brought along as it is |
+| `fill` brings caches along | Build output is never newer than the source files | A cache with a file whose modification time is in the future is left out; `COWWT_VERBOSE=1` shows the reason |
+| The source is being written to | A half-written cache is never brought along | If no other source has that cache, the new worktree goes without it |
 
 ## Three layers of integration
 
@@ -138,29 +228,43 @@ To support another ecosystem, implement `Relocator` and register it in `RELOCATO
 ```text
 crates/
 ├── cowwt-git-shim/    No dependencies: argument scanning, locating the real git, exec
+├── cowwt-decide/      no_std: types of facts, ranking and conditions, deciding again, judgements of the concurrency protocol
 ├── cowwt-core/
-│   ├── fs/            Clone engines for three platforms, file identity, bulk scanning, non-overwriting rename, metadata, overlay mounts
+│   ├── ops/           add, rollback, fill, remove, baseline, compact, recover, stats; they only chain the five steps
+│   ├── facts/         Observe: sources, states of caches, times, lock files, the target and what fits
+│   ├── capture/       Capture: listing, caches, source files, confirming, holding a baseline generation
+│   ├── compose/       Compose: placing source files, letting git write the rest, correcting paths
+│   ├── commit/        Commit: installing into a worktree, switching and cleaning up the warm baseline
+│   ├── fs/            Copies, scans and gaps, clone engines for three platforms, file identity, non-overwriting rename, metadata, overlay mounts
 │   ├── evidence/      Content checks and their records
-│   ├── txn/           Staging, installing, moving out, journal, kept files, ownership of registrations, exclusion with uninstall
+│   ├── txn/           Staging, installing, moving out, journal, kept files, ownership of registrations, removal markers, exclusion with uninstall
 │   ├── share/         Sharing after the fact on three platforms
 │   ├── sched/         Concurrency, priority, cross-process quota
-│   ├── git/           Command wrapper, argument parsing, index, source selection, source cloning, filters, hooks, baseline
+│   ├── git/           Command wrapper, argument parsing, index, checking source files, filters, hooks
 │   ├── relocate/      Relocation rules for each kind of cache
-│   ├── ops/           add, rollback, remove, fill, baseline, compact, recover, stats
 │   ├── pattern.rs     Cache path matching
 │   ├── config.rs      Configuration merging
-│   ├── lock.rs        Cross-process file locks
+│   ├── lock.rs        Cross-process file locks with three outcomes
+│   ├── repos.rs       List of repositories that use cowwt
 │   ├── origin.rs      Finds the directory of the git command that triggered a hook
 │   └── interrupt.rs   Signal handling
 └── cowwt-cli/         Command line, setup / uninstall, doctor, tool hook protocols
 ```
 
-Primitives such as delete and rename may be used only in the low-level modules. Clippy rejects direct calls from `ops/` and `relocate/` (see `crates/cowwt-core/clippy.toml`).
+Primitives such as delete and rename may be used only in the low-level modules. Clippy rejects direct calls from `ops/` and `relocate/`. Only `fs/replica.rs` may use `std::fs::copy`, and only `facts/`, `capture/` and `commit/` can reach the directories of the warm baseline (see `crates/cowwt-core/clippy.toml`).
 
-The `checkpoints` feature adds pause points between key steps for the concurrency and crash tests. Release builds do not contain them.
+The `checkpoints` feature adds pause points between key steps for the concurrency, crash and sequence tests. Release builds do not contain them.
+
+`crates/cowwt-cli/tests/model.rs` runs sequences of operations on real repositories and checks every invariant after each step. On failure it prints the seed and the shortest failing sequence, which `COWWT_MODEL_REPLAY` replays.
 
 ## What it deliberately does not do
 
+- **No mixing of caches from several sources**: there is no way to tell whether a given cache depends on the modification times of source files, so mixing would mean changing those times.
+- **No reliance on cloning a directory atomically**: on macOS, `clonefile` on a directory may behave like a snapshot, but the manual advises against using it that way, and Linux and Windows have no equivalent.
+- **No choice between several generations of the warm baseline**: old ones would keep occupying disk blocks. They exist only briefly, while still being read or mounted.
+- **No judging whether the content of a cache is complete**: a few missing packages may have been deleted on purpose, and a general rule would only guess wrong.
+- **No expiry of the warm baseline by age**: "the project no longer uses it" cannot be told apart from "only the baseline still has it".
+- **No permanent background process**: file locks and markers in the registration directory are enough.
 - **No hard links on NTFS**: several worktrees would share one file, and a write in any of them would corrupt the others.
 - **No overlay mounts for source files**: mounts disappear after a reboot, and the source files would look as if they had all been deleted. Overlays are used only for caches that can be regenerated.
 - **No Windows Projected File System**: it needs an administrator to enable a system component and a permanent background process, which contradicts the goal of being unnoticeable.

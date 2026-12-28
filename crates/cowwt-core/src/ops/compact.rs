@@ -3,16 +3,18 @@
 //! 这里只负责配对、编排与统计，对文件的改动全部由 [`crate::share`] 完成。
 
 use super::fill::worktree_roots;
-use super::populate::register_repo;
+use crate::capture::source::{self, Listing};
+use crate::commit::baseline::clean;
 use crate::config::Config;
 use crate::evidence::store::{self, Record};
-use crate::fs::{canonical, scan_readable, FileId, Kind, Stat};
+use crate::facts::{wanted, Donor};
+use crate::fs::{self, canonical, FileId, Gap, Kind, Stat, Why};
 use crate::git::cmd::succeeds;
-use crate::git::donor::{wanted, Donor};
 use crate::git::index::{replace_locked, Index};
-use crate::git::tracked::{self, local_path, DonorScan};
+use crate::git::tracked::local_path;
 use crate::git::{Repo, Worktree};
 use crate::pattern::Match;
+use crate::repos::register_repo;
 use crate::sched::{self, priority, quota};
 use crate::share::{self, Done, Outcome, Pair};
 use crate::txn::{self, Txn};
@@ -85,6 +87,7 @@ fn run_all(
 ) -> Result<()> {
     if !options.dry_run {
         txn::tidy(repo);
+        clean(repo);
         store::sweep(&repo.state_dir());
         if let Err(e) = register_repo(repo) {
             ui::detail(&format!("{e:#}"));
@@ -117,7 +120,7 @@ struct Source<'a> {
     caches: HashMap<PathBuf, (HashMap<PathBuf, Known>, Vec<String>)>,
 }
 
-fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, DonorScan)> {
+fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, Listing, Vec<String>)> {
     let donor = Donor::from_worktree(tree).with_context(|| {
         tr!(
             "{} 没有可用的索引",
@@ -126,22 +129,25 @@ fn scan_index(repo: &Repo, tree: &Worktree) -> Result<(Donor, DonorScan)> {
         )
     })?;
     // 读不了的目录只是没法去重，不妨碍其余文件。
-    let scan = tracked::scan_readable(&repo.git, &donor, repo.hash, None, &repo.state_dir())?;
-    Ok((donor, scan))
+    let listed = source::list(&repo.git, &donor, repo.hash, None, &repo.state_dir())?;
+    let (listing, gaps) = listed.partial();
+    let missed = unreadable(&donor.root, &gaps);
+    Ok((donor, listing, missed))
 }
 
-fn unreadable(donor: &Donor, scan: &DonorScan) -> Vec<String> {
-    scan.unreadable()
-        .iter()
-        .map(|(rel, e)| format!("{}: {e}", donor.root.join(rel).display()))
+/// 套接字、管道等本来就无从去重，不必说明。
+fn unreadable(root: &Path, gaps: &[Gap]) -> Vec<String> {
+    gaps.iter()
+        .filter(|gap| !matches!(gap.why, Why::Special))
+        .map(|gap| format!("{}: {}", root.join(&gap.rel).display(), gap.why))
         .collect()
 }
 
 impl<'a> Source<'a> {
     fn scan(repo: &Repo, cfg: &'a Config, tree: &Worktree) -> Result<Self> {
-        let (donor, scan) = scan_index(repo, tree)?;
+        let (donor, scan, missed) = scan_index(repo, tree)?;
         // 参考工作区只扫描一次，在这里说一次，不在每个工作区的结果里重复。
-        for dir in unreadable(&donor, &scan) {
+        for dir in missed {
             ui::warn(&tr!(
                 "无法读取，已跳过: {dir}",
                 "cannot read, skipped: {dir}"
@@ -168,14 +174,15 @@ impl<'a> Source<'a> {
     }
 
     /// `root` 中某个缓存目录里的文件，路径相对该目录。
-    /// 读不了的子目录记入 `unreadable` 并跳过：其余文件照常处理。
+    /// 读不了的子目录记入 `missed` 并跳过：其余文件照常处理。
     fn cache(
         &self,
         root: &Path,
         rel: &Path,
-        unreadable: &mut Vec<String>,
+        missed: &mut Vec<String>,
     ) -> Result<HashMap<PathBuf, Known>> {
-        let scan = scan_readable(&root.join(rel), &|inner| {
+        let at = root.join(rel);
+        let scan = fs::scan(&at, &|inner| {
             let full = rel.join(inner);
             let name = full.to_string_lossy().replace('\\', "/");
             self.worktrees.contains(&root.join(&full))
@@ -185,9 +192,8 @@ impl<'a> Source<'a> {
                     .iter()
                     .any(|p| p.matches(&name) == Match::Full)
         })?;
-        for (inner, e) in &scan.unreadable {
-            unreadable.push(format!("{}: {e}", root.join(rel).join(inner).display()));
-        }
+        let (scan, gaps) = scan.partial();
+        missed.extend(unreadable(&at, &gaps));
         Ok(scan
             .files
             .into_iter()
@@ -201,7 +207,7 @@ impl<'a> Source<'a> {
     fn pairs(
         &mut self,
         target: &Path,
-        ours: &DonorScan,
+        ours: &Listing,
         caches: bool,
         unreadable: &mut Vec<String>,
     ) -> Result<Vec<Twin>> {
@@ -298,7 +304,7 @@ fn one(repo: &Repo, source: &mut Source, tree: &Worktree, options: Options) -> R
         })?
     };
     quota::yield_to_foreground()?;
-    let (target, ours) = scan_index(repo, tree)?;
+    let (target, ours, mut missed) = scan_index(repo, tree)?;
     std::fs::create_dir_all(&state)?;
     // 同卷时在状态目录里探测，不触发目标目录的文件监听。
     let probe = if FileId::read(&state)?.dev == volume {
@@ -319,7 +325,6 @@ fn one(repo: &Repo, source: &mut Source, tree: &Worktree, options: Options) -> R
     let mut record = Record::default();
     let mut report = Report::default();
     let mut todo = Vec::new();
-    let mut missed = unreadable(&target, &ours);
     let pairs = source.pairs(root, &ours, options.caches, &mut missed)?;
     report.unreadable = missed;
     for m in pairs {

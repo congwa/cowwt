@@ -1,12 +1,13 @@
 //! 未收尾的事务与保留区。
 
+use crate::capture::source;
 use crate::evidence::{self, Rules, Verdict, Workspace};
+use crate::facts::Donor;
 use crate::fs::{canonical, unique_sibling};
-use crate::git::donor::Donor;
-use crate::git::tracked::{self, local_path};
+use crate::git::tracked::local_path;
 use crate::git::{Repo, Worktree};
 use crate::txn;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use cowwt_git_shim::lang::pick;
 use std::path::PathBuf;
 
@@ -25,7 +26,11 @@ pub fn silently_changed(repo: &Repo, tree: &Worktree) -> Result<Vec<PathBuf>> {
     })?;
     let git_dir = tree.git_dir().unwrap_or_else(|| repo.common_dir.clone());
     let state = repo.state_dir();
-    let scan = tracked::scan(&repo.git, &donor, repo.hash, None, &state)?;
+    let scan = source::list(&repo.git, &donor, repo.hash, None, &state)?;
+    // 少看一个目录就可能漏掉这样的文件，不能当作检查通过。
+    let scan = scan
+        .complete()
+        .map_err(|gap| anyhow!("{}", donor.root.join(gap.rel).display()).context(gap.why))?;
     let rules = Rules::read(
         repo.git.at(&tree.root),
         &repo.common_dir,

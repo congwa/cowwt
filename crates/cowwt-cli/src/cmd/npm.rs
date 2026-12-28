@@ -6,7 +6,7 @@
 use super::setup::bin_dir;
 use anyhow::{Context, Result};
 use cowwt_core::config::home;
-use cowwt_core::fs::{canonical, unique_sibling, write_atomic};
+use cowwt_core::fs::{canonical, copy_file, unique_sibling, write_atomic};
 use cowwt_core::git::cmd::capture_text;
 use cowwt_core::ui;
 use cowwt_git_shim::tr;
@@ -78,7 +78,7 @@ impl Source {
         let target = copy_path();
         std::fs::create_dir_all(bin_dir())?;
         place(&target, |tmp| {
-            std::fs::copy(&self.exe, tmp)?;
+            copy_file(&self.exe, tmp)?;
             // 包管理器可能还没写完文件，确认新程序能运行后再启用。
             let got = capture_text(Command::new(tmp).arg("--version")).map_err(io::Error::other)?;
             if got.split_whitespace().last() == Some(&self.version) {

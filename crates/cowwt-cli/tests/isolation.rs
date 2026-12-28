@@ -5,12 +5,8 @@ mod common;
 
 use common::*;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn log(out: &Output) -> String {
-    text(&out.stdout) + &text(&out.stderr)
-}
 
 fn rev(sb: &Sandbox, dir: &Path, name: &str) -> String {
     let out = sb.native(dir, &["rev-parse", "-q", "--verify", name]);
@@ -749,7 +745,7 @@ fn the_registration_of_another_worktree_is_never_claimed() {
             let gate = stop_while_registering(&sb, &repo, &wt);
             let run = spawn(&sb, &repo, &["worktree", "add", "-b", "first", "../wt"]);
             gate.wait();
-            std::fs::copy(other.join(".git"), wt.join(".git")).unwrap();
+            cowwt_core::fs::copy_file(&other.join(".git"), &wt.join(".git")).unwrap();
             if cancel {
                 interrupt(run.id());
             }
@@ -1091,7 +1087,7 @@ fn a_busy_main_index_does_not_cost_the_baseline_its_caches() {
         scope.spawn(|| {
             let fresh = repo.join(".git/index.fresh");
             while !stop.load(Ordering::Relaxed) {
-                std::fs::copy(&index, &fresh).unwrap();
+                cowwt_core::fs::copy_file(&index, &fresh).unwrap();
                 std::fs::rename(&fresh, &index).unwrap();
             }
         });

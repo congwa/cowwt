@@ -122,6 +122,24 @@ impl Sandbox {
 
     /// 启动命令，在名为 `point` 的暂停点停住后返回。`program` 为 `git` 时经过 shim。
     pub fn pause_at(&self, dir: &Path, program: &str, args: &[&str], point: &str) -> Paused {
+        self.pause_or_finish(dir, program, args, point)
+            .unwrap_or_else(|out| {
+                panic!(
+                    "没有经过 {point}:\n{}{}",
+                    text(&out.stdout),
+                    text(&out.stderr)
+                )
+            })
+    }
+
+    /// 与 [`Self::pause_at`] 相同；没有经过那里就结束时返回输出。
+    pub fn pause_or_finish(
+        &self,
+        dir: &Path,
+        program: &str,
+        args: &[&str],
+        point: &str,
+    ) -> Result<Paused, Output> {
         let points = tempfile::tempdir_in(&self.root).unwrap();
         std::fs::write(points.path().join(format!("{point}.hold")), "").unwrap();
         let exe = match program {
@@ -142,7 +160,7 @@ impl Sandbox {
             point: point.into(),
             points,
         }
-        .wait()
+        .wait_or_finish()
     }
 
     /// cowwt 在仓库里的状态目录。
@@ -223,23 +241,28 @@ impl Paused {
         self.points.path().join(format!("{}.hold", self.point))
     }
 
-    fn wait(mut self) -> Self {
+    fn wait_or_finish(mut self) -> Result<Self, Output> {
         let reached = self.points.path().join(format!("{}.reached", self.point));
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !reached.exists() {
             if self.child.try_wait().unwrap().is_some() {
-                let out = self.child.wait_with_output().unwrap();
-                panic!(
-                    "没有经过 {}:\n{}{}",
-                    self.point,
-                    text(&out.stdout),
-                    text(&out.stderr)
-                );
+                return Err(self.child.wait_with_output().unwrap());
             }
             assert!(std::time::Instant::now() < limit, "没有到达 {}", self.point);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        self
+        Ok(self)
+    }
+
+    fn wait(self) -> Self {
+        let point = self.point.clone();
+        self.wait_or_finish().unwrap_or_else(|out| {
+            panic!(
+                "没有经过 {point}:\n{}{}",
+                text(&out.stdout),
+                text(&out.stderr)
+            )
+        })
     }
 
     /// 继续执行，直到停在 `next`。
@@ -349,7 +372,7 @@ pub fn link(src: &Path, dst: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(src, dst).unwrap();
     #[cfg(windows)]
-    std::fs::copy(src, dst).map(drop).unwrap();
+    cowwt_core::fs::copy_file(src, dst).unwrap();
 }
 
 #[track_caller]
@@ -419,4 +442,162 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, (String, Vec<u8>)> {
     let mut out = BTreeMap::new();
     walk(root, root, &mut out);
     out
+}
+
+/// 把 `dir` 与其中全部内容的修改时间改到 `secs` 秒之前，相当于很久没有人动过。
+pub fn aged(dir: &Path, secs: u64) {
+    aged_to(
+        dir,
+        std::time::SystemTime::now() - std::time::Duration::from_secs(secs),
+    );
+}
+
+fn aged_to(at: &Path, time: std::time::SystemTime) {
+    let kind = at.symlink_metadata().unwrap().file_type();
+    if kind.is_dir() {
+        for entry in std::fs::read_dir(at).unwrap().flatten() {
+            aged_to(&entry.path(), time);
+        }
+    }
+    if !kind.is_symlink() {
+        cowwt_core::fs::set_mtime(at, time).unwrap();
+    }
+}
+
+pub fn modified(path: &Path) -> std::time::SystemTime {
+    let found = path.metadata().and_then(|m| m.modified());
+    found.unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// 已经装好、一段时间没有变过的缓存目录，`node_modules/from` 里写明是谁装的。
+pub fn cache(dir: &Path, name: &str, from: &str) {
+    install(dir, name, from);
+    aged(&dir.join(name), 60);
+}
+
+/// 刚刚重新装好的缓存目录。
+pub fn install(dir: &Path, name: &str, from: &str) {
+    let at = dir.join(name);
+    let _ = std::fs::remove_dir_all(&at);
+    write(&at.join("from"), from);
+    write(&at.join("dep/i.js"), from);
+}
+
+/// 新工作区里的缓存来自哪里，没有带来时为 `None`。
+pub fn from(dir: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(name).join("from")).ok()
+}
+
+/// 构建时读取的内容。
+const INPUTS: [&str; 3] = ["a.txt", "src/m0/f0.txt", "node_modules/dep/version"];
+const STAMP: &str = "stamp.txt";
+
+fn digest(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let content = std::fs::read(path).ok()?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    content.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// 在 `dir` 里执行一次构建：产物里写下所读取的每一项内容的摘要。
+pub fn build(dir: &Path, name: &str) {
+    let read = INPUTS.map(|rel| match digest(&dir.join(rel)) {
+        Some(found) => format!("{rel} {found:016x}\n"),
+        None => String::new(),
+    });
+    // 构建工具会重新建立输出目录，看得出这一项缓存变过。
+    let out = dir.join(name).join("out");
+    let _ = std::fs::remove_dir_all(&out);
+    write(&out.join(STAMP), &read.concat());
+}
+
+/// 产物与它读取过的内容对不上时，后者必须更晚，构建工具才会重新构建。
+#[track_caller]
+pub fn check_products(dir: &Path, what: &str) {
+    for name in [".next", "target", "node_modules"] {
+        let stamp = dir.join(name).join("out").join(STAMP);
+        let Ok(made) = std::fs::read_to_string(&stamp) else {
+            continue;
+        };
+        for line in made.lines() {
+            let (rel, seen) = line.split_once(' ').unwrap();
+            let input = dir.join(rel);
+            let Some(now) = digest(&input) else { continue };
+            assert!(
+                format!("{now:016x}") == seen || modified(&input) > modified(&stamp),
+                "{what}: {rel} 与 {name} 对不上，却没有更晚"
+            );
+        }
+    }
+}
+
+impl Sandbox {
+    /// 新建名为 `name` 的工作区与分支。
+    #[track_caller]
+    pub fn add(&self, repo: &Path, name: &str) -> PathBuf {
+        ok(&self.git(repo, &["worktree", "add", &format!("../{name}")]));
+        self.root.join(name)
+    }
+
+    /// 执行 `cowwt baseline <args>`，返回标准输出。
+    #[track_caller]
+    pub fn baseline(&self, repo: &Path, args: &[&str]) -> String {
+        let args = [&["baseline"], args].concat();
+        text(&ok(&self.cowwt(repo, &args)).stdout)
+    }
+
+    /// `baseline.json` 的内容。
+    pub fn record(&self, repo: &Path) -> Option<serde_json::Value> {
+        let data = std::fs::read(self.state(repo).join("baseline.json")).ok()?;
+        Some(serde_json::from_slice(&data).unwrap())
+    }
+
+    /// 热基线记下的各项缓存；没有热基线时为空。
+    pub fn kept(&self, repo: &Path) -> Vec<String> {
+        let record = self.record(repo);
+        let all = record.iter().flat_map(|r| r["caches"].as_array().unwrap());
+        all.map(|c| c["path"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// 热基线的目录。
+    pub fn kept_tree(&self, repo: &Path) -> Option<PathBuf> {
+        let name = self.record(repo)?["generation"].as_str()?.to_owned();
+        Some(self.state(repo).join("baseline").join(name).join("tree"))
+    }
+
+    /// 当前一代之外还留在磁盘上的各代，包括只剩 `.pin` 的。
+    pub fn old_generations(&self, repo: &Path) -> Vec<String> {
+        let current = self.record(repo);
+        let current = current.as_ref().and_then(|r| r["generation"].as_str());
+        let dir = std::fs::read_dir(self.state(repo).join("baseline"));
+        let names = dir.into_iter().flatten().flatten();
+        let names = names.map(|e| e.file_name().to_string_lossy().into_owned());
+        let is_old = |name: &String| {
+            let name = name.strip_suffix(".pin").unwrap_or(name);
+            Some(name) != current
+        };
+        names.filter(is_old).collect()
+    }
+}
+
+/// 名为 `name` 的登记里有几个移除标记。
+pub fn marks(repo: &Path, name: &str) -> usize {
+    let entries = std::fs::read_dir(repo.join(".git/worktrees").join(name));
+    let names = entries.into_iter().flatten().flatten();
+    let names = names.map(|e| e.file_name().to_string_lossy().into_owned());
+    names.filter(|n| n.starts_with("cowwt-removing.")).count()
+}
+
+/// 与主工作区内容相同、但没有共享的工作区。
+pub fn separate(sb: &Sandbox) -> (PathBuf, PathBuf) {
+    let repo = sb.repo("repo");
+    ok(&sb.native(&repo, &["worktree", "add", "-b", "w", "../wt"]));
+    settle();
+    (repo, sb.root.join("wt"))
+}
+
+pub fn log(out: &Output) -> String {
+    text(&out.stdout) + &text(&out.stderr)
 }

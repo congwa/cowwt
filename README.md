@@ -114,11 +114,12 @@ COWWT_BYPASS=1 git worktree add ../raw
 | --- | --- |
 | `git cow add -b feat/pay` | 创建工作区，可省略路径 |
 | `git cow add --strict …` / `--warm …` | 单次指定是否带入缓存 |
-| `git cow remove --warm <路径>` | 删除前把缓存移交给热基线 |
+| `git cow remove --warm <路径>` | 删除前把缓存移交给热基线；缺少缓存、更旧或与锁文件不一致时报错并保留工作区 |
 | `git cow add --verify …` | 克隆后再核对一次全部文件的内容 |
 | `git cow compact --all` | 让已有的工作区与主工作区共享相同内容 |
 | `git cow recover list` / `restore` / `drop` | 查看、放回或删除 cowwt 保留下来的文件 |
-| `git cow baseline refresh` / `status` / `clear` | 管理热基线 |
+| `git cow baseline refresh` / `status` / `clear` | 更新热基线 / 查看它与各工作区的差别 / 清除 |
+| `git cow baseline refresh --from <路径>` | 以指定的工作区为准更新热基线，缓存可能变少或变旧 |
 | `git cow stats` | 查看各工作区的占用与共享情况 |
 | `git cow doctor` | 检查环境，说明为什么没有走写时复制 |
 
@@ -133,6 +134,10 @@ COWWT_BYPASS=1 git worktree add ../raw
 ### 热基线
 
 热基线是 `.git/cowwt` 里的一份隐藏目录，只保存干净源码和预热好的缓存，不会出现在 `git worktree list` 中。删除一个已合并、缓存又有更新的工作区时，cowwt 会自动把它的缓存移交给基线，下一个工作区直接受益。
+
+热基线的缓存全部来自同一个工作区，更新时只会变好：不会少掉仍然有效的缓存，依赖先看与默认分支的锁文件是否一致，再看新旧。工作区缺少其中一项，或有一项更差时，就保留现有的热基线。`baseline refresh` 找不到更合适的工作区时，只让热基线的源码跟上默认分支，缓存不变。
+
+缓存一直没有更新时，用 `git cow baseline status` 查看各个工作区缺少什么、哪些更旧或与锁文件不一致。项目不再使用某项缓存，或想换成某个工作区的，用 `baseline refresh --from <路径>` 或 `baseline clear`。
 
 ## 配置
 
@@ -197,7 +202,7 @@ mise install
 cargo test --workspace --features cowwt-cli/checkpoints
 ```
 
-`checkpoints` 特性启用并发与崩溃测试需要的暂停点，不加它时这两组测试不会编译。
+`checkpoints` 特性启用并发、崩溃与操作序列测试需要的暂停点，不加它时这几组测试不会编译。操作序列测试（`--test model`）需要几分钟；失败时会输出最短的失败序列，设置 `COWWT_MODEL_REPLAY` 即可重放。
 
 设置 `COWWT_TEST_DIR` 可以让集成测试在指定的卷上运行，例如 Btrfs 或 Dev Drive。设计说明见 [docs/architecture.md](docs/architecture.md)，发布流程见 [docs/releasing.md](docs/releasing.md)。
 

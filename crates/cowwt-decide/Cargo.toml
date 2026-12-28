@@ -1,0 +1,9 @@
+[package]
+name = "cowwt-decide"
+description = "cowwt 的决定函数与协议判断：只有计算，不接触磁盘、进程与时钟"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

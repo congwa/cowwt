@@ -328,7 +328,7 @@ fn npm_package(dir: &Path, version: &str) -> std::path::PathBuf {
         &format!("{{\"version\":{version:?}}}"),
     );
     std::fs::create_dir_all(platform.join("bin")).unwrap();
-    std::fs::copy(EXE, platform.join("bin/cowwt")).unwrap();
+    cowwt_core::fs::copy_file(Path::new(EXE), &platform.join("bin/cowwt")).unwrap();
     let script = dir.join("node_modules/cowwt/bin/cowwt.js");
     write(&script, "");
     script

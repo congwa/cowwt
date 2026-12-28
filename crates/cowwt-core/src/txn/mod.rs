@@ -7,7 +7,6 @@
 mod active;
 mod install;
 mod journal;
-pub mod leaving;
 pub mod recovered;
 pub mod registration;
 
@@ -156,11 +155,17 @@ impl Txn {
         Ok(tree)
     }
 
-    /// 清空检出目录，从头再来。
-    pub fn reset_tree(&self) -> Result<()> {
+    /// 把检出目录收到暂存区里，换成第 `to` 份；第一次用到时是空的。
+    pub fn swap_tree(&self, from: usize, to: usize) -> Result<()> {
         let tree = tree_beside(&self.stage);
-        remove_any(&tree)?;
-        Ok(std::fs::create_dir(&tree)?)
+        let aside = |nth: usize| self.stage.join(format!("tree-{nth}"));
+        rename_new(&tree, &aside(from))?;
+        if exists(&aside(to))? {
+            rename_new(&aside(to), &tree)?;
+        } else {
+            std::fs::create_dir(&tree)?;
+        }
+        Ok(())
     }
 
     /// 目标已经完整，此后被终止也不需要提醒用户检查。
@@ -417,5 +422,9 @@ pub fn tidy(repo: &Repo) {
     for note in recover_abandoned(repo) {
         crate::ui::warn(&note);
     }
-    leaving::sweep(repo);
+    // 0.2.0 留下的标记。现在的标记在登记目录里，不需要清扫。
+    let old = repo.state_dir().join("leaving");
+    if old.exists() {
+        let _ = discard_state(repo, &old);
+    }
 }

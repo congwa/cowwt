@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/cowwt-core", "crates/cowwt-cli", "crates/cowwt-git-shim"]
+members = ["crates/cowwt-decide", "crates/cowwt-core", "crates/cowwt-cli", "crates/cowwt-git-shim"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -31,6 +31,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 cowwt-core = { path = "crates/cowwt-core" }
+cowwt-decide = { path = "crates/cowwt-decide" }
 cowwt-git-shim = { path = "crates/cowwt-git-shim" }
 
 [profile.release]
@@ -39,3 +40,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# 穷举测试与被测的函数都在这个 crate 里，不优化时要慢十几倍。
+[profile.dev.package.cowwt-decide]
+opt-level = 3

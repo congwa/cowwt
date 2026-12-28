@@ -1,8 +1,8 @@
 //! 跨进程配额，用 `~/.cowwt/run/` 下的文件锁实现。进程退出时系统自动释放，不会残留。
 
-use crate::lock::{is_held, FileLock};
+use crate::lock::{is_held, Attempt, FileLock, Patience, Share};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,8 +35,16 @@ pub fn slot() -> Option<Slot> {
         return Some(Slot(None));
     }
     (0..total())
-        .find_map(|i| FileLock::within(&dir.join(format!("slot-{i}.lock")), true, Duration::ZERO))
+        .find_map(|i| exclusive(&dir.join(format!("slot-{i}.lock"))))
         .map(|lock| Slot(Some(lock)))
+}
+
+/// 立即独占。打不开的只影响快慢，与被占用一样当作没有取得。
+fn exclusive(path: &Path) -> Option<FileLock> {
+    match FileLock::lock(path, Share::Exclusive, Patience::None) {
+        Attempt::Taken(lock) => Some(lock),
+        Attempt::Busy | Attempt::Unopenable(_) => None,
+    }
 }
 
 /// 主线程的名额。整个操作期间一直占着，否则串行的部分不会计入合计。
@@ -64,7 +72,7 @@ impl Seat {
         if self.slot.is_some() {
             self.wanted = None;
         } else if self.wanted.is_none() {
-            self.wanted = FileLock::within(&wanted_file(), true, Duration::ZERO);
+            self.wanted = exclusive(&wanted_file());
         }
     }
 }
@@ -115,7 +123,12 @@ impl Drop for Foreground {
 pub fn foreground() -> Foreground {
     // 后台检查时会极短暂地占用这把锁，因此要稍等片刻而不是试一次就放弃。
     let limit = Duration::from_millis(200);
-    let mark = FileLock::within(&run_dir().join("foreground.lock"), false, limit);
+    let path = run_dir().join("foreground.lock");
+    let mark = match FileLock::lock(&path, Share::Shared, Patience::UpTo(limit)) {
+        Attempt::Taken(lock) => Some(lock),
+        // 少了标记只是后台去重不会让路。
+        Attempt::Busy | Attempt::Unopenable(_) => None,
+    };
     sit();
     Foreground(mark)
 }
@@ -125,7 +138,10 @@ pub fn yield_to_foreground() -> Result<()> {
     let path = run_dir().join("foreground.lock");
     // 锁文件不存在说明还没有过前台操作。
     // 打不开标记文件（主目录只读、文件属于别的用户）不等于有前台操作，此时不等待。
-    while path.exists() && matches!(FileLock::attempt(&path, true), Ok(None)) {
+    while matches!(
+        FileLock::existing(&path, Share::Exclusive),
+        Some(Attempt::Busy)
+    ) {
         stand();
         crate::interrupt::check()?;
         std::thread::sleep(YIELD_POLL);
@@ -145,10 +161,10 @@ pub fn compact_turn(volume: u64, on_wait: impl FnOnce()) -> Result<Option<FileLo
     // 锁文件打不开（主目录只读、文件属于别的用户）时同样无从协调，不排队。
     let mut told = Some(on_wait);
     loop {
-        match FileLock::attempt(&path, true) {
-            Ok(Some(lock)) => return Ok(Some(lock)),
-            Ok(None) => {}
-            Err(_) => return Ok(None),
+        match FileLock::lock(&path, Share::Exclusive, Patience::None) {
+            Attempt::Taken(lock) => return Ok(Some(lock)),
+            Attempt::Busy => {}
+            Attempt::Unopenable(_) => return Ok(None),
         }
         if let Some(tell) = told.take() {
             tell();

@@ -10,27 +10,30 @@
 //!
 //! 登记之后不再写任何引用：用户可能已经在新工作区里提交，分支只能由 git 登记时改动一次。
 
-use super::fill::worktree_roots;
-use super::populate::{
-    install_caches, prepare_caches, register_repo, sources, CacheJob, CacheReport, Ready,
-};
+use super::fill::{bring, locals, release_unless_mounted, Existing};
+use super::gather::{gather, Maker};
 use super::rollback::{Placed, Rollback};
+use crate::capture::{collect, local, Copy, Order, Place};
+use crate::commit::worktree::{install_caches, CacheReport, Site};
+use crate::compose::{settle, write_index, Ready};
 use crate::config::{Config, Mode, Verify};
-use crate::evidence::Rules;
+use crate::facts::fit::Judge;
+use crate::facts::{Goal, Table};
 use crate::fs::{canonical, installs_exclusively, unique_sibling, Anchor, Stat};
 use crate::git::args::AddArgs;
 use crate::git::cmd::{capture, exit_code, speaks_english};
-use crate::git::donor::{self, checkout_config_in, Selected};
 use crate::git::filters::{Filters, Runner};
 use crate::git::index::Index;
-use crate::git::repo::{resolve_git_dir, REGISTRY_WAIT};
-use crate::git::tracked::{self, local_path, DonorScan, Target};
+use crate::git::repo::REGISTRY_WAIT;
+use crate::git::tracked::{self, local_path};
 use crate::git::{hooks, Git, Repo, Worktree};
+use crate::repos::register_repo;
 use crate::sched::{self, quota};
 use crate::txn::registration::{self, Registration};
 use crate::txn::{self, Txn};
 use crate::{checkpoint, interrupt, ui};
 use anyhow::{Context, Result};
+use cowwt_decide::Intent;
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
 use std::cell::{Cell, RefCell};
@@ -154,7 +157,6 @@ pub fn run(git: &Git, args: &[OsString], overrides: Overrides) -> Result<Outcome
         repo: &repo,
         cfg: &cfg,
         trees: &trees,
-        roots: worktree_roots(&trees),
         created: &created,
         quiet: parsed.quiet,
         mine: &mine,
@@ -397,8 +399,6 @@ struct Work<'a> {
     repo: &'a Repo,
     cfg: &'a Config,
     trees: &'a [Worktree],
-    /// 需要避开的其他工作区。
-    roots: Vec<PathBuf>,
     created: &'a Worktree,
     quiet: bool,
     mine: &'a Registration,
@@ -543,210 +543,147 @@ impl Work<'_> {
         self.announce();
         out.intact = self.intact() && self.mine.same_head(self.repo)?;
         if out.intact && self.txn.is_some() && self.cfg.mode == Mode::Warm {
-            let git_dir = self.mine.dir();
-            let mut selected = donor::select(
-                self.repo,
-                self.trees,
-                self.mine.commit(),
-                root,
-                self.cfg,
-                true,
-            );
-            let scan = selected.as_ref().and_then(|sel| {
-                let state = self.repo.state_dir();
-                tracked::scan_readable(&self.repo.git, &sel.donor, self.repo.hash, None, &state)
-                    .ok()
-            });
-            let caches = self.caches(
-                selected.as_ref().zip(scan.as_ref()),
-                root,
-                &git_dir.join("index"),
-            )?;
-            // 来源工作区里的内容已经克隆完，不让移除它的命令多等。
-            if let Some(sel) = &mut selected {
-                sel.finished_reading();
-            }
-            self.install_caches(caches, &mut out)?;
+            self.bring_caches(&mut out)?;
         }
         Ok(out)
     }
 
-    /// 备好缓存。它只是锦上添花，任何失败都不影响源码。
-    fn caches<'s>(
-        &'s self,
-        from: Option<(&Selected, &DonorScan)>,
-        present: &'s Path,
-        index: &Path,
-    ) -> Result<Option<(CacheJob<'s>, Vec<Ready>)>> {
-        let repo = self.repo;
-        let dst = &self.created.root;
-        let stage = self.txn.as_ref().context("transaction")?.stage();
-        let from = from.map(|(sel, scan)| (&sel.donor, scan.unknown()));
-        let here = repo.git.effective_cwd().ok();
-        let prepared = sources(repo, self.trees, self.cfg, dst, here.as_deref(), from).and_then(
-            |(dirs, local)| {
-                let job = CacheJob {
-                    repo,
-                    cfg: self.cfg,
-                    dst,
-                    present,
-                    worktrees: &self.roots,
-                    dirs,
-                    local,
-                    missed: Default::default(),
-                };
-                let ask = || repo.git.detached(self.mine.dir(), present, index);
-                let ready = prepare_caches(&job, stage, &ask)?;
-                Ok((job, ready))
-            },
-        );
-        match prepared {
-            Ok(found) => Ok(Some(found)),
-            Err(e) => {
-                interrupt::check()?;
-                ui::detail(&tr!(
-                    "未能带入缓存: {e:#}",
-                    "could not bring caches along: {e:#}"
-                ));
-                Ok(None)
+    /// 源码已经由 git 直接写在目标里，只带入缓存。它只是锦上添花，失败不影响源码。
+    fn bring_caches(&self, out: &mut Created) -> Result<()> {
+        let here = self.repo.git.effective_cwd().ok();
+        let existing = Existing {
+            repo: self.repo,
+            cfg: self.cfg,
+            trees: self.trees,
+            tree: self.created,
+            git_dir: self.mine.dir(),
+            stage: self.txn.as_ref().context("transaction")?.stage(),
+            here: here.as_deref(),
+        };
+        match bring(&existing) {
+            Ok(brought) => {
+                out.caches.local_root = brought.local_root;
+                self.install_caches(brought.ready, out)?;
+                drop(brought.table);
+                Ok(())
             }
+            Err(e) => no_caches(&e),
         }
     }
 
     /// 装入备好的缓存。是否被忽略以目标里此刻的规则文件为准。
-    fn install_caches(
-        &self,
-        caches: Option<(CacheJob<'_>, Vec<Ready>)>,
-        out: &mut Created,
-    ) -> Result<()> {
-        let Some((job, ready)) = caches.filter(|_| out.intact) else {
+    fn install_caches(&self, ready: Vec<Ready>, out: &mut Created) -> Result<()> {
+        if !out.intact {
             return Ok(());
-        };
+        }
         let git_dir = self.mine.dir();
         let index = git_dir.join("index");
-        let ask = || self.repo.git.detached(git_dir, job.dst, &index);
-        out.intact = install_caches(
-            &job,
-            ready,
+        let dst = &self.created.root;
+        let site = Site {
+            repo: self.repo,
+            cfg: self.cfg,
+            dst,
             git_dir,
-            &index,
-            &self.dir,
+            index: &index,
+            target: &self.dir,
             // 切换到别的提交之后，忽略规则也不再是核对过的那一份。
-            &|| self.intact() && self.mine.same_head(self.repo).is_ok_and(|same| same),
-            &ask,
-            &mut out.caches,
-        )?;
-        if out.intact {
-            mark_filled(git_dir);
-        }
+            intact: &|| self.intact() && self.mine.same_head(self.repo).is_ok_and(|same| same),
+            ask: &|| self.repo.git.detached(git_dir, dst, &index),
+        };
+        out.intact = install_caches(&site, ready, &mut out.caches)?;
         Ok(())
+    }
+
+    /// 在检出目录里执行 git，`index` 是它的索引。
+    fn plain(&self, tree: &Path, index: &Path) -> Command {
+        let mut git = self.repo.git.detached(self.mine.dir(), tree, index);
+        // 这些格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
+        for item in [
+            "core.splitIndex=false",
+            "core.untrackedCache=false",
+            "core.fsmonitor=false",
+        ] {
+            git.args(["-c", item]);
+        }
+        git
     }
 
     /// 在私有目录 `tree` 里准备好一切，再一次装入目标。
     fn staged(&mut self, tree: &Path) -> Result<Created> {
         let (repo, dst) = (self.repo, &self.created.root);
-        let txn = self.txn.as_mut().context("transaction")?;
-        let commit = self.created.head.as_deref().unwrap_or_default();
         let warm = self.cfg.mode == Mode::Warm;
-        let index = txn.stage().join("index");
-        let mut selected = donor::select(repo, self.trees, commit, dst, self.cfg, warm);
-        let mut scan = None;
-        if let Some(sel) = &selected {
-            match tracked::scan_readable(
-                &repo.git,
-                &sel.donor,
-                repo.hash,
-                Some(commit),
-                &repo.state_dir(),
-            ) {
-                Ok(s) => scan = Some(s),
-                Err(e) => fall_back(&e)?,
-            }
-        }
-        let mut adopted = 0;
-        let mut simple = false;
-        if let (Some(sel), Some(scan)) = (&selected, &mut scan) {
-            let rules = Rules::read(
-                repo.git.detached(self.mine.dir(), tree, &index),
-                &repo.common_dir,
-                dst,
-                &sel.donor.root,
-                scan.index(),
-            );
-            let placed = rules.and_then(|rules| {
-                simple = rules.is_simple();
-                let target = Target {
-                    tree,
-                    git_dir: self.mine.dir(),
-                    index: &index,
-                    scratch: txn.stage().join("attributes"),
-                    rules: &rules,
-                    verify_content: self.cfg.verify == Verify::Content,
-                };
-                place_source(repo, sel, scan, &target)
-            });
-            match placed {
-                Ok(n) => adopted = n,
-                Err(e) => {
-                    fall_back(&e)?;
-                    txn.reset_tree()?;
-                    txn::discard_staged(&index, Path::new(""))?;
+        let here = repo.git.effective_cwd().ok();
+        let txn = self.txn.as_ref().context("transaction")?;
+        std::fs::create_dir_all(repo.state_dir())?;
+        let goal = Goal {
+            commit: self.mine.commit(),
+            place: txn.stage(),
+            itself: Some(dst),
+            only: None,
+            rebuilding: false,
+            caches: warm,
+        };
+        let mut table = Table::observe(repo, self.cfg, self.trees, goal)?;
+        let mut stager = Stager {
+            work: self,
+            txn,
+            tree,
+            active: 0,
+            local_root: local::root(self.trees, self.cfg, dst, here.as_deref()).filter(|_| warm),
+        };
+        let gathered = gather(&mut table, Intent::Create, &mut stager).and_then(|(_, made)| {
+            Ok(match made {
+                Some(made) => {
+                    stager.activate(made.nth)?;
+                    let tree = made.copy.tree.as_ref();
+                    let counts = tree.map_or((0, 0), |t| (t.adopted, t.listing.total()));
+                    (made.part, counts, Some(made.copy.root))
                 }
-            }
-        }
-
-        // 名称若已归别人使用，其中的配置与 HEAD 就不再对应本次创建的工作区。
-        self.mine.ensure_ours()?;
-        // 过滤器里执行的 git 命令从这里找到新工作区，而不是外层的仓库。
-        std::fs::write(
-            tree.join(".git"),
-            format!("gitdir: {}\n", self.mine.dir().display()),
-        )?;
-        let plain = |tree: &Path| {
-            let mut git = repo.git.detached(self.mine.dir(), tree, &index);
-            // 这些格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
-            for item in [
-                "core.splitIndex=false",
-                "core.untrackedCache=false",
-                "core.fsmonitor=false",
-            ] {
-                git.args(["-c", item]);
-            }
-            git
-        };
-        let filters = if simple {
-            Filters::default()
-        } else {
-            Filters::read(plain(tree))?
-        };
-        let mut git = plain(tree);
-        filters.disable(&mut git)?;
+                None => {
+                    let mut part = stager.part(0)?;
+                    stager.write_rest(&mut table, None, &mut part)?;
+                    (part, (0, 0), None)
+                }
+            })
+        });
         let mut out = Created {
-            reset_code: self.check_out(git, &["--reset"])?,
-            adopted,
-            total: scan.as_ref().map_or(0, DonorScan::total),
-            source: selected.as_ref().map(|s| s.donor.root.clone()),
-            caches: CacheReport::default(),
+            reset_code: 0,
+            adopted: 0,
+            total: 0,
+            source: None,
+            caches: CacheReport {
+                local_root: stager.local_root,
+                ..CacheReport::default()
+            },
             intact: true,
         };
-        if out.reset_code != 0 {
-            return Ok(out);
-        }
-        interrupt::check()?;
-
-        let caches = if warm {
-            self.caches(selected.as_ref().zip(scan.as_ref()), tree, &index)?
-        } else {
-            None
+        let part = match gathered {
+            Ok((part, counts, source)) => {
+                (out.adopted, out.total) = counts;
+                out.source = source;
+                part
+            }
+            Err(e) => match e.downcast::<GitFailed>() {
+                Ok(GitFailed(code)) => {
+                    out.reset_code = code;
+                    return Ok(out);
+                }
+                Err(e) => return Err(e),
+            },
         };
-        // 来源工作区里的内容已经克隆完，不让移除它的命令多等。
-        if let Some(sel) = &mut selected {
-            sel.finished_reading();
-        }
+        interrupt::check()?;
+        let Part {
+            index,
+            filters,
+            ready,
+            parsed,
+            ..
+        } = part;
+        release_unless_mounted(&mut table, &ready);
 
         let mut data = std::fs::read(&index)?;
         // 解析不了的格式原样写入，git 会自行核对内容。
-        let mut known = match Index::parse(data.clone(), repo.hash) {
+        let mut known = match parsed.context("index")? {
             Ok(index) => Some(Placed {
                 before: tracked::Before::read(&index, tree, filters.ignores_ctime)?,
                 index,
@@ -758,7 +695,7 @@ impl Work<'_> {
         };
         let filtered = match &mut known {
             Some(p) if !filters.is_empty() => {
-                let found = filters.select(plain(tree), &p.index, tree)?;
+                let found = filters.select(self.plain(tree, &index), &p.index, tree)?;
                 if !found.is_empty() {
                     // 装入一部分之后仍可能要撤销，那时必须认得出别人的改动。
                     p.before = tracked::Before::exact(&p.index, tree)?;
@@ -814,7 +751,8 @@ impl Work<'_> {
         self.mark_usable()?;
         self.announce();
         out.intact = self.intact() && self.mine.same_head(repo)?;
-        self.install_caches(caches, &mut out)?;
+        self.install_caches(ready, &mut out)?;
+        drop(table);
         Ok(out)
     }
 }
@@ -857,45 +795,183 @@ impl Work<'_> {
     }
 }
 
-/// 把可信的源文件克隆进私有目录并写好索引，返回采纳的文件数。
-fn place_source(
-    repo: &Repo,
-    sel: &Selected,
-    scan: &mut DonorScan,
-    target: &Target,
-) -> Result<usize> {
-    // 这些情况下源文件不能代表目标应有的检出内容，仍可复用缓存，但源码交给 git。
-    let special = repo.git.overrides_checkout_config()
-        || sel.donor.has_private_checkout_config()
-        || checkout_config_in(&target.git_dir.join("config.worktree"))
-        || target.rules.needs_checkout();
-    if special {
-        return Ok(0);
+/// git 没有完成检出，附退出码。它已经自己说明了原因。
+#[derive(Debug)]
+struct GitFailed(i32);
+
+impl std::fmt::Display for GitFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(pick("git 没有完成检出", "git did not finish the checkout"))
     }
-    tracked::place(&repo.git, &repo.state_dir(), scan, &sel.donor.root, target)
 }
 
-fn fall_back(e: &anyhow::Error) -> Result<()> {
+impl std::error::Error for GitFailed {}
+
+/// 每份副本各自的内容。
+struct Part {
+    /// 只归它使用的暂存目录。
+    stage: PathBuf,
+    index: PathBuf,
+    filters: Filters,
+    ready: Vec<Ready>,
+    /// 源码全部写出之后的索引。
+    parsed: Option<Result<Index>>,
+}
+
+/// 在检出目录里采集与合成。检出目录与目标处在同一级，只有一个，所以两份副本轮流使用它。
+struct Stager<'w, 'a> {
+    work: &'w Work<'a>,
+    txn: &'w Txn,
+    tree: &'w Path,
+    /// 检出目录里现在是第几份副本。
+    active: usize,
+    local_root: Option<PathBuf>,
+}
+
+impl Stager<'_, '_> {
+    fn activate(&mut self, nth: usize) -> Result<()> {
+        if self.active != nth {
+            self.txn.swap_tree(self.active, nth)?;
+            self.active = nth;
+        }
+        Ok(())
+    }
+
+    fn part(&self, nth: usize) -> Result<Part> {
+        let stage = self.txn.stage().join(format!("copy-{nth}"));
+        std::fs::create_dir(&stage)?;
+        Ok(Part {
+            index: stage.join("index"),
+            stage,
+            filters: Filters::default(),
+            ready: Vec::new(),
+            parsed: None,
+        })
+    }
+
+    /// 由 git 写出其余文件，再备好缓存。返回没能备好的缓存。
+    fn write_rest(
+        &self,
+        table: &mut Table,
+        copy: Option<&mut Copy>,
+        part: &mut Part,
+    ) -> Result<Vec<String>> {
+        let (work, tree, index) = (self.work, self.tree, &part.index);
+        let (repo, mine) = (work.repo, work.mine);
+        // 名称若已归别人使用，其中的配置与 HEAD 就不再对应本次创建的工作区。
+        mine.ensure_ours()?;
+        if let Some(copy) = &copy {
+            write_index(copy, index)?;
+        }
+        // 过滤器里执行的 git 命令从这里找到新工作区，而不是外层的仓库。
+        let pointer = format!("gitdir: {}\n", mine.dir().display());
+        std::fs::write(tree.join(".git"), pointer)?;
+        let source = copy.as_ref().and_then(|c| c.tree.as_ref());
+        if !source.is_some_and(|t| t.simple) {
+            part.filters = Filters::read(work.plain(tree, index))?;
+        }
+        let mut git = work.plain(tree, index);
+        part.filters.disable(&mut git)?;
+        let code = work.check_out(git, &["--reset"])?;
+        if code != 0 {
+            return Err(GitFailed(code).into());
+        }
+        interrupt::check()?;
+        if copy.is_none() {
+            // 没有采集时不会经过采集里的这一处。
+            checkpoint::reach("add.caching");
+        }
+        let parsed = part
+            .parsed
+            .insert(Index::parse(std::fs::read(index)?, repo.hash));
+        if !table.wants_caches() {
+            return Ok(Vec::new());
+        }
+        let locals = locals(
+            repo,
+            work.cfg,
+            work.trees,
+            self.local_root.as_deref(),
+            copy.as_deref(),
+            &part.stage,
+            &work.created.root,
+        );
+        let names = |copy: &Copy| copy.caches.iter().map(|c| c.rel.clone()).collect();
+        let all: Vec<String> = copy.as_deref().map(names).unwrap_or_default();
+        let settled = match parsed {
+            Ok(parsed) => {
+                let judge = Judge {
+                    ask: &|| repo.git.detached(mine.dir(), tree, index),
+                    index: parsed,
+                    present: Some(tree),
+                    cfg: work.cfg,
+                };
+                settle(table, copy, locals, &judge)
+            }
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        };
+        match settled {
+            Ok(made) => {
+                part.ready = made.ready;
+                Ok(made.dropped)
+            }
+            Err(e) => {
+                no_caches(&e)?;
+                Ok(all)
+            }
+        }
+    }
+}
+
+impl Maker for Stager<'_, '_> {
+    type Part = Part;
+
+    fn capture(&mut self, table: &Table, source: usize, nth: usize) -> Result<(Copy, Part)> {
+        self.activate(nth)?;
+        let part = self.part(nth)?;
+        let (work, git) = (self.work, &self.work.repo.git);
+        let order = Order {
+            stage: &part.stage,
+            dst: &work.created.root,
+            place: Some(Place {
+                tree: self.tree,
+                git_dir: work.mine.dir(),
+                home: &work.created.root,
+                ask: &|| git.detached(work.mine.dir(), self.tree, &part.index),
+                verify_content: work.cfg.verify == Verify::Content,
+            }),
+            registered: None,
+        };
+        let copy = collect(table, source, &order)?;
+        Ok((copy, part))
+    }
+
+    /// 平常等合成时一并得到答案，不为此多启动 git；要重新决定时才提前问清楚。
+    fn judge(&mut self, table: &mut Table, short: bool) -> Result<()> {
+        if short {
+            table.resolve_fits()?;
+        }
+        Ok(())
+    }
+
+    fn compose(
+        &mut self,
+        table: &mut Table,
+        copy: &mut Copy,
+        part: &mut Part,
+        nth: usize,
+    ) -> Result<Vec<String>> {
+        self.activate(nth)?;
+        self.write_rest(table, Some(copy), part)
+    }
+}
+
+/// 没能带入缓存不影响源码。
+fn no_caches(e: &anyhow::Error) -> Result<()> {
     interrupt::check()?;
     ui::detail(&tr!(
-        "源码克隆未成功，改为正常检出: {e:#}",
-        "could not clone the source files, using a normal checkout: {e:#}"
+        "未能带入缓存: {e:#}",
+        "could not bring caches along: {e:#}"
     ));
     Ok(())
-}
-
-/// 缓存就位的时间标记，之后据此判断缓存是否又有更新。
-const FILLED_MARKER: &str = "cowwt-filled";
-
-/// `git_dir` 是工作区私有的 git 目录。
-pub fn mark_filled(git_dir: &Path) {
-    let _ = std::fs::write(git_dir.join(FILLED_MARKER), b"");
-}
-
-/// 缓存就位时间；没有经过 cowwt 的工作区退而使用其创建时间。
-pub fn filled_at(worktree: &Path) -> Option<std::time::SystemTime> {
-    let dir = resolve_git_dir(worktree)?;
-    [dir.join(FILLED_MARKER), worktree.join(".git")]
-        .iter()
-        .find_map(|p| p.metadata().ok()?.modified().ok())
 }
