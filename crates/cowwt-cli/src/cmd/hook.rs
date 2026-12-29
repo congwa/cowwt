@@ -284,12 +284,8 @@ fn claude_remove(path: &Path) -> Result<()> {
         .file_name()
         .map(|n| format!("refs/heads/worktree-{}", n.to_string_lossy()));
     if let Some(branch) = branch.filter(|b| Some(b) == own.as_ref()) {
-        let merged = repo.default_branches().iter().any(|(_, base)| {
-            succeeds(
-                repo.git_cmd()
-                    .args(["merge-base", "--is-ancestor", &branch, base]),
-            )
-        });
+        let mut all = repo.default_branches().iter();
+        let merged = all.any(|(_, base)| repo.is_ancestor(&branch, base));
         let short = branch.trim_start_matches("refs/heads/");
         if merged {
             succeeds(repo.git_cmd().args(["branch", "-q", "-D", "--", short]));

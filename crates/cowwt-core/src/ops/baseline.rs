@@ -11,7 +11,7 @@ use crate::facts::carried::Carried;
 use crate::facts::fit::Judge;
 use crate::facts::{Donor, Goal, Table};
 use crate::fs::{canonical, Anchor};
-use crate::git::cmd::capture;
+use crate::git::cmd::{capture, plain_index};
 use crate::git::index::Index;
 use crate::git::{Repo, Worktree};
 use crate::lock::{Attempt, FileLock, Patience, Share};
@@ -148,9 +148,8 @@ fn commit_for(repo: &Repo, trees: &[Worktree], from: Option<&Path>) -> Result<St
             .head
             .clone()
     };
-    repo.default_branches()
-        .last()
-        .map(|(_, commit)| commit.clone())
+    repo.default_commit()
+        .map(str::to_owned)
         .or_else(named)
         .or_else(|| repo.commit("HEAD"))
         .with_context(|| pick("仓库还没有任何提交", "the repository has no commits yet"))
@@ -365,6 +364,7 @@ impl Maker for Builder<'_> {
         let (tree, index) = (part.fresh.at.tree(), part.fresh.at.index());
         write_index(copy, &index)?;
         let mut checkout = git.detached(common, &tree, &index);
+        plain_index(&mut checkout);
         if let Some(source) = &copy.tree {
             checkout.arg("-c").arg(&source.attributes);
         }

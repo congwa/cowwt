@@ -7,6 +7,7 @@ use crate::fs::{
     self, bulk, clone_dir, clone_file, is_elsewhere, is_locked, unique_sibling, FileId, Gap, Kind,
     Scanned, Stat, Why,
 };
+use crate::git::cmd::plain_index;
 use crate::git::index::{HashKind, Index};
 use crate::git::tracked::{identities, local_path, Dir};
 use crate::git::Git;
@@ -250,14 +251,7 @@ fn converted(git: &Git, donor: &Donor, hash: HashKind, scratch: &Path) -> Result
         // 保留修改时间：git 靠它判断哪些条目可能在写入索引的同一时刻又被改动。
         fs::copy_file(&donor.index, &tmp)?;
         let mut cmd = donor.git(git, &tmp);
-        for item in [
-            "core.splitIndex=false",
-            "index.sparse=false",
-            "core.fsmonitor=false",
-            "core.untrackedCache=false",
-        ] {
-            cmd.args(["-c", item]);
-        }
+        plain_index(&mut cmd);
         cmd.args(["update-index", "-q", "--no-split-index", "--really-refresh"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

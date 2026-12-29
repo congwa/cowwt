@@ -26,6 +26,8 @@
 - 来源在新建途中被移除，或其中的缓存正在被改写时，换用另一个带着这些缓存的来源。
 - 锁文件打不开不再被当成有别的命令占用着。
 - 比较各个来源时，也算上深层子目录里的缓存。
+- 换了锁文件却没有重新安装依赖的工作区，运行过 vite 之类会写入 `node_modules` 的工具之后被移除，热基线里已升级的依赖不再退回旧版本。
+- 使用稀疏索引并配置了过滤器（例如 LFS）的仓库，新工作区照常带入依赖。
 
 **Behavior changes**
 
@@ -51,6 +53,8 @@
 - When the source is removed while a worktree is being created, or its caches are being rewritten, another source that has them is used.
 - A lock file that cannot be opened is no longer taken for one held by another command.
 - Caches in deeply nested directories now count when sources are compared.
+- Removing a worktree whose lock file changed without reinstalling, and where a tool that writes into `node_modules` such as vite was run afterwards, no longer takes upgraded dependencies in the warm baseline back to the old version.
+- In repositories with a sparse index and a filter such as LFS, new worktrees get their dependencies as usual.
 
 ## 0.2.0
 

@@ -21,7 +21,7 @@ use crate::facts::fit::Judge;
 use crate::facts::{Goal, Table};
 use crate::fs::{canonical, installs_exclusively, unique_sibling, Anchor, Stat};
 use crate::git::args::AddArgs;
-use crate::git::cmd::{capture, exit_code, speaks_english};
+use crate::git::cmd::{capture, exit_code, plain_index, speaks_english};
 use crate::git::filters::{Filters, Runner};
 use crate::git::index::Index;
 use crate::git::repo::REGISTRY_WAIT;
@@ -551,13 +551,19 @@ impl Work<'_> {
     /// 源码已经由 git 直接写在目标里，只带入缓存。它只是锦上添花，失败不影响源码。
     fn bring_caches(&self, out: &mut Created) -> Result<()> {
         let here = self.repo.git.effective_cwd().ok();
+        // 暂存区里可能还有加速未成功时留下的副本。
+        let stage = self.txn.as_ref().context("transaction")?.stage();
+        let stage = stage.join("fill");
+        if let Err(e) = std::fs::create_dir(&stage) {
+            return no_caches(&e.into());
+        }
         let existing = Existing {
             repo: self.repo,
             cfg: self.cfg,
             trees: self.trees,
             tree: self.created,
             git_dir: self.mine.dir(),
-            stage: self.txn.as_ref().context("transaction")?.stage(),
+            stage: &stage,
             here: here.as_deref(),
         };
         match bring(&existing) {
@@ -597,14 +603,7 @@ impl Work<'_> {
     /// 在检出目录里执行 git，`index` 是它的索引。
     fn plain(&self, tree: &Path, index: &Path) -> Command {
         let mut git = self.repo.git.detached(self.mine.dir(), tree, index);
-        // 这些格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
-        for item in [
-            "core.splitIndex=false",
-            "core.untrackedCache=false",
-            "core.fsmonitor=false",
-        ] {
-            git.args(["-c", item]);
-        }
+        plain_index(&mut git);
         git
     }
 

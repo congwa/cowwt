@@ -2,9 +2,8 @@
 
 use super::carried::{Carried, Filled};
 use super::locks::{LockFile, LockFiles};
-use super::times;
+use super::times::{self, Times};
 use crate::config::Config;
-use crate::fs::{bulk, Kind};
 use crate::git::index::HashKind;
 use crate::lock::is_held;
 use crate::pattern::{Match, Pattern};
@@ -14,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 这些名字的目录里是工具随时改写的临时内容，少了它们只是重新生成。
-pub(crate) const VOLATILE: [&str; 3] = [".cache", "cache", ".vite"];
+pub(crate) const VOLATILE: [&str; 5] = [".cache", "cache", ".vite", ".vite-temp", ".tmp"];
 /// 查找缓存时向下查看的目录层数，覆盖常见的 monorepo 布局。
 pub(super) const SEARCH_DEPTH: usize = 2;
 /// 最近这么久之内有过变化的，算正在变化。
@@ -56,13 +55,22 @@ pub(super) fn search(
         let mut below = Vec::new();
         for dir in &level {
             let at = root.join(dir);
-            let entries = bulk::read_dir(&at).unwrap_or_default();
+            // 每个工作区都要看，所以只读目录项，不读其中每个文件的属性。
+            let entries = std::fs::read_dir(&at).into_iter().flatten().flatten();
+            let entries = entries.map(|e| (e.file_name(), e.file_type().is_ok_and(|t| t.is_dir())));
+            let (mut dirs, mut is_nested) = (Vec::new(), false);
+            for (name, is_dir) in entries {
+                is_nested |= down > 0 && name == ".git";
+                if is_dir {
+                    dirs.push(name);
+                }
+            }
             // 子模块或嵌套的仓库，里面的内容不归这里管。
-            if down > 0 && entries.iter().any(|e| e.name == ".git") {
+            if is_nested {
                 continue;
             }
-            for entry in entries.iter().filter(|e| e.id.kind == Kind::Dir) {
-                let name = entry.name.to_string_lossy();
+            for entry in dirs {
+                let name = entry.to_string_lossy();
                 let rel = if dir.is_empty() {
                     name.clone().into_owned()
                 } else {
@@ -70,7 +78,7 @@ pub(super) fn search(
                 };
                 if wanted(&rel, cfg) {
                     found.insert(rel);
-                } else if !name.starts_with('.') && !avoid.contains(&at.join(&entry.name)) {
+                } else if !name.starts_with('.') && !avoid.contains(&at.join(&entry)) {
                     below.push(rel);
                 }
             }
@@ -129,32 +137,35 @@ pub(super) fn examine(
     if !state.is_carried() {
         return absent(state);
     }
-    match times::on_disk(&at, skip) {
-        Ok(newest) => describe(root, cache, newest, filled, locks, hash),
+    match times::on_disk(&at, filled.placed(cache), skip) {
+        Ok(times) => describe(root, cache, times, filled, locks, hash),
         Err(_) => absent(State::Absent),
     }
 }
 
-/// 已经知道目录最近一次变化在 `newest`，得出其余各项。
+/// 已经知道最近变化与安装的时间，得出其余各项。
 pub(crate) fn describe(
     root: &Path,
     cache: &str,
-    newest: Time,
+    times: Times,
     filled: &Filled,
     locks: &LockFiles,
     hash: HashKind,
 ) -> Detail {
-    let untouched = filled.untouched(cache, newest);
+    let untouched = filled.untouched(cache, times.changed);
     let own = untouched.is_none();
-    let (changed, locks) = match untouched {
-        Some(before) => (before.changed(), before.locks()),
+    let changed = untouched.map_or(times.changed, |before| before.changed());
+    // 只要没有重新安装过，装它的依据就没有变，即使别的工具改动过其中的内容。
+    let locks = match filled.untouched(cache, times.installed) {
+        Some(before) => before.locks(),
         None => {
             let current = locks.current(root, cache, hash);
-            let known = current.filter(|(_, at)| *at <= newest.saturating_add(LOCK_LAG));
-            (newest, known.map_or_else(Vec::new, |(files, _)| files))
+            let limit = times.installed.saturating_add(LOCK_LAG);
+            let known = current.filter(|(_, at)| *at <= limit);
+            known.map_or_else(Vec::new, |(files, _)| files)
         }
     };
-    let is_changing = (own && is_recent(newest)) || is_building(&root.join(cache));
+    let is_changing = (own && is_recent(times.changed)) || is_building(&root.join(cache));
     Detail {
         state: if is_changing {
             State::Changing
@@ -269,5 +280,29 @@ mod tests {
         assert_eq!(look(root, "node_modules").locks.len(), 1);
         aged(&root.join("package-lock.json"), 45);
         assert!(look(root, "node_modules").locks.is_empty());
+    }
+
+    /// 换了锁文件却没有重新安装，之后又有工具改动过 `node_modules`。
+    #[test]
+    fn other_tools_do_not_vouch_for_old_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let modules = root.join("node_modules");
+        for marker in [None, Some(".package-lock.json")] {
+            std::fs::create_dir_all(modules.join("x")).unwrap();
+            std::fs::create_dir_all(modules.join(".vite-temp")).unwrap();
+            std::fs::write(root.join("package-lock.json"), "2").unwrap();
+            aged(&modules.join("x"), 60);
+            aged(&root.join("package-lock.json"), 30);
+            if let Some(name) = marker {
+                std::fs::write(modules.join(name), "{}").unwrap();
+                aged(&modules.join(name), 60);
+                // 连包的目录也有工具写过。
+                aged(&modules.join("x"), 0);
+            }
+            assert!(look(root, "node_modules").locks.is_empty(), "{marker:?}");
+            aged(&root.join("package-lock.json"), 60);
+            assert_eq!(look(root, "node_modules").locks.len(), 1, "{marker:?}");
+        }
     }
 }

@@ -4,9 +4,12 @@ mod common;
 use common::*;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// 开发服务器隔多久写一次文件。来源只要有过一次变化就看得出来，写得再快只会拖慢别的用例。
+const WRITES_EVERY: Duration = Duration::from_millis(20);
 /// 新建经过的暂停点，依次是观察、列出、克隆缓存、确认。
 const CAPTURING: [&str; 4] = [
     "observed",
@@ -19,6 +22,13 @@ const CAPTURING: [&str; 4] = [
 fn sandbox() -> Option<Sandbox> {
     let sb = Sandbox::new();
     sb.supports_cow().then_some(sb)
+}
+
+/// 占用磁盘最多的几个用例轮流进行。它们同时运行时，慢机器上别的用例连着几十秒都到不了
+/// 暂停点，看起来像是卡住了。
+fn alone() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn quiet(out: &Output) {
@@ -127,6 +137,7 @@ fn a_cleared_baseline_makes_way_for_other_sources() {
 /// 采集期间来源被移除，热基线带着缓存：换用热基线，不会带入残缺的内容。
 #[test]
 fn the_source_disappears_while_it_is_captured() {
+    let _turn = alone();
     for point in CAPTURING {
         let Some(sb) = sandbox() else { return };
         let repo = repo_with_baseline(&sb);
@@ -207,6 +218,7 @@ fn two_sources_disappear_one_after_the_other() {
 /// 主工作区的开发服务器一直在写 `.next`。
 #[test]
 fn a_cache_that_is_being_written() {
+    let _turn = alone();
     // 热基线带着哪几项，以及写入从何时开始。
     for (kept, starts_late) in [
         (&[".next", "node_modules"][..], false),
@@ -234,7 +246,7 @@ fn a_cache_that_is_being_written() {
                     break;
                 }
                 write(&repo.join(format!(".next/server/{}.js", i % 50)), "x");
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(WRITES_EVERY);
             }
         };
         std::thread::scope(|scope| {
@@ -271,6 +283,7 @@ fn a_cache_that_is_being_written() {
 /// 来源在采集的任一时刻改了源码并完成构建：产物不比内容不同的源文件晚。
 #[test]
 fn a_build_that_finishes_during_the_capture() {
+    let _turn = alone();
     // 改动早在新建之前就已保存，或者在途中才保存。
     for saved_before in [true, false] {
         for (command, point) in [("add", CAPTURING), ("refresh", CAPTURING)]
@@ -729,6 +742,7 @@ fn git_killed_halfway_keeps_the_registration() {
 /// 同时移除多个已合并的工作区：谁也不排队，最后仍有一代完整的热基线。
 #[test]
 fn many_removals_at_once() {
+    let _turn = alone();
     let Some(sb) = sandbox() else { return };
     let repo = repo_with_baseline(&sb);
     let names: Vec<String> = (0..6).map(|i| format!("wt{i}")).collect();

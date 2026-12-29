@@ -6,7 +6,7 @@
 use super::fit::Judge;
 use crate::config::Config;
 use crate::fs::unique_sibling;
-use crate::git::cmd::{capture, pipe};
+use crate::git::cmd::{capture, pipe, plain_index};
 use crate::git::index::Index;
 use crate::git::Repo;
 use crate::txn;
@@ -41,16 +41,9 @@ pub(crate) fn fits_at_commit(
     std::fs::create_dir_all(&tree)?;
     let git = || {
         let mut cmd = repo.git.detached(&repo.common_dir, &tree, &file);
-        // 主工作区的稀疏规则不适用于这里；其余几种格式与具体的目录绑定，读不懂。
-        for item in [
-            "core.sparseCheckout=false",
-            "index.sparse=false",
-            "core.splitIndex=false",
-            "core.untrackedCache=false",
-            "core.fsmonitor=false",
-        ] {
-            cmd.args(["-c", item]);
-        }
+        // 主工作区的稀疏规则不适用于这里。
+        cmd.args(["-c", "core.sparseCheckout=false"]);
+        plain_index(&mut cmd);
         cmd
     };
     capture(git().args(["read-tree", commit]))?;

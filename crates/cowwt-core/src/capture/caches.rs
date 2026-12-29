@@ -105,8 +105,9 @@ impl From<'_> {
         let detail = match self.record {
             Some(record) => record(rel),
             None => {
-                let newest = times::in_scan(&scan, own.mtime);
-                describe(self.root, rel, newest, self.filled, self.locks, self.hash)
+                let times =
+                    times::in_scan(Path::new(rel), &scan, own.mtime, self.filled.placed(rel));
+                describe(self.root, rel, times, self.filled, self.locks, self.hash)
             }
         };
         let staged = self.stage.join(format!("cache-{nth}"));
@@ -135,16 +136,30 @@ impl From<'_> {
         let after = self.scan(&item.rel)?;
         if !same_tree(&item.scan, &after) {
             let roots = volatile_only(&item.scan, &after).ok_or(Cause::Unsteady)?;
-            for root in &roots {
-                txn::discard_staged(&item.at, root).map_err(|e| Cause::Failed(format!("{e:#}")))?;
-            }
-            item.scan.without(&roots);
+            remove(item, &roots)?;
         }
         // 构建可能在扫描之后才开始，此时的产物同样不完整。
         if is_building(&self.root.join(&item.rel)) {
             return Err(Cause::Building);
         }
         Ok(())
+    }
+
+    /// 源码早已写出，不早于登记的内容不能要。它们都在 [`VOLATILE`] 目录里时，与
+    /// [`Self::check`] 一样只从副本里去掉这些目录。
+    fn keep_older(&self, item: &mut Taken, registered: Time) -> Result<(), Cause> {
+        let files = item.scan.files.iter().zip(&item.scan.ids);
+        let new = files.filter(|(_, id)| !protocol::predates_checkout(id.mtime, registered));
+        let roots: Option<HashSet<PathBuf>> = new.map(|(rel, _)| volatile_root(rel)).collect();
+        let roots = roots.ok_or(Cause::AfterCheckout)?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        // 留在热基线里挂载的，不能改动。
+        if item.way == Way::Mount {
+            return Err(Cause::AfterCheckout);
+        }
+        remove(item, &roots)
     }
 
     /// 全部一起核对，返回没有通过的。
@@ -202,20 +217,31 @@ impl From<'_> {
             lost.extend(changed);
         }
         if let Some(registered) = self.registered {
-            let newest = |item: &Taken| item.scan.ids.iter().map(|id| id.mtime).max();
-            let (old, new): (Vec<Taken>, Vec<Taken>) = kept.into_iter().partition(|item| {
-                newest(item).is_none_or(|at| protocol::predates_checkout(at, registered))
-            });
-            kept = old;
-            for item in new {
-                if item.way != Way::Mount {
-                    let _ = txn::discard_staged(&item.at, Path::new(""));
+            let mut old = Vec::new();
+            for mut item in kept {
+                match self.keep_older(&mut item, registered) {
+                    Ok(()) => old.push(item),
+                    Err(cause) => {
+                        if item.way != Way::Mount {
+                            let _ = txn::discard_staged(&item.at, Path::new(""));
+                        }
+                        lost.push((item.rel, cause));
+                    }
                 }
-                lost.push((item.rel, Cause::AfterCheckout));
             }
+            kept = old;
         }
         Ok((kept, lost))
     }
+}
+
+/// 从副本里去掉 `roots` 这些目录。
+fn remove(item: &mut Taken, roots: &HashSet<PathBuf>) -> Result<(), Cause> {
+    for root in roots {
+        txn::discard_staged(&item.at, root).map_err(|e| Cause::Failed(format!("{e:#}")))?;
+    }
+    item.scan.without(roots);
+    Ok(())
 }
 
 /// 两次扫描的差别全部落在 [`VOLATILE`] 目录里时，返回这些目录。

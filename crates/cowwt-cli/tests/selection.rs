@@ -616,3 +616,223 @@ fn what_0_2_0_left_behind() {
     let next = sb.add(&repo, "next");
     assert_eq!(from(&next, DEPS).as_deref(), Some("main"));
 }
+
+/// npm 装完时改写的标记。
+const MARKER: &str = "node_modules/.package-lock.json";
+
+/// 换了锁文件却没有重新安装，之后只是运行过别的工具，它们在 `node_modules` 里写了东西：
+/// 不算重新装过，新工作区与热基线都不会拿到旧依赖。
+#[test]
+fn running_other_tools_is_not_installing() {
+    // 工具写在哪里，以及有没有包管理器的标记。没有标记时，看不出包的目录是谁写的。
+    let cases = [
+        ("node_modules/.vite-temp/x.mjs", false),
+        ("node_modules/.vite-temp/x.mjs", true),
+        ("node_modules/.prisma/client/x.js", false),
+        ("node_modules/dep/generated/x.js", true),
+    ];
+    std::thread::scope(|scope| {
+        for (written, has_marker) in cases {
+            scope.spawn(move || {
+                let Some(sb) = sandbox() else { return };
+                let what = format!("{written} {has_marker}");
+                let repo = node_repo(&sb);
+                if has_marker {
+                    write(&repo.join(MARKER), "{}");
+                    aged(&repo.join(DEPS), 600);
+                }
+                let (first, second) = (sb.add(&repo, "first"), sb.add(&repo, "second"));
+                upgrade(&first, "2");
+                if has_marker {
+                    write(&first.join(MARKER), "{}");
+                }
+                merge(&sb, &repo, &first);
+                assert!(switches(&sb, &repo, &first), "{what}");
+
+                // 主工作区只有新的锁文件。
+                assert_eq!(read(&repo.join(LOCK)), "2\n");
+                write(&repo.join(written), "x");
+                assert_eq!(deps(&sb, &repo), both("2"), "{what}");
+
+                // 另一个工作区合入了默认分支，也没有重新安装。
+                ok(&sb.native(&second, &["merge", "-q", "--no-edit", "main"]));
+                settle();
+                write(&second.join(written), "x");
+                assert!(!switches(&sb, &repo, &second), "{what}");
+                assert_eq!(deps(&sb, &repo), both("2"), "{what}");
+            });
+        }
+    });
+}
+
+/// 给仓库加上远端，并推送默认分支。
+fn publish(sb: &Sandbox, repo: &Path) {
+    ok(&sb.native(&sb.root, &["clone", "-q", "--bare", "repo", "origin.git"]));
+    ok(&sb.native(repo, &["remote", "add", "origin", "../origin.git"]));
+    ok(&sb.native(repo, &["fetch", "-q", "origin"]));
+    ok(&sb.native(repo, &["remote", "set-head", "origin", "main"]));
+}
+
+/// 升级依赖的分支合并到本地的默认分支，还没有推送：移除时照常移交新依赖。
+#[test]
+fn a_merge_that_is_not_pushed_yet_counts() {
+    // 远端是否也有本地没有的提交。
+    for is_apart in [false, true] {
+        let Some(sb) = sandbox() else { return };
+        let repo = node_repo(&sb);
+        publish(&sb, &repo);
+        sb.baseline(&repo, &["refresh"]);
+        let wt = sb.add(&repo, "wt");
+        upgrade(&wt, "2");
+        if is_apart {
+            let other = sb.root.join("other");
+            ok(&sb.native(&sb.root, &["clone", "-q", "origin.git", "other"]));
+            write(&other.join("theirs.txt"), "x");
+            sb.commit(&other, "theirs");
+            ok(&sb.native(&other, &["push", "-q"]));
+            ok(&sb.native(&repo, &["fetch", "-q"]));
+        }
+        merge(&sb, &repo, &wt);
+        // 两边各有新提交时分不清哪边算数，以远端为准。
+        assert_eq!(switches(&sb, &repo, &wt), !is_apart);
+        let expected = if is_apart { "1" } else { "2" };
+        let tree = sb.kept_tree(&repo).unwrap();
+        assert_eq!(from(&tree, DEPS).as_deref(), Some(expected));
+        if !is_apart {
+            sb.baseline(&repo, &["refresh"]);
+            assert_eq!(deps(&sb, &repo), both("2"));
+        }
+    }
+}
+
+/// 原生 git 检出之后才补上缓存。
+fn fill(sb: &Sandbox, repo: &Path, before: impl FnOnce()) -> PathBuf {
+    ok(&sb.native(repo, &["worktree", "add", "../filled"]));
+    let wt = sb.root.join("filled");
+    settle();
+    before();
+    ok(&sb.cowwt(&wt, &["hook", "cursor"]));
+    assert_eq!(sb.status(&wt), "");
+    wt
+}
+
+/// 检出期间开发服务器只改写了临时目录：去掉它们，其余照常带入。
+#[test]
+fn filling_only_leaves_out_what_tools_keep_rewriting() {
+    for (written, is_brought) in [
+        ("node_modules/.cache/c", true),
+        ("node_modules/dep/.vite-temp/c", true),
+        ("node_modules/dep/c", false),
+    ] {
+        let Some(sb) = sandbox() else { return };
+        let repo = sb.repo("repo");
+        cache(&repo, DEPS, "main");
+        let wt = fill(&sb, &repo, || write(&repo.join(written), "x"));
+        let expected = is_brought.then_some("main");
+        assert_eq!(from(&wt, DEPS).as_deref(), expected, "{written}");
+        assert_eq!(wt.join(DEPS).exists(), is_brought, "{written}");
+        assert!(!wt.join(written).parent().unwrap().join("c").exists());
+    }
+}
+
+/// 补缓存时第一个来源的缓存放不进来，换用第二个：单个文件仍然带入。
+#[test]
+fn filling_from_a_second_source_keeps_single_files() {
+    for is_link in [false, true] {
+        let Some(sb) = sandbox() else { return };
+        let repo = sb.repo("repo");
+        write(&repo.join(".gitignore"), "node_modules/*\n.env\n");
+        sb.commit(&repo, "ignore the contents only");
+        let wt = sb.add(&repo, "wt");
+        cache(&wt, DEPS, "worktree");
+        cache(&repo, DEPS, "main");
+        // 它让其中的内容不再被忽略。
+        write(&repo.join("node_modules/dep/.gitignore"), "!*\n");
+        write(&repo.join("node_modules/.gitignore"), "!*\n");
+        aged(&repo.join(DEPS), 30);
+        if is_link {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("a.txt", repo.join(".env")).unwrap();
+            #[cfg(not(unix))]
+            continue;
+        } else {
+            write(&repo.join(".env"), "K=1");
+        }
+        let filled = fill(&sb, &repo, || ());
+        let expected = if is_link { "alpha\n" } else { "K=1" };
+        assert_eq!(read(&filled.join(".env")), expected);
+        assert_eq!(from(&filled, DEPS).as_deref(), Some("worktree"));
+    }
+}
+
+/// 加速中途失败，改由 git 直接检出：缓存与单个文件照常带入。
+#[test]
+fn a_plain_checkout_after_a_failure_still_gets_caches() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    cache(&repo, DEPS, "main");
+    write(&repo.join(".env"), "K=1");
+    let args = ["worktree", "add", "../wt"];
+    let run = sb.pause_at(&repo, "git", &args, "capture.confirming");
+    // 占住索引要写入的位置，这一次加速就不会成功。
+    let stages = std::fs::read_dir(&sb.root).unwrap().flatten();
+    let mut copies = stages.map(|e| e.path().join("copy-0"));
+    let copy = copies.find(|at| at.is_dir()).unwrap();
+    std::fs::create_dir(copy.join("index")).unwrap();
+    // 目标由 git 直接检出，不再经过装入。
+    ok(&run.resume_avoiding("add.installing"));
+    let wt = sb.root.join("wt");
+    assert_eq!(from(&wt, DEPS).as_deref(), Some("main"));
+    assert_eq!(read(&wt.join(".env")), "K=1");
+    assert_eq!(sb.status(&wt), "");
+}
+
+/// 仓库使用拆分索引或稀疏索引时，热基线的更新、移交与新建都不受影响。
+#[test]
+fn other_index_formats() {
+    let split: &[&[&str]] = &[
+        &["config", "core.splitIndex", "true"],
+        &["update-index", "--split-index"],
+    ];
+    let sparse: &[&[&str]] = &[&[
+        "sparse-checkout",
+        "set",
+        "--cone",
+        "--sparse-index",
+        "src/m1",
+    ]];
+    let filter: &[&[&str]] = &[
+        &["config", "filter.up.smudge", "tr a-z A-Z"],
+        &["config", "filter.up.clean", "tr A-Z a-z"],
+    ];
+    let filtered = [sparse, filter].concat();
+    for steps in [split, sparse, &filtered[..]] {
+        let Some(sb) = sandbox() else { return };
+        let repo = sb.repo("repo");
+        write(&repo.join(".gitattributes"), "*.up filter=up\n");
+        write(&repo.join("src/m1/t.up"), "lower\n");
+        sb.commit(&repo, "attributes");
+        for step in steps {
+            ok(&sb.native(&repo, step));
+        }
+        settle();
+        cache(&repo, DEPS, "main");
+        write(&repo.join(".env"), "K=1");
+        sb.baseline(&repo, &["refresh"]);
+        assert_eq!(sb.kept(&repo), [DEPS], "{steps:?}");
+
+        let new = sb.add(&repo, "new");
+        assert_eq!(from(&new, DEPS).as_deref(), Some("main"), "{steps:?}");
+        assert_eq!(read(&new.join(".env")), "K=1", "{steps:?}");
+        ok(&sb.native(&repo, &["worktree", "add", "../plain"]));
+        let mut brought = snapshot(&new);
+        brought.retain(|rel, _| !rel.starts_with(DEPS) && rel != ".env");
+        assert_eq!(brought, snapshot(&sb.root.join("plain")), "{steps:?}");
+        assert_eq!(sb.status(&new), "", "{steps:?}");
+
+        install(&new, DEPS, "new");
+        assert!(switches(&sb, &repo, &new), "{steps:?}");
+        let tree = sb.kept_tree(&repo).unwrap();
+        assert_eq!(from(&tree, DEPS).as_deref(), Some("new"), "{steps:?}");
+    }
+}

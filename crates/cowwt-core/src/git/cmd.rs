@@ -141,6 +141,20 @@ impl Git {
     }
 }
 
+/// 让 `cmd` 写出完整的普通索引，[`Index::parse`](super::index::Index::parse) 才读得懂。
+/// 其余格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
+pub fn plain_index(cmd: &mut Command) -> &mut Command {
+    for item in [
+        "core.splitIndex=false",
+        "index.sparse=false",
+        "core.untrackedCache=false",
+        "core.fsmonitor=false",
+    ] {
+        cmd.args(["-c", item]);
+    }
+    cmd
+}
+
 /// 执行并返回 stdout；非零退出视为错误。
 pub fn capture(cmd: &mut Command) -> Result<Vec<u8>> {
     let out = run(cmd)?;

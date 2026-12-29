@@ -1,6 +1,6 @@
 //! 仓库与 worktree 的发现。
 
-use super::cmd::{capture, capture_text, Git};
+use super::cmd::{capture, capture_text, succeeds, Git};
 use super::index::HashKind;
 use crate::fs::canonical;
 use crate::lock::{Attempt, FileLock, Patience, Share};
@@ -200,6 +200,23 @@ impl Repo {
             });
             found.collect()
         })
+    }
+
+    /// 默认分支当前的提交。远端的优先；本地的已经包含它时用本地的，那是合并之后还没有
+    /// 推送。两边各有新提交时分不清哪边算数，仍用远端的。
+    pub fn default_commit(&self) -> Option<&str> {
+        let all = self.default_branches();
+        let (_, last) = all.last()?;
+        let ahead = all.iter().map(|(_, commit)| commit);
+        let mut ahead = ahead.filter(|commit| *commit != last);
+        let ahead = ahead.find(|commit| self.is_ancestor(last, commit));
+        Some(ahead.unwrap_or(last))
+    }
+
+    /// `commit` 已经包含在 `of` 里。
+    pub fn is_ancestor(&self, commit: &str, of: &str) -> bool {
+        let mut cmd = self.git_cmd();
+        succeeds(cmd.args(["merge-base", "--is-ancestor", commit, of]))
     }
 
     pub fn commit(&self, rev: &str) -> Option<String> {

@@ -248,7 +248,12 @@ impl Paused {
             if self.child.try_wait().unwrap().is_some() {
                 return Err(self.child.wait_with_output().unwrap());
             }
-            assert!(std::time::Instant::now() < limit, "没有到达 {}", self.point);
+            if std::time::Instant::now() >= limit {
+                // 不留下它继续占用机器。
+                self.child.kill().unwrap();
+                let out = self.child.wait_with_output().unwrap();
+                panic!("没有到达 {}:\n{}", self.point, log(&out));
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         Ok(self)
