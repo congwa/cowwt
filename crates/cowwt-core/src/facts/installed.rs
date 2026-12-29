@@ -485,23 +485,22 @@ pub(super) fn is_by_tool(modules: &Path, rel: &Path, time: Time, since: Time) ->
         return false;
     }
     let is_shelf = is_shelf(rel);
-    let is_old = |id: FileId| id.created != 0 && id.created <= limit;
+    let is_old = |id: FileId| id.born(&dir).is_some_and(|born| born <= limit);
     if !is_shelf && !FileId::read(&dir).is_ok_and(is_old) {
         return false;
     }
-    let is_then = |at: Time| at != 0 && time.abs_diff(at) <= JITTER.unsigned_abs();
+    let is_then = |at: Time| time.abs_diff(at) <= JITTER.unsigned_abs();
     let explains = |entry: &bulk::Found| {
         let (name, id) = (&entry.name, &entry.id);
         let is_hidden = || name.to_string_lossy().starts_with('.');
+        let is_new = || id.born(&dir.join(name)).is_some_and(is_then);
         match id.kind {
             // 删除一个目录里的内容也会改动它的 `ctime`，所以只看建立的时间。
-            Kind::Dir if is_shelf => {
-                is_then(id.created) && is_hidden() && !super::times::is_installed(name)
-            }
-            Kind::Dir => is_then(id.created) && name != MODULES,
-            Kind::Symlink => is_then(id.created) && !is_shelf,
+            Kind::Dir if is_shelf => is_hidden() && !super::times::is_installed(name) && is_new(),
+            Kind::Dir => name != MODULES && is_new(),
+            Kind::Symlink => !is_shelf && is_new(),
             // 先下载到别处再改名的，`ctime` 是改名的时刻。
-            _ => is_then(id.created) || is_then(id.ctime),
+            _ => is_then(id.ctime) || is_new(),
         }
     };
     bulk::read_dir(&dir).is_ok_and(|all| all.iter().any(explains))
@@ -725,7 +724,7 @@ mod tests {
         // 建立了别的工具的目录之后，根目录的时间只在那一刻说明不了什么。
         let it = pnpm(PNPM_LOCK);
         it.write("node_modules/.vite/x", "x");
-        if FileId::read(it.0.path()).unwrap().created != 0 {
+        if born(it.0.path()).is_some() {
             it.assert_good(MODULES);
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -749,16 +748,20 @@ mod tests {
         assert_eq!(places(true)[1], [own[1], "node_modules/d"]);
     }
 
+    fn born(path: &Path) -> Option<Time> {
+        let found = FileId::read(path).unwrap().born(path);
+        // 平时用的几种系统都查得到，除非文件系统不记录。
+        assert!(found.is_some() || cfg!(target_os = "linux"));
+        found
+    }
+
     /// 别的工具在包里写下自己的文件，不算改动过；包被换掉则算。
     #[test]
     fn what_tools_write_into_packages_is_not_a_change() {
         let it = pnpm(PNPM_LOCK);
         let modules = it.0.path().join(MODULES);
         let dep = modules.join("dep");
-        let born = FileId::read(&dep).unwrap().created;
-        if born == 0 {
-            return;
-        }
+        let Some(born) = born(&dep) else { return };
         std::thread::sleep(Duration::from_millis(50));
         let is_by_tool = |since| {
             let time = FileId::read(&dep).unwrap().mtime;
@@ -770,6 +773,10 @@ mod tests {
         assert!(!is_by_tool(born - 2 * JITTER));
         std::thread::sleep(Duration::from_millis(50));
         std::fs::remove_file(dep.join("i.js")).unwrap();
+        assert!(!is_by_tool(born));
+        // 删掉之后马上用同样的名字重新建立。
+        std::fs::remove_dir_all(&dep).unwrap();
+        it.write("node_modules/dep/i.js", "x");
         assert!(!is_by_tool(born));
     }
 

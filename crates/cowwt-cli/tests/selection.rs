@@ -719,8 +719,10 @@ fn filling_only_leaves_out_what_tools_keep_rewriting() {
     ] {
         let Some(sb) = sandbox() else { return };
         let repo = sb.repo("repo");
-        cache(&repo, DEPS, "main");
-        let wt = fill(&sb, &repo, || write(&repo.join(written), "x"));
+        // 不能把时间往回调：目录建立的时间调不了，会显得比装完还晚。
+        install(&repo, DEPS, "main");
+        settle();
+        let wt = fill(&sb, &repo, || touch(&repo.join(written), "x"));
         let expected = is_brought.then_some("main");
         assert_eq!(from(&wt, DEPS).as_deref(), expected, "{written}");
         assert_eq!(wt.join(DEPS).exists(), is_brought, "{written}");

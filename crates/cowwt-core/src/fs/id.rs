@@ -45,6 +45,21 @@ impl FileId {
         imp::of(file)
     }
 
+    /// `path` 的创建时间，`self` 是刚读到的它。Linux 上要另外查询，所以没有放进 `created`。
+    /// 查不到时为 `None`。
+    pub fn born(&self, path: &Path) -> Option<i64> {
+        if self.created != 0 {
+            return Some(self.created);
+        }
+        #[cfg(target_os = "linux")]
+        return born(path);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
     /// 把全部字段计入摘要。
     pub fn hash_into(&self, h: &mut xxhash_rust::xxh3::Xxh3) {
         let kind = match self.kind {
@@ -81,6 +96,30 @@ impl FileId {
             ..*self
         } == *other
     }
+}
+
+/// 直接调用 `statx`：标准库不是在每个目标上都提供创建时间。
+#[cfg(target_os = "linux")]
+fn born(path: &Path) -> Option<i64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: 全零是这个纯数据结构的有效取值。
+    let mut found: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` 以零结尾，`found` 在调用期间有效，大小与内核约定的相同。
+    let failed = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_BTIME,
+            &raw mut found,
+        )
+    };
+    // 文件系统不记录时，返回的 `stx_mask` 里没有这一位。
+    let is_known = failed == 0 && found.stx_mask & libc::STATX_BTIME != 0;
+    let at = found.stx_btime;
+    is_known.then(|| at.tv_sec * 1_000_000_000 + i64::from(at.tv_nsec))
 }
 
 #[cfg(unix)]
