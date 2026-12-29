@@ -13,12 +13,27 @@ use std::path::Path;
 pub(super) struct Parts {
     /// 常量与数据所在的位置，不含指令与调试信息。
     pub data: Vec<Range<u64>>,
+    /// 动态库与过程宏里供编译器读取的元数据，源文件的名字也在里面。
+    pub metadata: Vec<Range<u64>>,
+    /// 有 LLVM 位码：开启链接时优化后没有机器码，字符串不按字节存放，看不出用到了什么。
+    pub has_bitcode: bool,
     /// 运行时要加载的动态库与查找它们的目录。只在 macOS 的格式里收集。
     pub loads: Vec<Vec<u8>>,
     /// 动态库登记的自己的位置：链接它的程序会照着去加载。
     pub own_name: Option<Vec<u8>>,
     /// 供编译器加载的过程宏。没有程序会链接它，登记的位置不起作用。
     pub is_macro: bool,
+}
+
+impl Parts {
+    /// `name` 以这一段的名字开头。
+    fn section(&mut self, name: &[u8], at: Range<u64>) {
+        if name.starts_with(b".rustc\0") {
+            self.metadata.push(at);
+        } else {
+            self.data.push(at);
+        }
+    }
 }
 
 pub(super) struct Reader {
@@ -109,6 +124,10 @@ impl Reader {
                     None => Ok(()),
                 }
             }
+            [b'B', b'C', 0xc0, 0xde] | [0xde, 0xc0, 0x17, 0x0b] => {
+                out.has_bitcode = true;
+                Ok(())
+            }
             [0x64, 0x86, ..] | [0x64, 0xaa, ..] => self.coff(at.start, at.start, &head, out),
             _ => Ok(()),
         }
@@ -171,7 +190,8 @@ impl Reader {
                         continue;
                     }
                     let at = start + u64::from(u32_at(one, 48));
-                    out.data.push(at..at.saturating_add(u64_at(one, 40)));
+                    let at = at..at.saturating_add(u64_at(one, 40));
+                    out.section(one, at);
                 }
             } else if kind == OWN_NAME && size >= 12 {
                 out.own_name = text();
@@ -212,17 +232,19 @@ impl Reader {
     fn coff(&mut self, start: u64, header: u64, head: &[u8], out: &mut Parts) -> io::Result<()> {
         const INSTRUCTIONS: u32 = 0x20;
         const NO_CONTENT: u32 = 0x80;
+        /// 只给链接器看，不进入程序：静态库里的元数据与位码。
+        const NOT_LINKED: u32 = 0x200 | 0x800;
         let count = u64::from(u16_at(head, 2));
         let table = header + 20 + u64::from(u16_at(head, 16));
         for one in self.table(table, count * 40)?.as_chunks::<40>().0 {
             let flags = u32_at(one, 36);
             // 名字超过八个字符的只有调试信息。
             let is_debug = one.starts_with(b".debug") || one[0] == b'/';
-            if is_debug || flags & (INSTRUCTIONS | NO_CONTENT) != 0 {
+            if is_debug || flags & (INSTRUCTIONS | NO_CONTENT | NOT_LINKED) != 0 {
                 continue;
             }
             let at = start + u64::from(u32_at(one, 20));
-            out.data.push(at..at + u64::from(u32_at(one, 16)));
+            out.section(one, at..at + u64::from(u32_at(one, 16)));
         }
         Ok(())
     }
@@ -273,6 +295,44 @@ mod tests {
         assert!(!parts.data.is_empty() && !parts.is_macro);
         let mut found = parts.data.iter().map(|at| file.read(at).unwrap());
         assert!(found.any(|data| contains(&data, std::hint::black_box(MARK).as_bytes())));
+    }
+
+    /// Windows 的目标文件：元数据与位码各在一段里，链接时去掉。
+    #[test]
+    fn sections_that_are_not_linked_do_not_count() {
+        let sections: [(&[u8; 8], u32); 6] = [
+            (b".rdata\0\0", 0x4000_0040),
+            (b".rmeta\0\0", 0x0010_0800),
+            (b"/0\0\0\0\0\0\0", 0xc010_0800),
+            (b".debug$S", 0x4200_0040),
+            (b".text\0\0\0", 0x6000_0020),
+            (b".rustc\0\0", 0x4000_0040),
+        ];
+        let mut object = vec![0; 20];
+        object[..4].copy_from_slice(&[0x64, 0x86, sections.len() as u8, 0]);
+        for (i, (name, flags)) in sections.iter().enumerate() {
+            let mut head = [0; 40];
+            head[..8].copy_from_slice(*name);
+            head[16..20].copy_from_slice(&4_u32.to_le_bytes());
+            head[20..24].copy_from_slice(&(i as u32 * 4).to_le_bytes());
+            head[36..].copy_from_slice(&flags.to_le_bytes());
+            object.extend(head);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().join("x.o");
+        std::fs::write(&at, object).unwrap();
+        let parts = Reader::open(&at).unwrap().parts().unwrap();
+        let starts = |at: &[Range<u64>]| at.iter().map(|at| at.start).collect::<Vec<_>>();
+        assert_eq!(
+            (starts(&parts.data), starts(&parts.metadata)),
+            (vec![0], vec![20])
+        );
+        assert!(!parts.has_bitcode);
+        for magic in [*b"BC\xc0\xde", [0xde, 0xc0, 0x17, 0x0b]] {
+            std::fs::write(&at, [&magic[..], &[0; 80]].concat()).unwrap();
+            let parts = Reader::open(&at).unwrap().parts().unwrap();
+            assert!(parts.has_bitcode && parts.data.is_empty());
+        }
     }
 
     #[test]

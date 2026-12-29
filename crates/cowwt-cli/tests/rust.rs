@@ -84,11 +84,38 @@ fn paths_written_by_macros() {
     write(&new.join("data.txt"), "new ");
     let log = cargo(&new, &["build", "-v"]);
     assert!(
-        log.contains("Compiling lib") && log.contains("Fresh plain"),
+        log.contains("Compiling lib") && log.contains("Fresh plain") && log.contains("Fresh mac"),
         "{log}"
     );
     assert_eq!(run(&new), "new new new 1");
     assert_eq!(run(&repo), "old old old 1");
+}
+
+/// 开启链接时优化后，静态库里只有位码，看不出写进了什么。宏来自外部时自己不会重新编译。
+#[test]
+fn paths_in_optimized_builds() {
+    let Some(sb) = sandbox() else { return };
+    let body = "use proc_macro::*;\n#[proc_macro] pub fn here(_: TokenStream) -> TokenStream { format!(\"{:?}\", std::env::current_dir().unwrap().join(\"data.txt\")).parse().unwrap() }\n";
+    let on_its_own = "[lib]\nproc-macro=true\n[workspace]\n";
+    package(&sb.root, "mac", on_its_own, &[("src/lib.rs", body)]);
+    let repo = built(&sb, "\"lib\",\"app\"", |repo| {
+        let body = "#[inline(never)] pub fn plain() -> String { std::fs::read_to_string(mac::here!()).unwrap() }\n";
+        let on_mac = "[dependencies]\nmac={path=\"../../mac\"}\n";
+        package(repo, "lib", on_mac, &[("src/lib.rs", body)]);
+        let body = "fn main() { print!(\"{}\", lib::plain()); }\n";
+        let on_lib = "[dependencies]\nlib={path=\"../lib\"}\n";
+        package(repo, "app", on_lib, &[("src/main.rs", body)]);
+        let head = std::fs::read_to_string(repo.join("Cargo.toml")).unwrap();
+        let head = head + "[profile.dev]\nlto=\"thin\"\n";
+        write(&repo.join("Cargo.toml"), &head);
+        write(&repo.join("data.txt"), "old");
+    });
+    let new = sb.add(&repo, "new");
+    write(&new.join("data.txt"), "new");
+    let log = cargo(&new, &["build", "-v"]);
+    assert!(log.contains("Fresh mac"), "{log}");
+    assert_eq!(run(&new), "new");
+    assert_eq!(run(&repo), "old");
 }
 
 /// macOS 的动态库记着自己的完整位置，链接它的程序照着去加载。

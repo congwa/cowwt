@@ -15,6 +15,7 @@ use crate::sched::{self, Channel};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 pub struct CargoTarget;
@@ -225,10 +226,13 @@ fn baked(
                 Ok((file, parts))
             });
             parts.is_ok_and(|(mut file, parts)| {
-                parts.data.iter().any(|range| {
-                    let data = file.read(range).unwrap_or_default();
-                    keeps(&data, cache.mv, &inside, false)
-                })
+                let mut has = |ranges: &[Range<u64>], is_metadata| {
+                    ranges.iter().any(|range| {
+                        let data = file.read(range).unwrap_or_default();
+                        keeps(&data, cache.mv, &inside, is_metadata)
+                    })
+                };
+                parts.has_bitcode || has(&parts.data, false) || has(&parts.metadata, true)
             })
         };
         Ok(has.then_some((at, fingerprint)))
