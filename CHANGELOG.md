@@ -38,6 +38,11 @@
 - 登记锁或仓库名册一直被别的进程占着时，命令不再重复等待或无限等待。
 - 缓存里指到工作区外面的相对链接（例如 pnpm 的全局虚拟存储），在目录深度不同的新工作区里不再断开。
 - 一次安装建立的几个 `node_modules` 不再只带入其中一部分，子包不会静默换成另一个版本。
+- `.env` 之类的单个文件是指到工作区外面的相对链接时，在目录深度不同的新工作区里不再断开。
+- 新工作区里的 Rust 程序不再加载源工作区的动态库（macOS），也不再使用过程宏写进程序的源工作区路径；这样的单元会重新编译。
+- 构建脚本把文件生成在源码目录里、又被忽略时，新工作区会重新生成它们，不再编译失败。
+- 经过链接或以不同的大小写建立的 Python 虚拟环境，在新工作区激活后不再指向源工作区；scikit-build-core 的可编辑安装不再导入源工作区的代码，meson-python 的不再带入。
+- TypeScript 的增量记录放在 `node_modules` 里时，`tsc` 在新工作区里不再只报告成功却不生成文件。
 
 **Behavior changes**
 
@@ -75,6 +80,11 @@
 - When another process never releases the registration lock or the list of repositories, commands no longer wait for it repeatedly or forever.
 - Relative links in caches that leave the worktree, such as those into the global virtual store of pnpm, no longer break in a new worktree at another directory depth.
 - The several `node_modules` directories of one install are no longer brought along only in part, so packages of a workspace no longer silently resolve to another version.
+- A single file such as `.env` that is a relative link leading out of the worktree no longer breaks in a new worktree at another directory depth.
+- Rust programs in a new worktree no longer load dynamic libraries of the source worktree (macOS), nor use paths of the source worktree that a procedural macro wrote into them; such units are recompiled.
+- When a build script generates files next to the source code and they are ignored, a new worktree generates them again instead of failing to compile.
+- A Python virtual environment created through a link or typed in another case no longer points to the source worktree when activated in a new one. Editable installs by scikit-build-core no longer import code of the source worktree, and environments with editable installs by meson-python are left out.
+- When the incremental records of TypeScript are kept in `node_modules`, `tsc` in a new worktree no longer reports success without writing any files.
 
 ## 0.2.0
 

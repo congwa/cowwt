@@ -289,3 +289,163 @@ fn an_install_is_never_torn_apart() {
     sb.baseline(&repo, &["refresh"]);
     check(&sb.kept_tree(&repo).unwrap());
 }
+
+/// 单个文件是指到工作区外面的相对链接时，也仍指向原处。
+#[cfg(unix)]
+#[test]
+fn a_linked_config_file() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    touch(&repo.join(".worktreeinclude"), "local.json\n");
+    touch(&repo.join(".git/info/exclude"), "local.json\n");
+    touch(&repo.join("conf/dev.json"), "main");
+    sb.commit(&repo, "conf");
+    touch(&sb.root.join("secrets/env"), "K=1");
+    let _ = std::fs::remove_file(repo.join(".env"));
+    let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, repo.join(at)).unwrap();
+    link(Path::new("../secrets/env"), ".env");
+    link(&repo, "../lnk");
+    link(&sb.root.join("lnk/conf/dev.json"), "local.json");
+    let new = add_from(&sb, &repo, "far/a/b", "HEAD");
+    assert_eq!(read(&new.join(".env")), "K=1");
+    let local = std::fs::read_link(new.join("local.json")).unwrap();
+    assert_eq!(local, new.join("conf/dev.json"));
+}
+
+/// 经过链接，或大小写不同的写法建立的环境：不能继续指向源工作区。
+#[cfg(unix)]
+#[test]
+fn environments_made_through_another_spelling() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("my repo");
+    write(&repo.join("pkg/i.js"), "1");
+    write(&repo.join(LOCK), "1\n");
+    sb.commit(&repo, "pkg");
+    std::os::unix::fs::symlink(&repo, sb.root.join("lnk")).unwrap();
+    let mut spelled = vec![sb.root.join("lnk")];
+    // 不区分大小写的卷。
+    spelled.extend(Some(sb.root.join("MY Repo")).filter(|at| at.exists()));
+    for (i, at) in spelled.iter().enumerate() {
+        let at = at.to_str().unwrap();
+        let text = |at: &str| {
+            [
+                (
+                    "pyvenv.cfg",
+                    format!("home = /usr/bin\ncommand = /usr/bin/python3 -m venv {at}/.venv\n"),
+                ),
+                (
+                    "bin/activate",
+                    format!("VIRTUAL_ENV=\"{at}/.venv\"\nexport VIRTUAL_ENV\n"),
+                ),
+                ("bin/tool", format!("#!{at}/.venv/bin/python3 -E\n")),
+                ("lib/python3/site-packages/x.pth", format!("{at}/pkg\n")),
+            ]
+        };
+        for (path, content) in text(at) {
+            touch(&repo.join(".venv").join(path), &content);
+        }
+        let _ = std::fs::remove_dir_all(repo.join(DEPS));
+        std::fs::create_dir_all(repo.join(DEPS)).unwrap();
+        std::os::unix::fs::symlink(format!("{at}/pkg"), repo.join("node_modules/pkg")).unwrap();
+        finish_install(&repo.join(DEPS));
+        for dir in [DEPS, ".venv"] {
+            aged(&repo.join(dir), 60);
+        }
+        let new = add_from(&sb, &repo, &format!("new{i}"), "HEAD");
+        for (path, content) in text(new.to_str().unwrap()) {
+            assert_eq!(read(&new.join(".venv").join(path)), content, "{at} {path}");
+        }
+        let link = std::fs::read_link(new.join("node_modules/pkg")).unwrap();
+        assert_eq!(link, new.join("pkg"), "{at}");
+    }
+}
+
+/// 可编辑安装的加载代码跟着到新工作区；要用到没有带过来的编译结果的，整个环境都不带。
+#[test]
+fn editable_python_packages() {
+    // 每次只有主工作区一个来源。
+    for (extra, is_brought) in [
+        (None, true),
+        (Some("p.so"), false),
+        (
+            Some(".venv/lib/python3/site-packages/_p_editable_loader.py"),
+            false,
+        ),
+    ] {
+        let Some(sb) = sandbox() else { return };
+        let repo = sb.repo("repo");
+        let site = Path::new(".venv/lib/python3/site-packages");
+        touch(&repo.join(".git/info/exclude"), "*.so\n");
+        touch(&repo.join(".venv/pyvenv.cfg"), "home = /usr/bin\n");
+        let origin = "{\"url\": \"file:///x\", \"dir_info\": {\"editable\": true}}";
+        let info = site.join("p-1.dist-info/direct_url.json");
+        touch(&repo.join(info), origin);
+        let loaders = [
+            "_editable_skbc_p.py",
+            "__editable___p_finder.py",
+            "_editable_impl_p.py",
+        ];
+        let text = |root: &Path| format!("ROOT = r'{}'\n", root.display());
+        for name in loaders {
+            touch(&repo.join(site).join(name), &text(&repo));
+        }
+        if let Some(extra) = extra {
+            touch(&repo.join(extra), "x");
+        }
+        aged(&repo.join(".venv"), 60);
+        let new = add_from(&sb, &repo, "new", "HEAD");
+        assert_eq!(new.join(".venv").exists(), is_brought, "{extra:?}");
+        for name in loaders.iter().filter(|_| is_brought) {
+            assert_eq!(read(&new.join(site).join(name)), text(&new), "{name}");
+        }
+    }
+}
+
+/// 激活后会用到别的环境的，例如整个项目移动过：不带。
+#[cfg(unix)]
+#[test]
+fn environments_that_belong_elsewhere() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    touch(&repo.join(".venv/pyvenv.cfg"), "home = /usr/bin\n");
+    let activate = repo.join(".venv/bin/activate");
+    let other = sb.root.join("other/.venv");
+    touch(&other.join("x"), "x");
+    touch(
+        &activate,
+        &format!("export VIRTUAL_ENV='{}'\n", other.display()),
+    );
+    aged(&repo.join(".venv"), 60);
+    assert!(!add_from(&sb, &repo, "other-env", "HEAD")
+        .join(".venv")
+        .exists());
+    // 自己推算位置的可以带。
+    touch(&activate, "VIRTUAL_ENV=\"$(dirname \"$0\")/..\"\n");
+    aged(&repo.join(".venv"), 60);
+    assert!(add_from(&sb, &repo, "relative", "HEAD")
+        .join(".venv")
+        .exists());
+}
+
+/// TypeScript 的增量记录说输出已经写好，而输出没有带过来。
+#[test]
+fn records_of_type_checks() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    write(&repo.join(LOCK), "1\n");
+    sb.commit(&repo, "deps");
+    install(&repo, DEPS, "main");
+    for name in [
+        ".tmp/app.tsbuildinfo",
+        ".cache/other.json",
+        "lib/lib.tsbuildinfo",
+    ] {
+        touch(&repo.join(DEPS).join(name), "{}");
+    }
+    finish_install(&repo.join(DEPS));
+    aged(&repo.join(DEPS), 60);
+    let new = add_from(&sb, &repo, "new", "HEAD").join(DEPS);
+    assert!(!new.join(".tmp/app.tsbuildinfo").exists());
+    assert!(new.join(".cache/other.json").exists() && new.join("lib/lib.tsbuildinfo").exists());
+    assert!(repo.join(DEPS).join(".tmp/app.tsbuildinfo").exists());
+}

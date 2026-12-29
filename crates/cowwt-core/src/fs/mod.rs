@@ -40,6 +40,13 @@ pub use imp::share_range;
 pub use anchor::Anchor;
 pub use extent::{extents, first_extent};
 pub use id::FileId;
+#[cfg(target_os = "macos")]
+pub use imp::slow_mounts;
+/// 访问时可能要等很久的挂载点；只在 macOS 上查询。
+#[cfg(not(target_os = "macos"))]
+pub fn slow_mounts() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
 pub use rename::installs_exclusively;
 pub use rename::rename_new;
 #[cfg(target_os = "macos")]

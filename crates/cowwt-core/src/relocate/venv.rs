@@ -2,6 +2,7 @@
 
 use super::{Cache, Move, Relocator};
 use crate::config::Relocate;
+use crate::fs::TreeScan;
 use anyhow::Result;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -19,23 +20,27 @@ impl Relocator for PythonVenv {
         cfg.python_venv
     }
 
-    fn run(&self, cache: &Cache) -> Result<usize> {
-        let roots: Vec<PathBuf> = cache
-            .scan
-            .files
-            .iter()
-            .filter(|p| p.file_name() == Some(OsStr::new(MARKER)))
-            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
-            .collect();
-        let mut changed = 0;
-        for root in roots {
+    fn tells<'a>(&self, cache: &Cache<'a>) -> Vec<&'a PathBuf> {
+        let mut out = Vec::new();
+        for root in roots(cache.scan) {
             for rel in &cache.scan.files {
-                let Ok(inner) = rel.strip_prefix(&root) else {
+                let inner = rel.strip_prefix(root);
+                if inner.is_ok_and(|inner| in_scripts(inner) || records_paths(inner)) {
+                    out.push(rel);
+                }
+            }
+        }
+        out
+    }
+
+    fn run(&self, cache: &Cache) -> Result<usize> {
+        let mut changed = 0;
+        for root in roots(cache.scan) {
+            for rel in &cache.scan.files {
+                let Ok(inner) = rel.strip_prefix(root) else {
                     continue;
                 };
-                let in_scripts = inner
-                    .parent()
-                    .is_some_and(|p| SCRIPT_DIRS.iter().any(|d| p == Path::new(d)));
+                let in_scripts = in_scripts(inner);
                 let done = if in_scripts && inner.extension() == Some(OsStr::new("exe")) {
                     relocate_launcher(cache, rel)?
                 } else if in_scripts {
@@ -52,6 +57,20 @@ impl Relocator for PythonVenv {
     }
 }
 
+/// 各个虚拟环境所在的目录。
+fn roots(scan: &TreeScan) -> impl Iterator<Item = &Path> {
+    let marks = scan.files.iter();
+    marks
+        .filter(|p| p.file_name() == Some(OsStr::new(MARKER)))
+        .map(|p| p.parent().unwrap_or(Path::new("")))
+}
+
+fn in_scripts(inner: &Path) -> bool {
+    inner
+        .parent()
+        .is_some_and(|p| SCRIPT_DIRS.iter().any(|d| p == Path::new(d)))
+}
+
 /// 虚拟环境里除脚本以外会保存绝对路径的文件。
 fn records_paths(rel: &Path) -> bool {
     let Some(name) = rel.file_name().and_then(OsStr::to_str) else {
@@ -63,8 +82,9 @@ fn records_paths(rel: &Path) -> bool {
         || name == "RECORD"
         || name.ends_with(".pth")
         || name.ends_with(".egg-link")
-        || (name.starts_with("__editable__") && name.ends_with(".py"))
-        || (name.starts_with("_editable_impl") && name.ends_with(".py"))
+        // 可编辑安装的加载代码，各个构建工具起的名字不同，例如 `__editable___x_finder.py`、
+        // `_editable_impl_x.py`、`_editable_skbc_x.py`。
+        || (name.contains("editable") && name.ends_with(".py"))
 }
 
 fn relocate_script(cache: &Cache, rel: &Path) -> Result<bool> {

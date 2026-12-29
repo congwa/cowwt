@@ -115,8 +115,9 @@ fn one(cfg: &Config, root: &Path, rel: &Path, staged: &Path, dst: &Path) -> Resu
             }
             Kind::Symlink => {
                 let target = std::fs::read_link(&src)?;
-                let mv = Move::new(root, dst);
-                fs::make_link(&src, &mv.retarget(&target).unwrap_or(target), staged)?;
+                let mut mv = Move::new(root, dst);
+                mv.learn([target.as_os_str().as_encoded_bytes()]);
+                fs::make_link(&src, &mv.relink(rel, &target).unwrap_or(target), staged)?;
             }
             _ => return Ok(false),
         }

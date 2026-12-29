@@ -2,9 +2,13 @@
 //!
 //! 不处理会造成两类问题：工具在新目录里找不到自己，或者更糟——悄悄读写源目录。
 
+#[cfg(unix)]
+mod aliases;
+mod binary;
 mod cargo_target;
 mod next_build;
 mod node_modules;
+mod type_checks;
 mod venv;
 
 use crate::config::Relocate;
@@ -24,6 +28,11 @@ pub struct Move {
     from: Vec<PathBuf>,
     to: PathBuf,
     pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// 根目录所在的设备与编号，用来辨认它的其他写法。
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+    /// 源工作区里还有别的不受跟踪的内容，它们没有一起搬。
+    pub leaves_behind: bool,
 }
 
 impl Move {
@@ -43,33 +52,106 @@ impl Move {
             }
         }
         let root = roots[0].clone();
-        // 较长的写法先匹配。
-        roots.sort_by_key(|r| std::cmp::Reverse(r.as_os_str().len()));
-        let mut pairs = Vec::new();
-        for root in &roots {
-            for (old, new) in spellings(root).into_iter().zip(spellings(&to)) {
-                pairs.push((old.into_bytes(), new.into_bytes()));
+        let mut out = Self {
+            #[cfg(unix)]
+            id: root.metadata().ok().map(|meta| {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            }),
+            root,
+            from: Vec::new(),
+            to,
+            pairs: Vec::new(),
+            leaves_behind: false,
+        };
+        out.recognize(roots);
+        out
+    }
+
+    /// 源工作区还可以写成 `more`。
+    fn recognize(&mut self, more: Vec<PathBuf>) {
+        for root in more {
+            if !self.from.contains(&root) {
+                self.from.push(root);
             }
         }
-        pairs.dedup();
-        Self {
-            root,
-            from: roots,
-            to,
-            pairs,
+        // 较长的写法先匹配。
+        self.from
+            .sort_by_key(|r| std::cmp::Reverse(r.as_os_str().len()));
+        self.pairs.clear();
+        for root in &self.from {
+            for (old, new) in spellings(root).into_iter().zip(spellings(&self.to)) {
+                self.pairs.push((old.into_bytes(), new.into_bytes()));
+            }
         }
+        self.pairs.dedup();
+    }
+
+    /// 从工具写下的文本里找出源工作区的其他写法，见 [`aliases`]。
+    pub fn learn<T: AsRef<[u8]>>(&mut self, texts: impl IntoIterator<Item = T>) {
+        #[cfg(unix)]
+        if let Some(id) = self.id {
+            let mut finder = aliases::Finder::new(id);
+            let found = texts.into_iter().flat_map(|t| finder.search(t.as_ref()));
+            let found = found.collect();
+            self.recognize(found);
+        }
+        #[cfg(not(unix))]
+        let _ = texts;
+    }
+
+    /// 从一项缓存里学，见 [`Self::learn`]。要趁源工作区还在原处。
+    pub fn learn_from(&mut self, rel: &Path, at: &Path, scan: &TreeScan, cfg: &Relocate) {
+        if cfg!(windows) {
+            return;
+        }
+        let mv = self.clone();
+        let cache = Cache {
+            rel,
+            at,
+            scan,
+            mv: &mv,
+        };
+        let links = scan.links.iter().filter(|(_, to)| to.is_absolute());
+        let links = links.map(|(_, to)| to.to_string_lossy().into_owned().into_bytes());
+        let rules = RELOCATORS.iter().filter(|r| r.enabled(cfg));
+        let files = rules.flat_map(|rule| rule.tells(&cache));
+        self.learn(links.chain(files.filter_map(|file| cache.text(file))));
     }
 
     /// 替换文本中所有完整出现的源路径；没有变化时返回 `None`。
     pub fn rewrite(&self, text: &[u8]) -> Option<Vec<u8>> {
-        let mut out: Option<Vec<u8>> = None;
-        for (old, new) in &self.pairs {
-            let current = out.as_deref().unwrap_or(text);
-            if let Some(next) = replace_path(current, old, new) {
-                out = Some(next);
+        // 一次扫描完成：新路径里可能又含有某种旧写法，不能对着改过的内容再改一遍。
+        let mut next: Vec<Option<usize>> = Vec::new();
+        for (old, _) in &self.pairs {
+            next.push(find_path(text, old, 0));
+        }
+        let mut out = Vec::new();
+        let mut copied = 0;
+        loop {
+            // 同一处有几种写法匹配时，排在前面的更长。
+            let first = next
+                .iter()
+                .enumerate()
+                .filter_map(|(i, at)| Some((*at.as_ref()?, i)));
+            let Some((at, i)) = first.min() else {
+                break;
+            };
+            let (old, new) = &self.pairs[i];
+            out.extend_from_slice(&text[copied..at]);
+            out.extend_from_slice(new);
+            copied = at + old.len();
+            for (at, (old, _)) in next.iter_mut().zip(&self.pairs) {
+                if at.is_some_and(|at| at < copied) {
+                    *at = find_path(text, old, copied);
+                }
             }
         }
-        out
+        if copied == 0 {
+            return None;
+        }
+        out.extend_from_slice(&text[copied..]);
+        Some(out)
     }
 
     pub fn mentioned_in(&self, text: &[u8]) -> bool {
@@ -80,8 +162,12 @@ impl Move {
 
     /// 位于源工作区内的绝对路径换算到新工作区。
     pub fn retarget(&self, path: &Path) -> Option<PathBuf> {
-        let rest = self.from.iter().find_map(|r| path.strip_prefix(r).ok())?;
-        Some(self.to.join(rest))
+        Some(self.to.join(self.within(path)?))
+    }
+
+    /// 源工作区内的绝对路径在工作区里的位置。
+    fn within<'p>(&self, path: &'p Path) -> Option<&'p Path> {
+        self.from.iter().find_map(|r| path.strip_prefix(r).ok())
     }
 
     /// `file`（相对工作区）里的相对路径 `target` 指到工作区外面时，给出在新位置仍指向同一处的
@@ -106,6 +192,15 @@ impl Move {
         (new != target).then_some(new)
     }
 
+    /// `file`（相对工作区）是一个链接，指向 `target`。需要改时给出它在新位置该指向哪里。
+    pub fn relink(&self, file: &Path, target: &Path) -> Option<PathBuf> {
+        if target.is_absolute() {
+            self.retarget(target)
+        } else {
+            self.reanchor(file, target)
+        }
+    }
+
     /// 只匹配工作区里的某个子路径，并把它抹去；用于判断剩余内容是否还引用工作区。
     fn eraser(&self, rel: &Path) -> Self {
         let from: Vec<PathBuf> = self.from.iter().map(|p| p.join(rel)).collect();
@@ -119,6 +214,9 @@ impl Move {
             from,
             to: PathBuf::new(),
             pairs,
+            #[cfg(unix)]
+            id: None,
+            leaves_behind: false,
         }
     }
 }
@@ -158,6 +256,16 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') || b >= 0x80
 }
 
+/// `at` 处是一个路径的开头，不是更长路径的中间。
+/// `file:///a` 里路径前面是 `//`，仍是完整路径；`/x/a` 里的 `/a` 则不是。
+fn starts_clean(text: &[u8], at: usize) -> bool {
+    match at.checked_sub(1).map(|i| text[i]) {
+        None => true,
+        Some(b'/') => text[..at].ends_with(b"//"),
+        Some(b) => !is_name_byte(b),
+    }
+}
+
 /// 从 `start` 起查找完整出现的路径。
 fn find_path(text: &[u8], path: &[u8], start: usize) -> Option<usize> {
     if path.is_empty() {
@@ -169,38 +277,14 @@ fn find_path(text: &[u8], path: &[u8], start: usize) -> Option<usize> {
         let step = text[at..].iter().position(|&b| b == path[0])?;
         at += step;
         if text[at..].starts_with(path) {
-            let before = at.checked_sub(1).map(|i| text[i]);
             let after = text.get(at + path.len()).copied();
-            // `file:///a` 里路径前面是 `//`，仍是完整路径；`/x/a` 里的 `/a` 则不是。
-            let clean_start = match before {
-                None => true,
-                Some(b'/') => text[..at].ends_with(b"//"),
-                Some(b) => !is_name_byte(b),
-            };
-            if clean_start && !after.is_some_and(is_name_byte) {
+            if starts_clean(text, at) && !after.is_some_and(is_name_byte) {
                 return Some(at);
             }
         }
         at += 1;
     }
     None
-}
-
-fn replace_path(text: &[u8], old: &[u8], new: &[u8]) -> Option<Vec<u8>> {
-    let mut hit = find_path(text, old, 0)?;
-    let mut out = Vec::with_capacity(text.len() + new.len());
-    let mut copied = 0;
-    loop {
-        out.extend_from_slice(&text[copied..hit]);
-        out.extend_from_slice(new);
-        copied = hit + old.len();
-        match find_path(text, old, copied) {
-            Some(next) => hit = next,
-            None => break,
-        }
-    }
-    out.extend_from_slice(&text[copied..]);
-    Some(out)
 }
 
 /// 一个刚克隆好、还在暂存区里的缓存目录。
@@ -250,6 +334,10 @@ impl Cache<'_> {
 /// 某一类缓存的重定位规则。新增生态只需实现它并登记到 [`RELOCATORS`]。
 trait Relocator: Sync {
     fn enabled(&self, cfg: &Relocate) -> bool;
+    /// 哪些文件里有工具记下的绝对路径，从中可以认出源工作区的其他写法。
+    fn tells<'a>(&self, _: &Cache<'a>) -> Vec<&'a PathBuf> {
+        Vec::new()
+    }
     /// 返回改动的文件数。
     fn run(&self, cache: &Cache) -> Result<usize>;
 }
@@ -260,6 +348,7 @@ const RELOCATORS: &[&dyn Relocator] = &[
     &cargo_target::CargoTarget,
     &node_modules::NodeModules,
     &next_build::NextBuild,
+    &type_checks::TypeChecks,
 ];
 
 pub fn relocate(cache: &Cache, cfg: &Relocate) -> Result<usize> {
@@ -281,12 +370,7 @@ impl Relocator for Links {
     fn run(&self, cache: &Cache) -> Result<usize> {
         let mut changed = 0;
         for (rel, target) in &cache.scan.links {
-            let new = if target.is_absolute() {
-                cache.mv.retarget(target)
-            } else {
-                cache.mv.reanchor(&cache.rel.join(rel), target)
-            };
-            let Some(new) = new else {
+            let Some(new) = cache.mv.relink(&cache.rel.join(rel), target) else {
                 continue;
             };
             replace_link(&cache.at.join(rel), &new)?;
@@ -311,8 +395,14 @@ mod tests {
     use super::*;
 
     fn rep(text: &str, old: &str, new: &str) -> Option<String> {
-        replace_path(text.as_bytes(), old.as_bytes(), new.as_bytes())
-            .map(|v| String::from_utf8(v).unwrap())
+        replace(text, &[old], new)
+    }
+
+    fn replace(text: &str, old: &[&str], new: &str) -> Option<String> {
+        let mut mv = Move::new(Path::new("/none/a"), Path::new("/none/b"));
+        mv.pairs = old.iter().map(|old| ((*old).into(), new.into())).collect();
+        let found = mv.rewrite(text.as_bytes());
+        found.map(|v| String::from_utf8(v).unwrap())
     }
 
     #[test]
@@ -368,6 +458,11 @@ mod tests {
         assert_eq!(
             rep("/r/x /r", "/r", "/r/.claude/worktrees/w").unwrap(),
             "/r/.claude/worktrees/w/x /r/.claude/worktrees/w"
+        );
+        // 换上去的内容里含有另一种写法，也只换一次。
+        assert_eq!(
+            replace("/long/lnk/x:/r/y /r", &["/long/lnk", "/r"], "/r/w").unwrap(),
+            "/r/w/x:/r/w/y /r/w"
         );
     }
 }

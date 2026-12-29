@@ -135,6 +135,17 @@ pub(crate) fn collect(table: &Table, source: usize, order: &Order) -> Result<Cop
         discard(&mut out.caches);
         out.tree = None;
     }
+    out.moving.leaves_behind = out.unknown.iter().any(|item| {
+        let name = item.rel.file_name().unwrap_or_default();
+        // 以点开头的是编辑器与系统的文件。
+        let is_hidden = name.as_encoded_bytes().starts_with(b".");
+        !is_hidden && !wanted(&crate::facts::cache::slashed(&item.rel), table.cfg)
+    });
+    for item in &out.caches {
+        let rel = Path::new(&item.rel);
+        let rules = &table.cfg.relocate;
+        out.moving.learn_from(rel, &item.at, &item.scan, rules);
+    }
     checkpoint::reach("capture.confirming");
     if let Err(broken) = confirm(table, site) {
         discard(&mut out.caches);

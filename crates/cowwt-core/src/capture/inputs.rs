@@ -2,7 +2,7 @@
 //!
 //! - 项目用 `*.patch` 改写依赖（patch-package）；
 //! - Prisma 按 schema 把客户端生成在 `node_modules` 里；
-//! - 从本地目录复制安装的 Python 包。
+//! - 从本地目录复制安装的 Python 包，以及要用到仓库里编译结果的可编辑安装。
 //!
 //! 锁文件相同时它们仍然可能来自另一个分支，所以单独核对，确认不了的不带入。
 
@@ -29,6 +29,11 @@ const PRISMA_DIR: &str = ".prisma/client";
 const PRISMA_RUNTIME: &str = "runtime";
 /// Python 包从哪里装来。
 const ORIGIN: &str = "direct_url.json";
+/// meson-python 可编辑安装的加载代码。
+const MESON_LOADER: &str = "_editable_loader.py";
+/// 编译好的 Python 扩展模块。
+const MODULES: [&str; 2] = ["so", "pyd"];
+const ACTIVATION: &str = "bin/activate";
 /// 通常用来放补丁的目录。
 const PATCH_DIR: &str = "patches";
 
@@ -78,9 +83,29 @@ impl<'a> Inputs<'a> {
     pub fn agree(&self, rel: &str, scan: &TreeScan, since: Option<Time>) -> bool {
         let at = self.root.join(rel);
         if !is_modules(rel) {
-            return !scan.files.iter().any(|file| is_copied(&at, file));
+            return self.environment_agrees(&at, scan);
         }
         self.schemas_agree(&at, scan) && self.patches_agree(since)
+    }
+
+    /// Python 虚拟环境里没有只在来源里才对的内容。
+    fn environment_agrees(&self, at: &Path, scan: &TreeScan) -> bool {
+        let mut is_editable = false;
+        for file in &scan.files {
+            match origin(at, file) {
+                Some(dir) if !dir.editable => return false,
+                Some(_) => is_editable = true,
+                None => {}
+            }
+            let name = file.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            // meson-python 每次导入都回到仓库里的构建目录，它不会一起带过去。
+            if name.ends_with(MESON_LOADER) || (is_activation(file) && is_foreign(at, file)) {
+                return false;
+            }
+        }
+        // 编译好的扩展模块放在源码旁边，同样不会带过去。
+        let mut left = self.listing.unknown().iter();
+        !is_editable || !left.any(|u| !u.is_dir && MODULES.iter().any(|m| has_extension(&u.rel, m)))
     }
 
     /// 索引里以 `extension` 结尾的文件与序号。
@@ -191,25 +216,49 @@ fn generated(scan: &TreeScan) -> impl Iterator<Item = &PathBuf> {
     })
 }
 
-/// `file` 说明所在的 Python 包是从本地目录复制来的。可编辑安装只指向那个目录，不复制。
-fn is_copied(at: &Path, file: &Path) -> bool {
+/// Python 包来自哪个本地目录。可编辑安装只指向那个目录，否则是复制来的。
+#[derive(Deserialize)]
+struct LocalDir {
+    #[serde(default)]
+    editable: bool,
+}
+
+/// `file` 说明所在的 Python 包来自本地目录时，给出其中的内容。
+fn origin(at: &Path, file: &Path) -> Option<LocalDir> {
     #[derive(Deserialize)]
     struct Origin {
-        dir_info: Option<Dir>,
-    }
-    #[derive(Deserialize)]
-    struct Dir {
-        #[serde(default)]
-        editable: bool,
+        dir_info: Option<LocalDir>,
     }
     if file.file_name() != Some(OsStr::new(ORIGIN)) {
-        return false;
+        return None;
     }
-    let text = std::fs::read(at.join(file)).ok();
-    let origin = text.and_then(|text| serde_json::from_slice::<Origin>(&text).ok());
-    origin
-        .and_then(|origin| origin.dir_info)
-        .is_some_and(|dir| !dir.editable)
+    let text = std::fs::read(at.join(file)).ok()?;
+    serde_json::from_slice::<Origin>(&text).ok()?.dir_info
+}
+
+fn is_activation(file: &Path) -> bool {
+    file.ends_with(ACTIVATION)
+}
+
+/// 激活脚本指向的是别的虚拟环境：整个项目移动过，或者是照搬来的，改正路径也认不出它。
+fn is_foreign(at: &Path, file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(at.join(file)) else {
+        return true;
+    };
+    let own = file.parent().and_then(Path::parent).map(|dir| at.join(dir));
+    let own = own.and_then(|dir| dir.canonicalize().ok());
+    let mut named = text.lines().filter_map(|line| {
+        let line = line.trim_start().trim_start_matches("export ");
+        let value = line.strip_prefix("VIRTUAL_ENV=")?.trim_end();
+        let value = value.trim_matches(['"', '\'']);
+        value.starts_with('/').then_some(value)
+    });
+    // 不去看网络卷：服务器没有响应时会一直等待。
+    let slow = crate::fs::slow_mounts();
+    named.any(|dir| {
+        let is_slow = slow.iter().any(|at| Path::new(dir).starts_with(at));
+        is_slow || Path::new(dir).canonicalize().ok() != own
+    })
 }
 
 /// 内容编号。git 检出时可能转换换行，所以统一为 LF 再算一次。
@@ -284,7 +333,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let is = |name: &str, text: &str| {
             std::fs::write(tmp.path().join(name), text).unwrap();
-            is_copied(tmp.path(), Path::new(name))
+            origin(tmp.path(), Path::new(name)).is_some_and(|dir| !dir.editable)
         };
         assert!(is(ORIGIN, r#"{"url": "file:///x", "dir_info": {}}"#));
         assert!(!is(
