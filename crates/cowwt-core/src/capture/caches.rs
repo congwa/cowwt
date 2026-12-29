@@ -3,6 +3,7 @@
 //! 缓存之间可能有依赖，例如 `.next` 由 `node_modules` 构建，所以要等全部克隆完再一起核对，
 //! 不能逐项核对。
 
+use super::inputs::Inputs;
 use crate::checkpoint;
 use crate::config::Config;
 use crate::facts::cache::{describe, is_building, since, Detail, VOLATILE};
@@ -41,6 +42,8 @@ pub(crate) struct Taken {
     pub way: Way,
     pub scan: TreeScan,
     pub detail: Detail,
+    /// 建立它的那一次安装在哪个目录里执行；只有 `node_modules` 才有。
+    pub home: Option<String>,
 }
 
 /// 没能带入的一项与原因。
@@ -60,6 +63,7 @@ pub(crate) struct From<'a> {
     pub locks: &'a LockFiles,
     /// 目标提交里的锁文件。
     pub target: &'a Target,
+    pub inputs: &'a Inputs<'a>,
     pub hash: HashKind,
     /// 热基线记下的情况；来源是工作区时为 `None`。
     pub record: Option<&'a (dyn Fn(&str) -> Detail + Sync)>,
@@ -114,17 +118,11 @@ impl From<'_> {
     /// 同一次安装建立的几个 `node_modules` 要么全都带入，要么都不带：少了其中一个，里面的
     /// 包会静默地换成上级目录里的另一个版本。`refused` 是没有采集就已经放弃的。
     fn keep_together(&self, kept: &mut Vec<Taken>, lost: &mut Vec<Lost>, refused: &[String]) {
-        let homes = |names: &mut dyn Iterator<Item = &String>| -> HashSet<String> {
-            let modules = names.filter(|rel| is_modules(rel));
-            let homes = modules.filter_map(|rel| installed::home(self.root, rel));
-            homes.map(str::to_owned).collect()
-        };
-        let torn = homes(&mut lost.iter().map(|(rel, _)| rel).chain(refused));
+        let all = lost.iter().map(|(rel, _)| rel).chain(refused);
+        let torn: HashSet<&str> = all.filter_map(|rel| self.home(rel)).collect();
+        let torn: HashSet<String> = torn.into_iter().map(str::to_owned).collect();
         for item in std::mem::take(kept) {
-            let home = is_modules(&item.rel)
-                .then(|| installed::home(self.root, &item.rel))
-                .flatten();
-            if home.is_some_and(|home| torn.contains(home)) {
+            if item.home.as_ref().is_some_and(|home| torn.contains(home)) {
                 if item.way != Way::Mount {
                     let _ = txn::discard_staged(&item.at, Path::new(""));
                 }
@@ -133,6 +131,11 @@ impl From<'_> {
                 kept.push(item);
             }
         }
+    }
+
+    fn home<'r>(&self, rel: &'r str) -> Option<&'r str> {
+        let is_one = is_modules(rel);
+        is_one.then(|| installed::home(self.root, rel)).flatten()
     }
 
     /// 扫描并克隆一项。`nth` 用来命名暂存位置。
@@ -158,6 +161,10 @@ impl From<'_> {
         if self.target.has(rel) && !self.target.agrees(rel, &detail.locks) {
             return Err(Cause::OtherLock);
         }
+        let since = since(self.root, rel, self.filled.placed(rel));
+        if !self.inputs.agree(rel, &scan, since) {
+            return Err(Cause::OtherInput);
+        }
         let staged = self.stage.join(format!("cache-{nth}"));
         let done = match self.way {
             Way::Clone => fs::clone_tree(&src, &staged, &scan),
@@ -175,6 +182,7 @@ impl From<'_> {
             way: self.way,
             scan,
             detail,
+            home: self.home(rel).map(str::to_owned),
         })
     }
 
@@ -236,8 +244,14 @@ impl From<'_> {
     /// `refused` 是已经知道不能带入、不必采集的。
     pub fn take(&self, names: &[String], refused: &[String]) -> Result<(Vec<Taken>, Vec<Lost>)> {
         let (mut kept, mut lost) = (Vec::new(), Vec::new());
+        let torn: HashSet<&str> = refused.iter().filter_map(|rel| self.home(rel)).collect();
         for (nth, rel) in names.iter().enumerate() {
             interrupt::check()?;
+            // 见 `keep_together`；已经知道不带的，不必先克隆。
+            if self.home(rel).is_some_and(|home| torn.contains(home)) {
+                lost.push((rel.clone(), Cause::Incomplete));
+                continue;
+            }
             match self.one(rel, nth) {
                 Ok(item) => kept.push(item),
                 Err(cause) => lost.push((rel.clone(), cause)),

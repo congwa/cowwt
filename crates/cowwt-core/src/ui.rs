@@ -64,6 +64,8 @@ pub enum Cause {
     Incomplete,
     /// 不是照着目标的锁文件装的，或无从确认。
     OtherLock,
+    /// 其中有按仓库文件修改、生成或复制的内容，与目标不一致，或无从确认。
+    OtherInput,
     /// 有内容不早于目标的源码。
     AfterCheckout,
     /// 有内容读不到。
@@ -155,6 +157,10 @@ impl fmt::Display for Cause {
             Self::OtherLock => pick(
                 "不是按目标的锁文件安装的，或无法确认",
                 "it was not installed from the lock file of the target, or this cannot be confirmed",
+            ),
+            Self::OtherInput => pick(
+                "其中有取决于仓库文件的内容（补丁、Prisma 客户端或本地目录里的包），与目标不一致，或无法确认",
+                "it holds content that depends on files of the repository (patches, a Prisma client or packages copied from a local directory) and does not match the target, or this cannot be confirmed",
             ),
             Self::AfterCheckout => pick(
                 "其中有内容不早于工作区的源码",

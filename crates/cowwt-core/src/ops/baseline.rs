@@ -23,6 +23,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use cowwt_decide::{Decision, Intent, Reason, Refusal, Step};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -395,14 +396,31 @@ impl Maker for Builder<'_> {
         let made = settle(table, Some(copy), Vec::new(), &judge)?;
         let mut dropped = made.dropped;
         let target = Anchor::open(&tree)?;
+        let mut homes = HashMap::new();
+        let mut torn = HashSet::new();
         for item in made.ready {
             crate::interrupt::check()?;
             let How::Install(staged) = &item.how else {
                 continue;
             };
             match (txn::install_at(&target, staged, &item.rel)?, item.carried) {
-                (Installed::Yes, Some(carried)) => part.caches.push(carried),
-                (_, carried) => dropped.extend(carried.map(|c| c.path)),
+                (Installed::Yes, Some(carried)) => {
+                    homes.extend(item.home.map(|home| (carried.path.clone(), home)));
+                    part.caches.push(carried);
+                }
+                (_, carried) => {
+                    torn.extend(item.home);
+                    dropped.extend(carried.map(|c| c.path));
+                }
+            }
+        }
+        // 一次安装的几个 `node_modules` 同进同出。
+        for carried in std::mem::take(&mut part.caches) {
+            if homes.get(&carried.path).is_some_and(|h| torn.contains(h)) {
+                txn::discard_staged(&tree, Path::new(&carried.path))?;
+                dropped.push(carried.path);
+            } else {
+                part.caches.push(carried);
             }
         }
         Ok(dropped)

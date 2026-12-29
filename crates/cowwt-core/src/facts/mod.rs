@@ -519,7 +519,7 @@ impl<'a> Table<'a> {
                 detail.state = State::Intact;
             } else if let Some((_, cause)) = copy.lost.iter().find(|(rel, _)| rel == name) {
                 detail.state = match cause {
-                    Cause::Incomplete => State::Partial,
+                    Cause::Incomplete | Cause::OtherInput => State::Partial,
                     _ => State::Changing,
                 };
                 if matches!(cause, Cause::OtherLock) {

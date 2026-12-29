@@ -1,5 +1,6 @@
 //! 来源里被跟踪的源码：列出、克隆有内容证据的文件并核对身份，其余交给 git 写出。
 
+use super::inputs::is_input;
 use crate::checkpoint;
 use crate::evidence::{self, Item, Rules, Verdict, Workspace};
 use crate::facts::Donor;
@@ -68,6 +69,8 @@ pub struct Listing {
     unknown: Vec<Unknown>,
     /// 目标提交中 [`RULE_FILES`] 与源索引不同的目录，其下文件的检出结果可能不同。
     tainted: Vec<PathBuf>,
+    /// 目标提交中与源索引不同的 [`is_input`] 文件；没有比较过时为 `None`。
+    differing: Option<Vec<PathBuf>>,
 }
 
 /// 可用于去重的被跟踪文件。
@@ -81,6 +84,10 @@ pub struct Candidate<'a> {
 impl Listing {
     pub fn unknown(&self) -> &[Unknown] {
         &self.unknown
+    }
+
+    pub(super) fn differing(&self) -> Option<&[PathBuf]> {
+        self.differing.as_deref()
     }
 
     pub fn index(&self) -> &Index {
@@ -146,7 +153,7 @@ impl Listing {
     }
 }
 
-/// 列出来源。`target` 是即将检出的提交；只列出文件、不打算克隆源码时不需要。
+/// 列出来源。`target` 是即将检出的提交；只列出文件、不打算带入任何内容时不需要。
 ///
 /// 缺口里的文件不在清单里：新建时由 git 写出，其他用途由调用方决定。
 pub fn list(
@@ -166,7 +173,16 @@ pub fn list(
         .transpose()?;
     let (mut listing, gaps) = survey(donor, index, mtime)?;
     if let Some(comparing) = comparing {
-        listing.tainted = comparing.tainted()?;
+        let changed = comparing.changed()?;
+        let is_rule = |p: &&PathBuf| {
+            let mut names = RULE_FILES.iter();
+            names.any(|n| p.file_name() == Some(OsStr::new(n)))
+        };
+        let rules = changed.iter().filter(is_rule);
+        listing.tainted = rules
+            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
+            .collect();
+        listing.differing = Some(changed.into_iter().filter(|p| is_input(p)).collect());
     }
     Ok(Scanned::new(listing, gaps))
 }
@@ -224,7 +240,7 @@ impl Comparing {
     }
 
     #[allow(clippy::disallowed_methods)]
-    fn tainted(self) -> Result<Vec<PathBuf>> {
+    fn changed(self) -> Result<Vec<PathBuf>> {
         let out = self.child.wait_with_output();
         let _ = std::fs::remove_file(&self.copy);
         let out = out?;
@@ -232,13 +248,8 @@ impl Comparing {
         Ok(out
             .stdout
             .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
             .map(local_path)
-            .filter(|p| {
-                RULE_FILES
-                    .iter()
-                    .any(|n| p.file_name() == Some(OsStr::new(n)))
-            })
-            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
             .collect())
     }
 }
@@ -290,6 +301,7 @@ fn survey(donor: &Donor, index: Index, index_mtime: (u32, u32)) -> Result<(Listi
         folders,
         unknown,
         tainted: Vec::new(),
+        differing: None,
     };
     Ok((listing, gaps))
 }

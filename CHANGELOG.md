@@ -12,6 +12,8 @@
 - 选择缓存来源时：空目录不算缓存；与目标的锁文件一致的优先，即使它刚刚变化过、源码差异更多，或带着的缓存较少；其次比较完好的缓存项数，正在变化的排在完好的之后；其他条件相同时用缓存较新的，不再总是优先用热基线；工作区超过 8 个时，后面的也参与比较。
 - `node_modules`、`target`、`.venv` 有对应的锁文件时，对不上或说不准的一律不带入新工作区，也不进入热基线，由你重新安装；不再带入不一致的旧依赖。因此切换到依赖不同的提交、或锁文件刚更新时，新工作区可能需要完整安装。
 - 没有装完、装完之后又被增减过包的 `node_modules` 不再带入。bun 与 yarn 2 以上无从确认有没有装完，它们的 `node_modules` 不再带入。
+- 下面这些内容锁文件说明不了，与目标提交不一致或无从确认时，不再带入所在的 `node_modules` 或 `.venv`：从本地目录复制安装的包、按 `*.patch` 改写过的依赖、按 schema 生成的 Prisma 客户端。
+- 不再带入 `.next` 里的正式构建结果，其余缓存照常带入。执行 `next start` 之前先构建，与刚检出的工作区相同。
 - 移除工作区不再为正在读取它的命令等待最多 3 秒。
 - `baseline status` 列出各个来源缺少哪些缓存、哪些更旧或与锁文件不一致，以及处理办法。
 
@@ -34,6 +36,8 @@
 - 装完依赖之后立刻切换到锁文件不同的分支，新工作区不再得到另一个分支的依赖。
 - 部分克隆的仓库里移除工作区时，不再联网下载；远端不响应时也不再一直等待。
 - 登记锁或仓库名册一直被别的进程占着时，命令不再重复等待或无限等待。
+- 缓存里指到工作区外面的相对链接（例如 pnpm 的全局虚拟存储），在目录深度不同的新工作区里不再断开。
+- 一次安装建立的几个 `node_modules` 不再只带入其中一部分，子包不会静默换成另一个版本。
 
 **Behavior changes**
 
@@ -45,6 +49,8 @@
 - When picking a source for caches: empty directories no longer count; caches that match the target's lock files come first, even if they changed a moment ago, the source files differ more or the source has fewer caches; next comes the number of intact caches, with caches that are changing ranking after intact ones; if everything else is equal, the source with newer caches wins rather than always the warm baseline; with more than 8 worktrees, the later ones are compared too.
 - When `node_modules`, `target` or `.venv` has a lock file, a cache that does not match it, or cannot be shown to, is no longer brought into a new worktree or the warm baseline; you install again instead of getting outdated dependencies. After switching to a commit with other dependencies, or right after the lock file was updated, a new worktree may therefore need a full install.
 - A `node_modules` that was not fully installed, or had packages added or removed afterwards, is no longer brought along. With bun and Yarn 2 or later there is no way to confirm that an install finished, so their `node_modules` is no longer brought along.
+- The lock file says nothing about packages copied from a local directory, dependencies rewritten by `*.patch` files, and Prisma clients generated from a schema. When these do not match the target commit, or cannot be shown to, the `node_modules` or `.venv` that holds them is no longer brought along.
+- The production build in `.next` is no longer brought along; the other caches in it still are. Build before running `next start`, as in any fresh checkout.
 - Removing a worktree no longer waits up to 3 seconds for commands that are reading it.
 - `baseline status` lists which caches each source lacks, which are older or do not match the lock files, and what to do about it.
 
@@ -67,6 +73,8 @@
 - When you switch to a branch with another lock file right after installing, new worktrees no longer get the dependencies of the other branch.
 - Removing a worktree of a partial clone no longer downloads anything, and no longer waits forever when the remote does not answer.
 - When another process never releases the registration lock or the list of repositories, commands no longer wait for it repeatedly or forever.
+- Relative links in caches that leave the worktree, such as those into the global virtual store of pnpm, no longer break in a new worktree at another directory depth.
+- The several `node_modules` directories of one install are no longer brought along only in part, so packages of a workspace no longer silently resolve to another version.
 
 ## 0.2.0
 

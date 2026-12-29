@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DEPS: &str = "node_modules";
+const NESTED: &str = "packages/a/node_modules";
 
 fn sandbox() -> Option<Sandbox> {
     let sb = Sandbox::new();
@@ -260,7 +261,6 @@ fn what_npm_writes_down() {
 /// 里的另一个版本。
 #[test]
 fn workspaces_are_brought_together() {
-    const NESTED: &str = "packages/a/node_modules";
     for is_damaged in [false, true] {
         let Some(sb) = sandbox() else { return };
         let repo = sb.repo("repo");
@@ -269,8 +269,9 @@ fn workspaces_are_brought_together() {
         sb.commit(&repo, "workspace");
         write(&repo.join("node_modules/dep/i.js"), "1");
         write(&repo.join(NESTED).join("dep/i.js"), "2");
-        aged(&repo.join(DEPS), 600);
+        // 标记最后才写。
         aged(&repo.join(NESTED), 600);
+        aged(&repo.join(DEPS), 600);
         if is_damaged {
             std::fs::remove_dir_all(repo.join(NESTED).join("dep")).unwrap();
             touch(&repo.join(NESTED).join("dep/i.js"), "3");
@@ -392,4 +393,26 @@ fn locks_that_are_never_released() {
             });
         }
     });
+}
+
+/// 装入途中位置被占用：还没有装入的不再装入，不会只剩外层的那一个。
+#[test]
+fn an_install_interrupted_by_someone_else() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    write(&repo.join(LOCK), "1\n");
+    touch(&repo.join("packages/a/a.txt"), "a");
+    sb.commit(&repo, "workspace");
+    write(&repo.join("node_modules/dep/i.js"), "1");
+    write(&repo.join(NESTED).join("dep/i.js"), "2");
+    for dir in [NESTED, DEPS] {
+        aged(&repo.join(dir), 60);
+    }
+    let args = ["worktree", "add", "../new"];
+    let run = sb.pause_at(&repo, "git", &args, "add.cache-installing");
+    let new = sb.root.join("new");
+    touch(&new.join(NESTED).join("mine"), "x");
+    ok(&run.resume());
+    assert!(!new.join(DEPS).exists());
+    assert_eq!(read(&new.join(NESTED).join("mine")), "x");
 }

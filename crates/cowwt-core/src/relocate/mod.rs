@@ -3,6 +3,7 @@
 //! 不处理会造成两类问题：工具在新目录里找不到自己，或者更糟——悄悄读写源目录。
 
 mod cargo_target;
+mod next_build;
 mod node_modules;
 mod venv;
 
@@ -10,7 +11,7 @@ use crate::config::Relocate;
 use crate::fs::{canonical, replace_link, rewrite_preserving, TreeScan};
 use crate::txn;
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// 需要改写的文本文件都很小；更大的文件多半是数据，不去碰它。
 const MAX_TEXT: u64 = 1 << 20;
@@ -18,6 +19,8 @@ const MAX_TEXT: u64 = 1 << 20;
 /// 工作区搬迁关系。
 #[derive(Debug, Clone)]
 pub struct Move {
+    /// 源工作区的真实位置，其中不含链接。
+    root: PathBuf,
     from: Vec<PathBuf>,
     to: PathBuf,
     pairs: Vec<(Vec<u8>, Vec<u8>)>,
@@ -39,6 +42,7 @@ impl Move {
                 }
             }
         }
+        let root = roots[0].clone();
         // 较长的写法先匹配。
         roots.sort_by_key(|r| std::cmp::Reverse(r.as_os_str().len()));
         let mut pairs = Vec::new();
@@ -49,6 +53,7 @@ impl Move {
         }
         pairs.dedup();
         Self {
+            root,
             from: roots,
             to,
             pairs,
@@ -79,6 +84,28 @@ impl Move {
         Some(self.to.join(rest))
     }
 
+    /// `file`（相对工作区）里的相对路径 `target` 指到工作区外面时，给出在新位置仍指向同一处的
+    /// 写法：两个工作区的深度不同，照搬就会指到别处。不需要改的返回 `None`。
+    pub fn reanchor(&self, file: &Path, target: &Path) -> Option<PathBuf> {
+        let mut at = self.root.join(file.parent()?);
+        let mut rest = target.components().peekable();
+        while let Some(part) =
+            rest.next_if(|p| matches!(p, Component::ParentDir | Component::CurDir))
+        {
+            if part == Component::ParentDir {
+                at.pop();
+            }
+        }
+        if target.has_root() || at.starts_with(&self.root) {
+            return None;
+        }
+        at.extend(rest);
+        // 出去之后又可以回到源工作区里。
+        let real = self.retarget(&at).unwrap_or(at);
+        let new = relative(&self.to.join(file.parent()?), &real);
+        (new != target).then_some(new)
+    }
+
     /// 只匹配工作区里的某个子路径，并把它抹去；用于判断剩余内容是否还引用工作区。
     fn eraser(&self, rel: &Path) -> Self {
         let from: Vec<PathBuf> = self.from.iter().map(|p| p.join(rel)).collect();
@@ -88,10 +115,27 @@ impl Move {
             .map(|old| (old.into_bytes(), Vec::new()))
             .collect();
         Self {
+            root: self.root.join(rel),
             from,
             to: PathBuf::new(),
             pairs,
         }
+    }
+}
+
+/// 从目录 `from` 到 `to` 的相对路径；两者不在同一个盘符下时只能用绝对路径。
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let shared = from.components().zip(to.components());
+    let shared = shared.take_while(|(a, b)| a == b).count();
+    if shared == 0 {
+        return to.to_path_buf();
+    }
+    let up = from.components().skip(shared).map(|_| Component::ParentDir);
+    let out: PathBuf = up.chain(to.components().skip(shared)).collect();
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
     }
 }
 
@@ -215,6 +259,7 @@ const RELOCATORS: &[&dyn Relocator] = &[
     &venv::PythonVenv,
     &cargo_target::CargoTarget,
     &node_modules::NodeModules,
+    &next_build::NextBuild,
 ];
 
 pub fn relocate(cache: &Cache, cfg: &Relocate) -> Result<usize> {
@@ -225,7 +270,7 @@ pub fn relocate(cache: &Cache, cfg: &Relocate) -> Result<usize> {
     Ok(changed)
 }
 
-/// 绝对符号链接与 Windows 目录联接：指向源工作区的一律改到新工作区。
+/// 符号链接与 Windows 目录联接：指向源工作区的一律改到新工作区，指到外面的仍指向原处。
 struct Links;
 
 impl Relocator for Links {
@@ -236,10 +281,12 @@ impl Relocator for Links {
     fn run(&self, cache: &Cache) -> Result<usize> {
         let mut changed = 0;
         for (rel, target) in &cache.scan.links {
-            if !target.is_absolute() {
-                continue;
-            }
-            let Some(new) = cache.mv.retarget(target) else {
+            let new = if target.is_absolute() {
+                cache.mv.retarget(target)
+            } else {
+                cache.mv.reanchor(&cache.rel.join(rel), target)
+            };
+            let Some(new) = new else {
                 continue;
             };
             replace_link(&cache.at.join(rel), &new)?;
@@ -279,6 +326,41 @@ mod tests {
             "file:///w x=/w:/w/y"
         );
         assert_eq!(rep("/r/a-2/x /r/ab /r/a.b /q/r/a/x", "/r/a", "/w"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_that_leave_the_worktree() {
+        let get = |to: &str, file: &str, target: &str| {
+            let mv = Move::new(Path::new("/none/r"), Path::new(to));
+            let new = mv.reanchor(Path::new(file), Path::new(target));
+            new.map(|p| p.to_str().unwrap().to_owned())
+        };
+        let deep = "/none/r/.claude/worktrees/w";
+        let bin = "node_modules/.bin/x";
+        assert_eq!(
+            get(deep, "node_modules/x", "../../store/x").unwrap(),
+            "../../../../../store/x"
+        );
+        assert_eq!(
+            get(deep, bin, "./../../../store").unwrap(),
+            "../../../../../../store"
+        );
+        // 出去之后又回来的，跟着到新工作区里。
+        assert_eq!(get(deep, bin, "../../../r/a").unwrap(), "../../a");
+        assert_eq!(
+            get("/none/w/n", "node_modules/x", "../..").unwrap(),
+            "../../.."
+        );
+        assert_eq!(
+            get("/none/store/w", "node_modules/x", "../../store/x").unwrap(),
+            "../../x"
+        );
+        // 深度相同，或者没有离开工作区。
+        assert_eq!(get("/none/n", "node_modules/x", "../../store/x"), None);
+        for inside in ["../packages/a", "..", ".pnpm/x", "/none/store"] {
+            assert_eq!(get(deep, "node_modules/x", inside), None, "{inside}");
+        }
     }
 
     #[test]

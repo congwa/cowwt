@@ -4,6 +4,9 @@
 //! 时间上猜：没有标记，就是没有装完或无从确认；标记里记的与锁文件对不上，就是换过锁文件。
 //! 确认不了的一律当作不完整，不带入。
 //!
+//! 从本地目录复制进来的包，内容取决于装的那一刻那个目录里是什么，锁文件里没有记，同样确认
+//! 不了。
+//!
 //! bun 不写标记。yarn 2 以上在执行安装脚本之前就写好了标记。两者都确认不了。
 
 use super::locks::{above, joined, names};
@@ -151,6 +154,9 @@ fn read(at: &Path, home: &str, (time, marker, tool): (Time, &str, Tool)) -> Opti
         Tool::Unclear => return None,
         Tool::Npm => {
             let marker: NpmLock = serde_json::from_slice(&marker).ok()?;
+            if marker.packages.values().any(NpmPackage::is_copied) {
+                return None;
+            }
             let names = ["npm-shrinkwrap.json", "package-lock.json"];
             let lock = names.iter().find_map(|name| text(at.join(name)));
             let lock = lock.and_then(|lock| serde_json::from_slice::<NpmLock>(&lock).ok());
@@ -164,6 +170,10 @@ fn read(at: &Path, home: &str, (time, marker, tool): (Time, &str, Tool)) -> Opti
         Tool::Pnpm => {
             let lock = text(at.join("pnpm-lock.yaml"));
             let copy = text(modules.join(PNPM_COPY));
+            let is_copied = |line: &[u8]| String::from_utf8_lossy(line).contains("type: directory");
+            if copy.as_ref().is_some_and(|copy| lines(copy).any(is_copied)) {
+                return None;
+            }
             let same = lock
                 .zip(copy.as_ref())
                 .is_some_and(|(a, b)| lines(pnpm_main(&a)).eq(lines(pnpm_main(b))));
@@ -177,6 +187,12 @@ fn read(at: &Path, home: &str, (time, marker, tool): (Time, &str, Tool)) -> Opti
         }
         Tool::Yarn => {
             let marker: YarnMarker = serde_json::from_slice(&marker).ok()?;
+            // 只有本地目录没有来处；压缩包有校验和，链接不复制内容。
+            let is_copied =
+                |(key, from): (&String, &String)| from.is_empty() && !key.contains("@link:");
+            if marker.entries.iter().any(is_copied) {
+                return None;
+            }
             let lock = text(at.join("yarn.lock")).and_then(|lock| String::from_utf8(lock).ok());
             let is_whole = marker.is_whole();
             let entries = lock.and_then(|lock| yarn_entries(&lock));
@@ -277,6 +293,12 @@ struct NpmPackage {
 }
 
 impl NpmPackage {
+    /// 从本地目录复制来的（`install-links`）。压缩包有校验和，链接不复制内容。
+    fn is_copied(&self) -> bool {
+        let is_local = |from: &String| from.starts_with("file:");
+        !self.link && self.integrity.is_none() && self.resolved.as_ref().is_some_and(is_local)
+    }
+
     fn is(&self, other: &Self) -> bool {
         let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(a), Some(b)) => a == b,
@@ -519,10 +541,10 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     const PNPM_LOCK: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      dep:\n        specifier: ^1\n        version: 1.0.0\n\n  'packages/a':\n    devDependencies:\n      dep:\n        specifier: ^1\n        version: 1.0.0\n\n  packages/b: {}\n\npackages:\n\n  dep@1.0.0:\n    resolution: {integrity: x}\n";
-    const YARN_LOCK: &str = "# yarn lockfile v1\n\n\n\"@s/a@^1.0.0\", \"@s/a@^1.1.0\":\n  version \"1.1.0\"\n  resolved \"https://r/a.tgz#1\"\n  dependencies:\n    b \"1\"\n\nb@1:\n  version \"1.0.0\"\n  resolved \"https://r/b.tgz#2\"\n\nlocal@file:x:\n  version \"1.0.0\"\n";
+    const YARN_LOCK: &str = "# yarn lockfile v1\n\n\n\"@s/a@^1.0.0\", \"@s/a@^1.1.0\":\n  version \"1.1.0\"\n  resolved \"https://r/a.tgz#1\"\n  dependencies:\n    b \"1\"\n\nb@1:\n  version \"1.0.0\"\n  resolved \"https://r/b.tgz#2\"\n\nlocal@link:x:\n  version \"1.0.0\"\n";
     const YARN_MARKER: &str = r#"{"flags": [], "modulesFolders": ["node_modules"], "lockfileEntries":
         {"@s/a@^1.0.0": "https://r/a.tgz#1", "@s/a@^1.1.0": "https://r/a.tgz#1",
-         "b@1": "https://r/b.tgz#2", "local@file:x": ""}}"#;
+         "b@1": "https://r/b.tgz#2", "local@link:x": ""}}"#;
 
     /// 装在一个临时目录里的项目。
     struct Project(tempfile::TempDir);
@@ -807,6 +829,37 @@ mod tests {
         }
         let production = YARN_MARKER.replace("[]", "[\"production\"]");
         yarn(&production, YARN_LOCK).assert_other_lock();
+    }
+
+    /// 从本地目录复制进来的包，锁文件说明不了里面是什么；压缩包与链接没有这个问题。
+    #[test]
+    fn packages_copied_from_a_directory_cannot_be_confirmed() {
+        let entry = |more: &str| packages("1.0.0", &format!(r#", "node_modules/l": {{{more}}}"#));
+        for (more, is_known) in [
+            (r#""version": "1.0.0", "resolved": "file:l""#, false),
+            (r#""resolved": "l", "link": true"#, true),
+            (
+                r#""version": "1.0.0", "resolved": "file:l.tgz", "integrity": "x""#,
+                true,
+            ),
+        ] {
+            let text = entry(more);
+            let it = npm(&text, &text);
+            let state = it.look(MODULES).state;
+            assert_eq!(state == State::Partial, !is_known, "{more}");
+        }
+        let lock = format!(
+            "{PNPM_LOCK}\n  l@file:l:\n    resolution: {{directory: l, type: directory}}\n"
+        );
+        let it = pnpm(&lock);
+        it.write("pnpm-lock.yaml", &lock);
+        it.assert_partial();
+        let of_file = |text: &str| text.replace("local@link:x", "local@file:x");
+        Project::new(&[
+            ("yarn.lock", &of_file(YARN_LOCK), 0),
+            ("node_modules/.yarn-integrity", &of_file(YARN_MARKER), 60),
+        ])
+        .assert_partial();
     }
 
     #[test]

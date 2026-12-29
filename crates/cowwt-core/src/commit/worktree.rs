@@ -15,7 +15,7 @@ use anyhow::{anyhow, Result};
 use cowwt_decide::Fit;
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// 装入一项之前，因为规则文件又有变化而重新询问的次数上限。
@@ -161,6 +161,8 @@ pub(crate) fn install_caches(
     let mut left = VecDeque::from(ready);
     let mut judged: Option<Judged> = None;
     let mut brought: Vec<Carried> = Vec::new();
+    // 有一项没能装入的那几次安装，其余的也不再装入。
+    let mut torn: HashSet<String> = HashSet::new();
     while !left.is_empty() {
         checkpoint::reach("add.cache-installing");
         let mut tries = 0;
@@ -195,11 +197,26 @@ pub(crate) fn install_caches(
         let (Some(current), Some(item)) = (current, left.pop_front()) else {
             break;
         };
-        let allowed = current.allows(&item);
+        // 同一次安装的先整组看一遍，全都放得进去才开始装入。
+        let is_together = |other: &&Ready| item.home.is_some() && other.home == item.home;
+        let mut group = std::iter::once(&item).chain(left.iter().filter(is_together));
+        let misfit = group.find_map(|one| {
+            if !current.allows(one) {
+                Some(Fit::NotIgnored)
+            } else {
+                let is_taken = site.dst.join(&one.rel).symlink_metadata().is_ok();
+                (is_taken && one.home.is_some()).then_some(Fit::Occupied)
+            }
+        });
         judged = Some(current);
         let name = slashed(&item.rel);
-        if !allowed {
-            ui::explain(&name, &Cause::Misfit(Fit::NotIgnored));
+        if item.home.as_ref().is_some_and(|home| torn.contains(home)) {
+            ui::explain(&name, &Cause::Incomplete);
+            continue;
+        }
+        if let Some(fit) = misfit {
+            ui::explain(&name, &Cause::Misfit(fit));
+            torn.extend(item.home);
             continue;
         }
         let installed = match &item.how {
@@ -217,8 +234,14 @@ pub(crate) fn install_caches(
                     None => report.local.push(name),
                 }
             }
-            Ok(Installed::Occupied) => ui::explain(&name, &Cause::Misfit(Fit::Occupied)),
-            Err(e) => ui::explain(&name, &Cause::Failed(format!("{e:#}"))),
+            Ok(Installed::Occupied) => {
+                ui::explain(&name, &Cause::Misfit(Fit::Occupied));
+                torn.extend(item.home);
+            }
+            Err(e) => {
+                ui::explain(&name, &Cause::Failed(format!("{e:#}")));
+                torn.extend(item.home);
+            }
         }
         checkpoint::reach("add.cache-installed");
     }

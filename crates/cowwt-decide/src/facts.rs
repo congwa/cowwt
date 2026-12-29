@@ -57,6 +57,11 @@ impl Fit {
     pub fn allows(self) -> bool {
         matches!(self, Self::Unknown | Self::Whole | Self::Partly)
     }
+
+    /// 缓存所在的目录不在目标里。那里没有源码会用到它，少了它也不影响别的缓存。
+    pub fn is_elsewhere(self) -> bool {
+        matches!(self, Self::Blocked | Self::Submodule | Self::Unreachable)
+    }
 }
 
 /// 缓存所依据的锁文件与目标提交里的是否一致。
