@@ -9,7 +9,7 @@
 - `git cow remove --warm` 遇到上面的情况会报错并保留工作区，不再接着带上旧缓存并照常移除。依赖它的脚本请改用不带 `--warm` 的移除，或先执行 `baseline refresh --from <路径>`。
 - `baseline refresh` 不再把较新的缓存换成某个工作区里较旧的；没有更合适的工作区时，用当前的热基线自己跟上默认分支，缓存不变；已是最新时不重建。
 - `baseline refresh --from` 以指定的工作区为准，热基线的缓存可能变少或变旧，会明确列出。
-- 选择缓存来源时：空目录不算缓存；正在变化的排在完好的之后；依赖与目标的锁文件一致的优先，即使源码差异更多；其他条件相同时用缓存较新的，不再总是优先用热基线；工作区超过 8 个时，后面的也参与比较。
+- 选择缓存来源时：空目录不算缓存；依赖与目标的锁文件一致的优先，即使它刚刚变化过、源码差异更多，或带着的缓存较少；其次比较完好的缓存项数，正在变化的排在完好的之后；其他条件相同时用缓存较新的，不再总是优先用热基线；工作区超过 8 个时，后面的也参与比较。
 - 移除工作区不再为正在读取它的命令等待最多 3 秒。
 - `baseline status` 列出各个来源缺少哪些缓存、哪些更旧或与锁文件不一致，以及处理办法。
 
@@ -34,7 +34,7 @@
 - In that situation `git cow remove --warm` reports an error and keeps the worktree, instead of carrying the old caches over and removing it. Scripts that rely on it should remove without `--warm`, or run `baseline refresh --from <path>` first.
 - `baseline refresh` no longer replaces newer caches with older ones from some worktree. If no worktree is a better choice, the current baseline itself catches up with the default branch and keeps its caches; if it is up to date, nothing is rebuilt.
 - `baseline refresh --from` goes by the worktree you name. The baseline may lose caches or get older ones, and these are listed.
-- When picking a source for caches: empty directories no longer count; caches that are changing rank after intact ones; dependencies that match the target's lock files come first, even if the source files differ more; if everything else is equal, the source with newer caches wins rather than always the warm baseline; with more than 8 worktrees, the later ones are compared too.
+- When picking a source for caches: empty directories no longer count; dependencies that match the target's lock files come first, even if they changed a moment ago, the source files differ more or the source has fewer caches; next comes the number of intact caches, with caches that are changing ranking after intact ones; if everything else is equal, the source with newer caches wins rather than always the warm baseline; with more than 8 worktrees, the later ones are compared too.
 - Removing a worktree no longer waits up to 3 seconds for commands that are reading it.
 - `baseline status` lists which caches each source lacks, which are older or do not match the lock files, and what to do about it.
 

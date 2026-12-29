@@ -7,6 +7,7 @@ use crate::checkpoint;
 use crate::config::Config;
 use crate::facts::cache::{describe, is_building, Detail, VOLATILE};
 use crate::facts::carried::Filled;
+use crate::facts::locks::LockFiles;
 use crate::facts::times;
 use crate::fs::{self, FileId, TreeScan};
 use crate::git::index::HashKind;
@@ -55,9 +56,12 @@ pub(crate) struct From<'a> {
     /// 源码早已写出时，它登记建立的时间。
     pub registered: Option<Time>,
     pub filled: &'a Filled,
+    pub locks: &'a LockFiles,
     pub hash: HashKind,
     /// 热基线记下的情况；来源是工作区时为 `None`。
     pub record: Option<&'a (dyn Fn(&str) -> Detail + Sync)>,
+    /// 完整拷贝时，这些位置虽然在另一个卷上也照常读取：由本工具叠加挂载的缓存。
+    pub mounts: &'a [PathBuf],
     /// 还有别的来源带着它，不必在这里重来。
     pub is_elsewhere: &'a (dyn Fn(&str) -> bool + Sync),
 }
@@ -80,7 +84,8 @@ impl From<'_> {
     fn scan(&self, rel: &str) -> Result<TreeScan, Cause> {
         let at = self.root.join(rel);
         let elsewhere = || Some(FileId::read(&at).ok()?.dev != FileId::read(self.root).ok()?.dev);
-        if elsewhere() != Some(false) {
+        let is_ours = || self.way == Way::Copy && self.mounts.contains(&fs::canonical(&at));
+        if elsewhere() != Some(false) && !is_ours() {
             return Err(Cause::Gap(fs::Why::OtherVolume.to_string()));
         }
         let skip = |inner: &Path| skipped(self.root, rel, inner, self.cfg, self.roots);
@@ -101,7 +106,7 @@ impl From<'_> {
             Some(record) => record(rel),
             None => {
                 let newest = times::in_scan(&scan, own.mtime);
-                describe(self.root, rel, newest, self.filled, self.hash)
+                describe(self.root, rel, newest, self.filled, self.locks, self.hash)
             }
         };
         let staged = self.stage.join(format!("cache-{nth}"));

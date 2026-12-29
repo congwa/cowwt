@@ -251,6 +251,131 @@ fn matching_dependencies_win_over_similar_sources() {
     assert_eq!(sb.status(&new), "");
 }
 
+/// 刚装完新依赖，或者开发服务器正在写 `.next`：主工作区的依赖与锁文件一致，不会因为还没有
+/// 安静下来就换成热基线里的旧依赖。
+#[test]
+fn just_upgraded_dependencies_win_over_a_quiet_baseline() {
+    let Some(sb) = sandbox() else { return };
+    let repo = node_repo(&sb);
+    cache(&repo, ".next", "old");
+    sb.baseline(&repo, &["refresh"]);
+    assert_eq!(sb.kept(&repo), [".next", DEPS]);
+    upgrade(&repo, "2");
+    sb.commit(&repo, "deps 2");
+    let new = sb.add(&repo, "installed");
+    assert_eq!(from(&new, DEPS).as_deref(), Some("2"));
+
+    aged(&repo.join(LOCK), 60);
+    aged(&repo.join(DEPS), 60);
+    install(&repo, ".next", "building");
+    let new = sb.add(&repo, "building");
+    assert_eq!(from(&new, DEPS).as_deref(), Some("2"));
+
+    // 克隆期间 `.next` 又变了：少带它一项，也不换成旧依赖。
+    for name in ["../installed", "../building"] {
+        ok(&sb.native(&repo, &["worktree", "remove", "--force", name]));
+    }
+    install(&repo, ".next", "building");
+    let args = ["worktree", "add", "../torn"];
+    let run = sb.pause_at(&repo, "git", &args, "capture.cloned");
+    write(&repo.join(".next/more"), "more");
+    ok(&run.resume());
+    let new = sb.root.join("torn");
+    assert_eq!(from(&new, DEPS).as_deref(), Some("2"));
+    assert!(!new.join(".next").exists());
+    assert_eq!(sb.status(&new), "");
+}
+
+/// 第一份副本丢了一项，换来源时又发现更深处的缓存：当时的清单里没有它。
+#[cfg(unix)]
+#[test]
+fn caches_discovered_after_the_first_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    write(&repo.join("a/b/c/x.txt"), "x");
+    sb.commit(&repo, "deep");
+    let wt = sb.add(&repo, "wt");
+    let deep = "a/b/c/node_modules";
+    for name in [DEPS, "target", deep] {
+        cache(&wt, name, "worktree");
+    }
+    cache(&repo, DEPS, "main");
+    cache(&repo, "target", "main");
+    // 主工作区更新，先选它；其中一个目录读不了，只有采集时才知道。
+    let locked = repo.join("node_modules/dep/a/b/c");
+    std::fs::create_dir_all(&locked).unwrap();
+    aged(&repo.join(DEPS), 30);
+    aged(&repo.join("target"), 30);
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&locked, mode).unwrap();
+    };
+    allow(0o000);
+    let is_unreadable = std::fs::read_dir(&locked).is_err();
+    let out = sb.git(&repo, &["worktree", "add", "../new"]);
+    allow(0o755);
+    ok(&out);
+    if !is_unreadable {
+        return;
+    }
+    let new = sb.root.join("new");
+    for name in [DEPS, "target", deep] {
+        assert_eq!(from(&new, name).as_deref(), Some("worktree"), "{name}");
+    }
+    assert_eq!(sb.status(&new), "");
+}
+
+/// 一个工作区的提交缺少对象：只有它排到最后，别的来源照常可用。
+#[test]
+fn a_commit_with_missing_objects_only_affects_itself() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    let wt = sb.add(&repo, "wt");
+    write(&wt.join("own/deep/x.txt"), "only here");
+    sb.commit(&wt, "own");
+    let args = ["rev-parse", "wt:own"];
+    let id = text(&ok(&sb.native(&repo, &args)).stdout);
+    let id = id.trim();
+    let object = repo.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let _ = std::fs::remove_file(&object);
+    assert!(!object.exists());
+    cache(&repo, DEPS, "main");
+    let new = sb.add(&repo, "new");
+    assert_eq!(from(&new, DEPS).as_deref(), Some("main"));
+    assert!(sb.cloned(&repo.join("a.txt"), &new.join("a.txt")));
+    let said = sb.baseline(&repo, &["refresh"]);
+    assert!(said.contains("缓存取自"), "{said}");
+    assert_eq!(sb.kept(&repo), [DEPS]);
+}
+
+/// 两个目录的名字只差大小写，各有一份规则文件：不区分大小写的卷上照样能更新热基线。
+#[test]
+fn rule_files_that_differ_only_in_case() {
+    let Some(sb) = sandbox() else { return };
+    let repo = sb.repo("repo");
+    let blob = sb.root.join("rules");
+    write(&blob, "out/\n");
+    let args = ["hash-object", "-w", "../rules"];
+    let id = text(&ok(&sb.native(&repo, &args)).stdout);
+    for dir in ["Docs", "docs"] {
+        let item = format!("100644,{},{dir}/.gitignore", id.trim());
+        let args = ["update-index", "--add", "--cacheinfo", &item];
+        ok(&sb.native(&repo, &args));
+    }
+    ok(&sb.native(&repo, &["commit", "-qm", "rules"]));
+    ok(&sb.native(&repo, &["checkout", "-qf", "HEAD"]));
+    cache(&repo, DEPS, "main");
+    sb.baseline(&repo, &["refresh"]);
+    assert_eq!(sb.kept(&repo), [DEPS]);
+    let wt = sb.add(&repo, "wt");
+    install(&wt, DEPS, "worktree");
+    let args = ["remove", "--warm", "--force", "../wt"];
+    ok(&sb.cowwt(&repo, &args));
+    let tree = sb.kept_tree(&repo).unwrap();
+    assert_eq!(from(&tree, DEPS).as_deref(), Some("worktree"));
+}
+
 /// 拉取了新的锁文件却没有重新安装：装着的依赖不算与锁文件一致。
 #[test]
 fn a_new_lock_file_says_nothing_about_old_dependencies() {

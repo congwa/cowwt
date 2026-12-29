@@ -8,7 +8,8 @@ use crate::git::index::HashKind;
 use cowwt_decide::Time;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const KINDS: [(&str, &[&str]); 3] = [
     (
@@ -86,18 +87,46 @@ fn nearest<T>(cache: &str, get: impl Fn(&str) -> Option<T>) -> Vec<(String, T)> 
         .unwrap_or_default()
 }
 
-/// 工作区里当前的锁文件，以及其中最近的修改时间。没有锁文件时为 `None`。
-pub(super) fn current(root: &Path, cache: &str, hash: HashKind) -> Option<(Vec<LockFile>, Time)> {
-    let found = nearest(cache, |path| {
-        let at = root.join(path);
-        let id = FileId::read(&at).ok().filter(FileId::is_file)?;
-        Some((ids(&std::fs::read(&at).ok()?, hash), id.mtime))
-    });
-    let latest = found.iter().map(|(_, (_, at))| *at).max()?;
-    let files = found
-        .into_iter()
-        .map(|(path, (ids, _))| LockFile { path, ids });
-    Some((files.collect(), latest))
+/// 读不了时为 `None`。
+type Ids = Arc<OnceLock<Option<Vec<String>>>>;
+
+/// 工作区里的锁文件。许多缓存往往依据同一份，内容编号只在文件变过之后才重新计算。
+#[derive(Debug, Default)]
+pub(crate) struct LockFiles(Mutex<HashMap<PathBuf, (FileId, Ids)>>);
+
+impl LockFiles {
+    /// `cache` 当前依据的锁文件，以及其中最近的修改时间。没有锁文件时为 `None`。
+    pub(super) fn current(
+        &self,
+        root: &Path,
+        cache: &str,
+        hash: HashKind,
+    ) -> Option<(Vec<LockFile>, Time)> {
+        let found = nearest(cache, |path| {
+            let at = root.join(path);
+            let id = FileId::read(&at).ok().filter(FileId::is_file)?;
+            Some((self.ids(at, id, hash)?, id.mtime))
+        });
+        let latest = found.iter().map(|(_, (_, at))| *at).max()?;
+        let files = found
+            .into_iter()
+            .map(|(path, (ids, _))| LockFile { path, ids });
+        Some((files.collect(), latest))
+    }
+
+    fn ids(&self, at: PathBuf, id: FileId, hash: HashKind) -> Option<Vec<String>> {
+        let slot = {
+            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let (seen, slot) = all.entry(at.clone()).or_insert((id, Ids::default()));
+            if *seen != id {
+                (*seen, *slot) = (id, Ids::default());
+            }
+            slot.clone()
+        };
+        // 不在锁里读：不同的文件可以同时计算，同一份的等第一个算完。
+        slot.get_or_init(|| Some(ids(&std::fs::read(&at).ok()?, hash)))
+            .clone()
+    }
 }
 
 fn ids(content: &[u8], hash: HashKind) -> Vec<String> {
@@ -138,6 +167,11 @@ impl Target {
         Self(found)
     }
 
+    /// 目标提交里有 `cache` 依据的锁文件；没有时怎样都不一致。
+    pub fn has(&self, cache: &str) -> bool {
+        !nearest(cache, |path| self.0.get(path)).is_empty()
+    }
+
     /// 装 `cache` 时依据的 `files` 与目标提交里的完全相同。没有锁文件的算不一致。
     pub fn agrees(&self, cache: &str, files: &[LockFile]) -> bool {
         let wanted = nearest(cache, |path| self.0.get(path));
@@ -167,7 +201,43 @@ mod tests {
     }
 
     fn found(root: &Path, cache: &str) -> Vec<LockFile> {
-        current(root, cache, HashKind::Sha1).map_or_else(Vec::new, |(files, _)| files)
+        let all = LockFiles::default();
+        let found = all.current(root, cache, HashKind::Sha1);
+        found.map_or_else(Vec::new, |(files, _)| files)
+    }
+
+    #[test]
+    fn a_shared_lock_file_is_read_once_until_it_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "package-lock.json", "1");
+        let all = LockFiles::default();
+        let look = |cache: &str| {
+            let (files, _) = all.current(root, cache, HashKind::Sha1).unwrap();
+            files
+        };
+        let slot = || {
+            let all = all.0.lock().unwrap();
+            assert_eq!(all.len(), 1);
+            all.values().next().unwrap().1.clone()
+        };
+        let before = look("node_modules");
+        let first = slot();
+        for i in 0..10 {
+            assert_eq!(look(&format!("packages/{i}/node_modules")), before);
+        }
+        assert!(Arc::ptr_eq(&first, &slot()));
+        write(root, "package-lock.json", "22");
+        assert_ne!(look("node_modules"), before);
+        assert!(!Arc::ptr_eq(&first, &slot()));
+    }
+
+    #[test]
+    fn knows_whether_the_target_has_lock_files() {
+        let goal = target(&[("package-lock.json", "p")]);
+        assert!(goal.has("node_modules") && goal.has("a/b/node_modules"));
+        assert!(!goal.has("target") && !goal.has(".next"));
+        assert!(!target(&[]).has("node_modules"));
     }
 
     #[test]

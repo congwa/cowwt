@@ -13,7 +13,8 @@ const MAX_COPIES: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     pub source: usize,
-    /// 每一项缓存有没有带入，与 [`Facts::fits`] 一一对应。来源在采集途中失效时全部没有。
+    /// 每一项缓存有没有带入，次序与 [`Facts::fits`] 相同。来源在采集途中失效时全部没有。
+    /// 采集之后事实表里还会多出别处的缓存，它们不在其中，就是没有带入。
     pub brought: Vec<bool>,
 }
 
@@ -66,7 +67,7 @@ pub enum Reason {
     NothingNew,
     /// 按这一条规则排在选中的来源之后。
     Behind(Rule),
-    /// 采集过，得到的缓存不比选中的多，或不再满足条件。
+    /// 采集过，得到的缓存不比选中的好，或不再满足条件。
     FewerBrought,
 }
 
@@ -125,7 +126,10 @@ impl<'a> View<'a> {
 
     fn carries(&self, cache: usize) -> bool {
         match self.brought {
-            Some(brought) => brought[cache] && self.facts.fits[cache].allows(),
+            Some(brought) => {
+                let is_brought = brought.get(cache).is_some_and(|b| *b);
+                is_brought && self.facts.fits[cache].allows()
+            }
             None => self.facts.carries(self.at, cache),
         }
     }
@@ -136,6 +140,12 @@ impl<'a> View<'a> {
 
     fn count(&self) -> usize {
         self.all().filter(|&i| self.carries(i)).count()
+    }
+
+    /// 副本得到了多少，与 [`Rank::assured`] 比较。
+    fn gained(&self) -> (usize, usize) {
+        let matching = self.all().filter(|&i| self.matches(i)).count();
+        (matching, self.count())
     }
 
     fn all(&self) -> core::ops::Range<usize> {
@@ -312,15 +322,25 @@ impl Chooser<'_> {
         (0..self.facts.sources.len()).filter(|&at| self.barred(at).is_none())
     }
 
-    fn brought(&self, nth: usize) -> usize {
-        View::copy(self.facts, &self.held[nth]).count()
+    fn copy(&self, nth: usize) -> View<'_> {
+        View::copy(self.facts, &self.held[nth])
+    }
+
+    /// 采集 `at` 有把握得到比第一份副本更好的。
+    fn beats_first(&self, at: usize) -> bool {
+        Rank::of(self.facts, at).assured() > self.copy(0).gained()
+    }
+
+    /// 两份副本里更好的那一份，不相上下时用第一份。
+    fn better_copy(&self) -> usize {
+        usize::from(self.copy(1).gained() > self.copy(0).gained())
     }
 
     /// 新建与补缓存。
     fn nearest(&self) -> Step {
         let is_fill = self.intent == Intent::Fill;
         let done = |nth: usize| {
-            if is_fill && self.brought(nth) == 0 {
+            if is_fill && self.copy(nth).count() == 0 {
                 Step::Stop(Refusal::NoCaches)
             } else {
                 Step::Use(nth)
@@ -333,10 +353,9 @@ impl Chooser<'_> {
                 Refusal::NoSource
             })),
             [first] => {
-                let mine = self.brought(0);
                 let better = || {
                     self.open()
-                        .filter(|&at| at != first.source && Rank::of(self.facts, at).intact > mine)
+                        .filter(|&at| at != first.source && self.beats_first(at))
                 };
                 // 热基线不会变化，持有期间也不会消失。
                 match self.old {
@@ -344,7 +363,7 @@ impl Chooser<'_> {
                     _ => self.best(better()).unwrap_or_else(|| done(0)),
                 }
             }
-            _ => done(usize::from(self.brought(1) > self.brought(0))),
+            _ => done(self.better_copy()),
         }
     }
 
@@ -407,21 +426,20 @@ impl Chooser<'_> {
             None if self.held.is_empty() => Step::Stop(Refusal::NoSource),
             None => Step::Stop(Refusal::Unfit),
         };
-        let trees = |least: Option<usize>| {
+        let trees = || {
             self.open()
                 .filter(|&at| self.source(at).kind == Kind::Worktree)
                 .filter(|&at| self.held.iter().all(|h| h.source != at))
-                .filter(move |&at| least.is_none_or(|n| Rank::of(self.facts, at).intact > n))
         };
         match self.held.len() {
-            0 => self.best(trees(None)).unwrap_or_else(fallback),
+            0 => self.best(trees()).unwrap_or_else(fallback),
             1 if good(0) => self
-                .best(trees(Some(self.brought(0))))
+                .best(trees().filter(|&at| self.beats_first(at)))
                 .unwrap_or(Step::Use(0)),
             1 if itself.is_some() => fallback(),
-            1 => self.best(trees(None)).unwrap_or_else(fallback),
+            1 => self.best(trees()).unwrap_or_else(fallback),
             _ => match (good(0), good(1)) {
-                (true, true) => Step::Use(usize::from(self.brought(1) > self.brought(0))),
+                (true, true) => Step::Use(self.better_copy()),
                 (true, false) => Step::Use(0),
                 (false, true) => Step::Use(1),
                 (false, false) if self.old.is_some() && !self.is_stale() => {

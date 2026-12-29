@@ -74,6 +74,8 @@ pub(crate) struct Table<'a> {
     /// 与 `facts.sources` 一一对应。
     pub sites: Vec<Site>,
     locks: locks::Target,
+    /// 各工作区里当前的锁文件。
+    pub lock_files: locks::LockFiles,
     /// 已经实测过的卷。
     clones: HashMap<u64, bool>,
 }
@@ -136,6 +138,7 @@ impl<'a> Table<'a> {
             caches: Vec::new(),
             sites: Vec::new(),
             locks: locks::Target::default(),
+            lock_files: locks::LockFiles::default(),
             clones: HashMap::new(),
         };
         for (donor, identity, is_marked) in seen {
@@ -336,11 +339,14 @@ impl<'a> Table<'a> {
             State::Absent | State::Empty => Matching::Differs,
             State::Changing | State::Intact if agrees(&detail.locks) => Matching::Same,
             State::Changing | State::Intact => Matching::Differs,
+            // 目标里没有它的锁文件，或者还没有查到：不必读工作区里的，它们可能很大。
+            State::Present if !self.locks.has(name) => Matching::Differs,
             // 还没有细看：记录里的与当前的锁文件都和目标不同时，已经能确定不一致。
             State::Present => {
                 let recorded = site.filled.untouched(name, EARLIEST).map(|u| u.locks());
                 let current = || {
-                    let found = locks::current(&site.donor.root, name, self.repo.hash);
+                    let root = &site.donor.root;
+                    let found = self.lock_files.current(root, name, self.repo.hash);
                     found.is_some_and(|(files, _)| agrees(&files))
                 };
                 if recorded.is_some_and(|files| agrees(&files)) || current() {
@@ -378,7 +384,8 @@ impl<'a> Table<'a> {
             let (site, name) = (&self.sites[at], &self.caches[i]);
             let root = &site.donor.root;
             let skip = |inner: &Path| skipped(root, name, inner, self.cfg, &self.roots);
-            let detail = cache::examine(root, name, &site.filled, self.repo.hash, &skip);
+            let (filled, locks) = (&site.filled, &self.lock_files);
+            let detail = cache::examine(root, name, filled, locks, self.repo.hash, &skip);
             Ok((at, i, detail))
         })?;
         for (at, i, detail) in found {
@@ -577,9 +584,9 @@ impl<'a> Table<'a> {
     /// 切换前后相比，不再带着、变旧、变得与锁文件不一致的缓存。
     pub fn losses(&self, source: usize, held: &Held) -> Shortfall {
         let mut facts = self.facts.clone();
-        for (i, brought) in held.brought.iter().enumerate() {
-            if !brought {
-                facts.sources[source].caches[i] = Cache::ABSENT;
+        for (i, cache) in facts.sources[source].caches.iter_mut().enumerate() {
+            if !held.brought.get(i).is_some_and(|b| *b) {
+                *cache = Cache::ABSENT;
             }
         }
         cowwt_decide::shortfall(&facts, source)

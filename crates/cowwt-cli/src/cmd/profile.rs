@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use cowwt_core::config::{home, user_home};
-use cowwt_core::fs::write_atomic;
+use cowwt_core::fs::{canonical, copy_file, write_atomic};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -79,8 +79,9 @@ pub fn backup(path: &Path) -> Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let dir = home().join("backups");
     std::fs::create_dir_all(&dir)?;
-    cowwt_core::fs::copy_file(
-        path,
+    // 用 dotfiles 仓库管理时它是链接，备份的是它指向的内容。
+    copy_file(
+        &canonical(path),
         &dir.join(format!("{}.{stamp}", name.trim_start_matches('.'))),
     )?;
     Ok(())

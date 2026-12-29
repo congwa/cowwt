@@ -16,6 +16,7 @@ use crate::evidence::Rules;
 use crate::facts::baseline::{self, Reading};
 use crate::facts::fit::may_contain;
 use crate::facts::{checkout_config_in, wanted, Site, Table};
+use crate::fs::{canonical, overlay, Why};
 use crate::relocate::Move;
 use crate::{checkpoint, interrupt, txn, ui};
 use anyhow::Result;
@@ -174,12 +175,22 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
     let clones = storage == Storage::Clone;
     let target = place.filter(|_| clones).map(|_| table.commit());
     let listed = source::list(&repo.git, donor, repo.hash, target, &state)?;
-    let (mut listing, _written_by_git) = listed.partial();
+    // 被跟踪的内容里没能列出的，由 git 写出。
+    let (mut listing, gaps) = listed.partial();
     out.unknown = listing.unknown().to_vec();
     checkpoint::reach("capture.listed");
 
     if table.wants_caches() {
-        let found = candidates(&donor.root, &out.unknown, cfg).into_iter();
+        // 不受跟踪的挂载点里也可能有缓存，能不能带由 `From` 判断。
+        let mounts = gaps
+            .into_iter()
+            .filter(|gap| matches!(gap.why, Why::OtherVolume) && !listing.tracks(&gap.rel));
+        let mut unknown = out.unknown.clone();
+        unknown.extend(mounts.map(|gap| Unknown {
+            rel: gap.rel,
+            is_dir: true,
+        }));
+        let found = candidates(&donor.root, &unknown, cfg).into_iter();
         let names: Vec<String> = found
             .filter(|u| u.is_dir)
             .map(|u| crate::facts::cache::slashed(&u.rel))
@@ -187,6 +198,13 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
             .collect();
         checkpoint::reach("add.caching");
         let record = |rel: &str| table.recorded(source, rel);
+        let mounts: Vec<PathBuf> = if storage == Storage::Copy {
+            let mine = overlay::load(&state).into_iter();
+            let live = mine.filter(overlay::Mount::is_mounted);
+            live.map(|m| canonical(&m.target)).collect()
+        } else {
+            Vec::new()
+        };
         let from = From {
             root: &donor.root,
             cfg,
@@ -199,8 +217,10 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
             },
             registered: order.registered,
             filled: &site.filled,
+            locks: &table.lock_files,
             hash: repo.hash,
             record: site.pin.is_some().then_some(&record),
+            mounts: &mounts,
             is_elsewhere: &|rel| table.is_elsewhere(source, rel),
         };
         (out.caches, out.lost) = from.take(&names)?;

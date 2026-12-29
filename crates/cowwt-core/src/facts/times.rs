@@ -119,7 +119,10 @@ mod tests {
             set_mtime(&at.join(dir), time).unwrap();
         }
         let disk = on_disk(&at, &|_| false).unwrap();
-        let listed = scan(&at, &|_| false).unwrap().complete().unwrap();
+        let listed = scan(&at, &|_| false)
+            .unwrap()
+            .complete(|_, _| true)
+            .unwrap();
         let own = FileId::read(&at).unwrap().mtime;
         assert_eq!(disk, in_scan(&listed, own));
         disk / NANOS

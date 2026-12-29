@@ -109,8 +109,8 @@ fn passed(reason: &Reason) -> &'static str {
             ),
         },
         Reason::FewerBrought => pick(
-            "实际带入的缓存没有更多",
-            "it did not bring along more caches",
+            "实际带入的缓存没有更好",
+            "it did not bring along better caches",
         ),
     }
 }

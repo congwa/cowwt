@@ -86,6 +86,19 @@ impl Listing {
         &self.index
     }
 
+    /// `rel` 被跟踪，或者下面有被跟踪的内容。
+    pub fn tracks(&self, rel: &Path) -> bool {
+        let mut dir = &self.tree;
+        let mut parts = rel.iter().peekable();
+        while let Some(name) = parts.next() {
+            match dir.dirs.get(name) {
+                Some(below) => dir = below,
+                None => return parts.peek().is_none() && dir.files.contains_key(name),
+            }
+        }
+        true
+    }
+
     /// 源索引中的条目总数。
     pub fn total(&self) -> usize {
         self.index.entries.len()

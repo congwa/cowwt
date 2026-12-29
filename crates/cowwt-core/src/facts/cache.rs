@@ -1,7 +1,7 @@
 //! 一项缓存处于什么状态。其他地方不再自行判断。
 
 use super::carried::{Carried, Filled};
-use super::locks::{self, LockFile};
+use super::locks::{LockFile, LockFiles};
 use super::times;
 use crate::config::Config;
 use crate::fs::{bulk, Kind};
@@ -114,6 +114,7 @@ pub(super) fn examine(
     root: &Path,
     cache: &str,
     filled: &Filled,
+    locks: &LockFiles,
     hash: HashKind,
     skip: &dyn Fn(&Path) -> bool,
 ) -> Detail {
@@ -129,7 +130,7 @@ pub(super) fn examine(
         return absent(state);
     }
     match times::on_disk(&at, skip) {
-        Ok(newest) => describe(root, cache, newest, filled, hash),
+        Ok(newest) => describe(root, cache, newest, filled, locks, hash),
         Err(_) => absent(State::Absent),
     }
 }
@@ -140,6 +141,7 @@ pub(crate) fn describe(
     cache: &str,
     newest: Time,
     filled: &Filled,
+    locks: &LockFiles,
     hash: HashKind,
 ) -> Detail {
     let untouched = filled.untouched(cache, newest);
@@ -147,7 +149,7 @@ pub(crate) fn describe(
     let (changed, locks) = match untouched {
         Some(before) => (before.changed(), before.locks()),
         None => {
-            let current = locks::current(root, cache, hash);
+            let current = locks.current(root, cache, hash);
             let known = current.filter(|(_, at)| *at <= newest.saturating_add(LOCK_LAG));
             (newest, known.map_or_else(Vec::new, |(files, _)| files))
         }
@@ -206,7 +208,9 @@ mod tests {
     }
 
     fn look(root: &Path, cache: &str) -> Detail {
-        examine(root, cache, &Filled::Never, HashKind::Sha1, &|_| false)
+        let locks = LockFiles::default();
+        let filled = &Filled::Never;
+        examine(root, cache, filled, &locks, HashKind::Sha1, &|_| false)
     }
 
     #[test]

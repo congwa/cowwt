@@ -63,9 +63,9 @@ impl<T> Scanned<T> {
         Self { found, gaps }
     }
 
-    /// 要的是完整的清单：有任何缺口就整个失败。
-    pub fn complete(self) -> Result<T, Gap> {
-        match self.gaps.into_iter().next() {
+    /// 要的是完整的清单：有 `matters` 认为要紧的缺口就整个失败。
+    pub fn complete(self, matters: impl Fn(&T, &Gap) -> bool) -> Result<T, Gap> {
+        match self.gaps.into_iter().find(|g| matters(&self.found, g)) {
             Some(gap) => Err(gap),
             None => Ok(self.found),
         }
@@ -255,7 +255,10 @@ mod tests {
         let _socket = UnixListener::bind(root.join("a/s")).unwrap();
         let look = || scan(root, &|_| false).unwrap();
 
-        assert!(matches!(look().complete().unwrap_err().why, Why::Special));
+        assert!(matches!(
+            look().complete(|_, _| true).unwrap_err().why,
+            Why::Special
+        ));
         assert_eq!(look().sound().unwrap().files, [Path::new("a/file")]);
 
         let shut = root.join("a/b");

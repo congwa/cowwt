@@ -190,7 +190,10 @@ mod tests {
     }
 
     fn whole(root: &Path) -> TreeScan {
-        scan(root, &|_| false).unwrap().complete().unwrap()
+        scan(root, &|_| false)
+            .unwrap()
+            .complete(|_, _| true)
+            .unwrap()
     }
 
     #[test]
