@@ -3,6 +3,7 @@
 //! 时间只说明哪一项装得晚，不说明装的是什么：在较旧的提交上重新安装一次，旧依赖的时间
 //! 反而最晚。所以有锁文件的缓存先比较锁文件，再比较时间。
 
+use super::installed::{Install, Installs};
 use crate::fs::FileId;
 use crate::git::index::HashKind;
 use cowwt_decide::Time;
@@ -44,7 +45,7 @@ pub struct LockFile {
     pub ids: Vec<String>,
 }
 
-fn names(cache: &str) -> &'static [&'static str] {
+pub(super) fn names(cache: &str) -> &'static [&'static str] {
     let name = cache.rsplit('/').next().unwrap_or(cache);
     KINDS
         .iter()
@@ -53,7 +54,7 @@ fn names(cache: &str) -> &'static [&'static str] {
 }
 
 /// 缓存所在的目录及其各级上级目录，从近到远；根目录是空字符串。
-fn above(cache: &str) -> impl Iterator<Item = &str> {
+pub(super) fn above(cache: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(cache);
     std::iter::from_fn(move || {
         let at = rest?;
@@ -63,7 +64,7 @@ fn above(cache: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn joined(dir: &str, name: &str) -> String {
+pub(super) fn joined(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
     } else {
@@ -92,9 +93,17 @@ type Ids = Arc<OnceLock<Option<Vec<String>>>>;
 
 /// 工作区里的锁文件。许多缓存往往依据同一份，内容编号只在文件变过之后才重新计算。
 #[derive(Debug, Default)]
-pub(crate) struct LockFiles(Mutex<HashMap<PathBuf, (FileId, Ids)>>);
+pub(crate) struct LockFiles {
+    known: Mutex<HashMap<PathBuf, (FileId, Ids)>>,
+    installs: Installs,
+}
 
 impl LockFiles {
+    /// 见 [`Installs::find`]。
+    pub fn install(&self, root: &Path, cache: &str) -> Option<Arc<Install>> {
+        self.installs.find(root, cache)
+    }
+
     /// `cache` 当前依据的锁文件，以及其中最近的修改时间。没有锁文件时为 `None`。
     pub(super) fn current(
         &self,
@@ -116,7 +125,7 @@ impl LockFiles {
 
     fn ids(&self, at: PathBuf, id: FileId, hash: HashKind) -> Option<Vec<String>> {
         let slot = {
-            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut all = self.known.lock().unwrap_or_else(PoisonError::into_inner);
             let (seen, slot) = all.entry(at.clone()).or_insert((id, Ids::default()));
             if *seen != id {
                 (*seen, *slot) = (id, Ids::default());
@@ -149,32 +158,39 @@ fn ids(content: &[u8], hash: HashKind) -> Vec<String> {
 
 /// 目标提交里的锁文件：路径到内容编号。
 #[derive(Debug, Default, Clone)]
-pub(super) struct Target(HashMap<String, String>);
+pub(crate) struct Target {
+    found: HashMap<String, String>,
+    /// 已经查询过的路径。
+    asked: BTreeSet<String>,
+}
 
 impl Target {
-    /// 比较这些缓存需要在目标提交里查询的路径。
-    pub fn questions<'a>(caches: impl Iterator<Item = &'a str>) -> Vec<String> {
+    /// 比较这些缓存还需要在目标提交里查询的路径。
+    pub fn questions<'a>(&self, caches: impl Iterator<Item = &'a str>) -> Vec<String> {
         let mut out = BTreeSet::new();
         for cache in caches {
             for dir in above(cache) {
                 out.extend(names(cache).iter().map(|name| joined(dir, name)));
             }
         }
+        out.retain(|path| !self.asked.contains(path));
         out.into_iter().collect()
     }
 
-    pub fn new(found: HashMap<String, String>) -> Self {
-        Self(found)
+    /// 记下对 `questions` 的回答。
+    pub fn add(&mut self, questions: Vec<String>, found: HashMap<String, String>) {
+        self.asked.extend(questions);
+        self.found.extend(found);
     }
 
-    /// 目标提交里有 `cache` 依据的锁文件；没有时怎样都不一致。
+    /// 目标提交里有 `cache` 依据的锁文件；没有时无从比较。
     pub fn has(&self, cache: &str) -> bool {
-        !nearest(cache, |path| self.0.get(path)).is_empty()
+        !nearest(cache, |path| self.found.get(path)).is_empty()
     }
 
     /// 装 `cache` 时依据的 `files` 与目标提交里的完全相同。没有锁文件的算不一致。
     pub fn agrees(&self, cache: &str, files: &[LockFile]) -> bool {
-        let wanted = nearest(cache, |path| self.0.get(path));
+        let wanted = nearest(cache, |path| self.found.get(path));
         !wanted.is_empty()
             && wanted.len() == files.len()
             && wanted.iter().all(|(path, id)| {
@@ -197,7 +213,9 @@ mod tests {
     fn target(files: &[(&str, &str)]) -> Target {
         let id = |text: &str| ids(text.as_bytes(), HashKind::Sha1).remove(0);
         let found = files.iter().map(|(p, t)| ((*p).to_owned(), id(t)));
-        Target::new(found.collect())
+        let mut out = Target::default();
+        out.add(Vec::new(), found.collect());
+        out
     }
 
     fn found(root: &Path, cache: &str) -> Vec<LockFile> {
@@ -217,7 +235,7 @@ mod tests {
             files
         };
         let slot = || {
-            let all = all.0.lock().unwrap();
+            let all = all.known.lock().unwrap();
             assert_eq!(all.len(), 1);
             all.values().next().unwrap().1.clone()
         };
@@ -298,7 +316,12 @@ mod tests {
 
     #[test]
     fn asks_about_every_level_once() {
-        let all = Target::questions(["a/b/target", "target", ".next"].into_iter());
+        let mut goal = Target::default();
+        let caches = || ["a/b/target", "target", ".next"].into_iter();
+        let all = goal.questions(caches());
         assert_eq!(all, ["Cargo.lock", "a/Cargo.lock", "a/b/Cargo.lock"]);
+        goal.add(all, HashMap::new());
+        assert!(goal.questions(caches()).is_empty());
+        assert_eq!(goal.questions(["c/target"].into_iter()), ["c/Cargo.lock"]);
     }
 }

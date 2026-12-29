@@ -79,6 +79,16 @@ pub fn terminate(child: &std::process::Child) {
     let _ = child;
 }
 
+/// 立即结束自成一组的子进程，以及它启动的全部进程。
+pub fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: 子进程尚未被回收，组号就是它的进程号，不会被复用。
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
 /// 阻塞等待子进程退出，同时能被信号唤醒，不需要轮询。
 #[cfg(unix)]
 pub struct Waiter {

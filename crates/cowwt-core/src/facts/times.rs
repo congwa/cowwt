@@ -1,6 +1,7 @@
-//! 一项缓存最近变化与安装的时间，只看目录与包管理器自己的标记的修改时间。
+//! 一项缓存最近变化的时间，只看目录的修改时间。
 
 use super::cache::VOLATILE;
+use super::installed::{is_by_tool, MODULES, NPM_MARKER};
 use crate::fs::{bulk, FileId, Kind, TreeScan};
 use cowwt_decide::{Time, EARLIEST};
 use std::ffi::{OsStr, OsString};
@@ -11,26 +12,9 @@ const DEPTH: usize = 2;
 /// Python 虚拟环境的包在更深处。
 const PACKAGES: &str = "site-packages";
 
-const MODULES: &str = "node_modules";
 /// `node_modules` 里由包管理器建立的隐藏目录。其余隐藏目录都是别的工具放进来的，例如
 /// `.vite-temp`、`.prisma`，它们变了不代表重新装过依赖。
 const INSTALLED: [&str; 4] = [".bin", ".pnpm", ".store", ".bun"];
-/// npm、pnpm、yarn 1 与 yarn 2 以上各自在装完时改写的标记。
-const MARKERS: [&str; 4] = [
-    ".package-lock.json",
-    ".modules.yaml",
-    ".yarn-integrity",
-    ".yarn-state.yml",
-];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Times {
-    /// 最近一次变化。
-    pub changed: Time,
-    /// 最近一次由包管理器装完；没有它的标记时就是 `changed`。
-    pub installed: Time,
-}
-
 /// 参与比较的目录，相对缓存目录，以及修改时间。
 type Dirs = Vec<(PathBuf, Time)>;
 
@@ -93,38 +77,57 @@ impl View {
             || is_foreign && !INSTALLED.iter().any(|own| name == *own)
     }
 
-    fn is_marker(self, name: &OsStr) -> bool {
-        self.is_modules && MARKERS.iter().any(|m| name == *m)
+    /// npm 的标记列出了每一个包，之后会逐个核对，不必看根目录自己的修改时间。
+    fn is_listed(self, name: &OsStr, id: &FileId) -> bool {
+        self.is_modules && id.is_file() && name == NPM_MARKER
     }
+}
+
+/// `node_modules` 里由包管理器建立的隐藏条目。
+pub(super) fn is_installed(name: &OsStr) -> bool {
+    INSTALLED.iter().any(|own| name == *own)
+}
+
+/// `rel`（相对 `node_modules`）在别的工具建立的目录里，或者就是那样的目录。
+pub(super) fn is_foreign(rel: &Path) -> bool {
+    let mut is_in_modules = true;
+    rel.components().any(|part| {
+        let name = part.as_os_str();
+        let is_hidden = || name.to_string_lossy().starts_with('.');
+        let is_volatile = VOLATILE.iter().any(|v| name == *v);
+        let found = is_volatile || is_in_modules && is_hidden() && !is_installed(name);
+        is_in_modules = name == MODULES;
+        found
+    })
+}
+
+pub(super) fn has_dir(scan: &TreeScan, rel: &Path) -> bool {
+    let order = |d: &PathBuf| d.as_os_str().cmp(rel.as_os_str());
+    scan.dirs.binary_search_by(order).is_ok()
 }
 
 /// 取其中最晚的。直接包含易变目录的那一层不算：工具随时会在里面新建或重建它们，那不
 /// 代表缓存本身变了。只在轮到某一层时才去看它包含什么，绝大多数目录不必打开。
-fn latest(mut dirs: Dirs, marker: Option<Time>, holds_volatile: impl Fn(&Path) -> bool) -> Times {
+fn latest(mut dirs: Dirs, is_exempt: impl Fn(&Path, Time) -> bool) -> Time {
     dirs.sort_unstable_by_key(|(_, at)| std::cmp::Reverse(*at));
-    let changed = dirs
-        .into_iter()
-        .find(|(rel, _)| !holds_volatile(rel))
-        .map_or(EARLIEST, |(_, at)| at);
-    let changed = marker.map_or(changed, |at| changed.max(at));
-    Times {
-        changed,
-        installed: marker.unwrap_or(changed),
-    }
+    dirs.into_iter()
+        .find(|(rel, at)| !is_exempt(rel, *at))
+        .map_or(EARLIEST, |(_, at)| at)
 }
 
-/// 直接读取磁盘上的缓存目录 `at`。`placed` 是带入它的时刻，不是带入的为 `None`。
+/// 直接读取磁盘上的缓存目录 `at`。`placed` 是带入它的时刻，不是带入的为 `None`；`since` 是
+/// `node_modules` 带入或装完的时刻，之后由别的工具引起的变化不算。
 pub(super) fn on_disk(
     at: &Path,
     placed: Option<Time>,
+    since: Option<Time>,
     skip: &dyn Fn(&Path) -> bool,
-) -> std::io::Result<Times> {
+) -> std::io::Result<Time> {
     let own = FileId::read(at)?.mtime;
     let view = View::of(at, own, placed);
     let mut dirs = vec![(PathBuf::new(), own)];
     let mut level = vec![PathBuf::new()];
-    let mut marker = None;
-    let mut is_shared = false;
+    let (mut is_shared, mut is_listed) = (false, false);
     for depth in 1..=view.depth() {
         let mut below = Vec::new();
         for dir in &level {
@@ -134,9 +137,7 @@ pub(super) fn on_disk(
                 found => found.unwrap_or_default(),
             };
             for (name, id) in found {
-                if depth == 1 && id.is_file() && view.is_marker(&name) {
-                    marker = marker.max(Some(id.mtime));
-                }
+                is_listed |= depth == 1 && view.is_listed(&name, &id);
                 if id.kind != Kind::Dir {
                     continue;
                 }
@@ -164,18 +165,30 @@ pub(super) fn on_disk(
             }
         }
     }
-    Ok(latest(dirs, marker, |rel| {
-        if rel == Path::new("") {
-            return is_shared;
+    let since = since.filter(|_| view.is_modules);
+    Ok(latest(dirs, |rel, time| {
+        let is_root = rel == Path::new("");
+        if is_root && is_listed {
+            return true;
+        }
+        if let Some(since) = since {
+            return is_by_tool(at, rel, time, since);
         }
         let dir = at.join(rel);
-        VOLATILE.iter().any(|name| dir.join(name).is_dir())
+        let mut volatile = VOLATILE.iter();
+        (is_root && is_shared) || (!is_root && volatile.any(|name| dir.join(name).is_dir()))
     }))
 }
 
-/// 由采集时的扫描得出，与 [`on_disk`] 的结论相同。`own` 是缓存目录 `cache` 自己的修改时间。
-pub(crate) fn in_scan(cache: &Path, scan: &TreeScan, own: Time, placed: Option<Time>) -> Times {
-    let view = View::of(cache, own, placed);
+/// 由采集时的扫描得出，与 [`on_disk`] 的结论相同。`own` 是缓存目录 `at` 自己的修改时间。
+pub(crate) fn in_scan(
+    at: &Path,
+    scan: &TreeScan,
+    own: Time,
+    placed: Option<Time>,
+    since: Option<Time>,
+) -> Time {
+    let view = View::of(at, own, placed);
     let is_venv = scan.files.iter().any(|f| f == Path::new("pyvenv.cfg"));
     let ignores = |rel: &Path| {
         let (dir, name) = (rel.parent(), rel.file_name());
@@ -193,23 +206,24 @@ pub(crate) fn in_scan(cache: &Path, scan: &TreeScan, own: Time, placed: Option<T
     };
     let below = scan.dirs.iter().zip(&scan.dir_times);
     let below = below.filter(|(rel, _)| counts(rel));
-    let mut dirs: Dirs = below.map(|(rel, at)| (rel.clone(), *at)).collect();
+    let mut dirs: Dirs = below.map(|(rel, time)| (rel.clone(), *time)).collect();
     dirs.push((PathBuf::new(), own));
     let is_top = |rel: &Path| rel.parent() == Some(Path::new(""));
-    let markers = scan.files.iter().zip(&scan.ids);
-    let markers =
-        markers.filter(|(f, _)| is_top(f) && f.file_name().is_some_and(|n| view.is_marker(n)));
-    let marker = markers.map(|(_, id)| id.mtime).max();
-    latest(dirs, marker, |rel| {
-        if rel == Path::new("") {
+    let mut files = scan.files.iter().zip(&scan.ids).filter(|(f, _)| is_top(f));
+    let is_listed = files.any(|(f, id)| view.is_listed(f.file_name().unwrap_or_default(), id));
+    let since = since.filter(|_| view.is_modules);
+    latest(dirs, |rel, time| {
+        let is_root = rel == Path::new("");
+        if is_root && is_listed {
+            return true;
+        }
+        if let Some(since) = since {
+            return is_by_tool(at, rel, time, since);
+        }
+        if is_root {
             return scan.dirs.iter().any(|d| is_top(d) && ignores(d));
         }
-        let by_name = |name: &&str| {
-            let path = rel.join(name);
-            let order = |d: &PathBuf| d.as_os_str().cmp(path.as_os_str());
-            scan.dirs.binary_search_by(order).is_ok()
-        };
-        VOLATILE.iter().any(by_name)
+        VOLATILE.iter().any(|name| has_dir(scan, &rel.join(name)))
     })
 }
 
@@ -223,12 +237,12 @@ mod tests {
 
     fn newest(dirs: &[(&str, u64)], files: &[&str]) -> i64 {
         let files: Vec<_> = files.iter().map(|f| (*f, 1)).collect();
-        times("cache", dirs, &files).0
+        times("cache", dirs, &files)
     }
 
     /// 在名为 `name` 的缓存里建立一批目录与文件并设定修改时间（秒），返回两种算法共同的
-    /// 结论：最近变化与最近装完的时间。
-    fn times(name: &str, dirs: &[(&str, u64)], files: &[(&str, u64)]) -> (i64, i64) {
+    /// 结论。
+    fn times(name: &str, dirs: &[(&str, u64)], files: &[(&str, u64)]) -> i64 {
         times_after(None, name, dirs, files)
     }
 
@@ -238,7 +252,7 @@ mod tests {
         name: &str,
         dirs: &[(&str, u64)],
         files: &[(&str, u64)],
-    ) -> (i64, i64) {
+    ) -> i64 {
         let placed = placed.map(|secs| secs * NANOS);
         let tmp = tempfile::tempdir().unwrap();
         let at = tmp.path().join(name);
@@ -256,14 +270,14 @@ mod tests {
         for (dir, secs) in order {
             set_mtime(&at.join(dir), after(secs)).unwrap();
         }
-        let disk = on_disk(&at, placed, &|_| false).unwrap();
+        let disk = on_disk(&at, placed, None, &|_| false).unwrap();
         let listed = scan(&at, &|_| false)
             .unwrap()
             .complete(|_, _| true)
             .unwrap();
         let own = FileId::read(&at).unwrap().mtime;
-        assert_eq!(disk, in_scan(Path::new(name), &listed, own, placed));
-        (disk.changed / NANOS, disk.installed / NANOS)
+        assert_eq!(disk, in_scan(&at, &listed, own, placed, None));
+        disk / NANOS
     }
 
     #[test]
@@ -312,54 +326,44 @@ mod tests {
     fn hidden_directories_of_other_tools_do_not_count() {
         for name in [".vite-temp", ".tmp", ".prisma", ".astro", ".cache"] {
             let dirs = [("", 9), (name, 9), ("dep", 3), (".bin", 4)];
-            assert_eq!(times(MODULES, &dirs, &[]), (4, 4), "{name}");
+            assert_eq!(times(MODULES, &dirs, &[]), 4, "{name}");
         }
         for name in INSTALLED {
             let dirs = [("", 2), (name, 9), ("dep", 3)];
-            assert_eq!(times(MODULES, &dirs, &[]), (9, 9), "{name}");
+            assert_eq!(times(MODULES, &dirs, &[]), 9, "{name}");
         }
         // 别的缓存里，隐藏目录照常算。
         let dirs = [("", 1), ("debug", 1), ("debug/.fingerprint", 7)];
-        assert_eq!(times("target", &dirs, &[]), (7, 7));
+        assert_eq!(times("target", &dirs, &[]), 7);
     }
 
+    /// npm 的标记列出了每一个包，根目录自己的时间说明不了更多。
     #[test]
-    fn markers_tell_when_dependencies_were_installed() {
-        for name in MARKERS {
-            let dirs = [("", 9), ("dep", 3), ("@s", 5)];
-            assert_eq!(times(MODULES, &dirs, &[(name, 4)]), (9, 4), "{name}");
-            let dirs = [("", 9), (".vite", 9), ("dep", 3)];
-            assert_eq!(times(MODULES, &dirs, &[(name, 4)]), (4, 4), "{name}");
-            assert_eq!(times("target", &dirs, &[(name, 4)]), (3, 3), "{name}");
-        }
+    fn a_list_of_packages_replaces_the_time_of_the_root() {
+        let dirs = [("", 9), ("@s", 4), ("dep", 3)];
+        assert_eq!(times(MODULES, &dirs, &[(".package-lock.json", 5)]), 4);
+        assert_eq!(times(MODULES, &dirs, &[(".modules.yaml", 5)]), 9);
+        assert_eq!(times("target", &dirs, &[(".package-lock.json", 5)]), 9);
     }
 
     /// 带入之后没有增减或换过包，就不再逐个看，装过的包仍然看得出来。
     #[test]
     fn untouched_modules_are_judged_as_a_whole() {
-        let look = |dirs: &[(&str, u64)], files: &[(&str, u64)]| {
-            let (changed, installed) = times_after(Some(5), MODULES, dirs, files);
-            (changed > 5, installed > 5)
-        };
+        let look = |dirs: &[(&str, u64)]| times_after(Some(5), MODULES, dirs, &[]) > 5;
         // 工具在某个包里写了东西。
-        let same = [("", 5), ("dep", 9), ("@s", 4), (".bin", 4)];
-        assert_eq!(look(&same, &[]), (false, false));
-        assert_eq!(look(&same, &[(".package-lock.json", 3)]), (false, false));
-        assert_eq!(look(&same, &[(".package-lock.json", 8)]), (true, true));
+        assert!(!look(&[("", 5), ("dep", 9), ("@s", 4), (".bin", 4)]));
         for changed in ["@s", ".pnpm"] {
-            assert_eq!(look(&[("", 5), (changed, 8)], &[]), (true, true));
+            assert!(look(&[("", 5), (changed, 8)]));
         }
         // 建立了隐藏目录，此时才需要逐个看。
-        let dirs = [("", 9), (".vite", 9), ("dep", 4)];
-        assert_eq!(look(&dirs, &[]), (false, false));
-        let dirs = [("", 9), (".vite", 9), ("dep", 8)];
-        assert_eq!(look(&dirs, &[]), (true, true));
+        assert!(!look(&[("", 9), (".vite", 9), ("dep", 4)]));
+        assert!(look(&[("", 9), (".vite", 9), ("dep", 8)]));
     }
 
     /// 包的数量不影响要打开的目录数。
     #[test]
     fn packages_are_not_opened() {
         let dirs = [("", 1), ("dep", 2), ("dep/lib", 9), ("@s", 3), ("@s/x", 9)];
-        assert_eq!(times(MODULES, &dirs, &[]), (3, 3));
+        assert_eq!(times(MODULES, &dirs, &[]), 3);
     }
 }

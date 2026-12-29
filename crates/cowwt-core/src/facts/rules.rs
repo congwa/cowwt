@@ -6,7 +6,7 @@
 use super::fit::Judge;
 use crate::config::Config;
 use crate::fs::unique_sibling;
-use crate::git::cmd::{capture, pipe, plain_index};
+use crate::git::cmd::{capture, offline, pipe, plain_index};
 use crate::git::index::Index;
 use crate::git::Repo;
 use crate::txn;
@@ -41,6 +41,7 @@ pub(crate) fn fits_at_commit(
     std::fs::create_dir_all(&tree)?;
     let git = || {
         let mut cmd = repo.git.detached(&repo.common_dir, &tree, &file);
+        offline(&mut cmd);
         // 主工作区的稀疏规则不适用于这里。
         cmd.args(["-c", "core.sparseCheckout=false"]);
         plain_index(&mut cmd);

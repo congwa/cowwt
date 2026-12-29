@@ -17,6 +17,8 @@ pub enum State {
     Empty,
     /// 有内容，还没有细看。
     Present,
+    /// 看得出不完整，或无法确认完整：依赖没有装完，或装完之后又被改动过。
+    Partial,
     /// 刚刚变化过，或构建工具正持有它的锁。
     Changing,
     /// 其余情况。热基线里的缓存总是完好。
@@ -61,8 +63,10 @@ impl Fit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Matching {
     Same,
-    /// 不一致、不知道、没有锁文件，或不是按锁文件安装的缓存。
-    Differs,
+    /// 没有可比的：目标提交里没有它的锁文件，或不是按锁文件安装的缓存。
+    Free,
+    /// 目标提交里有它的锁文件，而它依据的不是那一份，或不知道依据的是哪一份。
+    Conflicts,
     /// 还没有细看，仍可能一致。
     Unsure,
 }
@@ -81,9 +85,14 @@ impl Cache {
     pub const ABSENT: Self = Self {
         state: State::Absent,
         changed: EARLIEST,
-        matching: Matching::Differs,
+        matching: Matching::Free,
         own: false,
     };
+
+    /// 可以带入：内容完整，也没有与目标的锁文件冲突。
+    pub fn is_usable(&self) -> bool {
+        self.state.is_carried() && self.matching != Matching::Conflicts
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -169,9 +178,9 @@ impl Facts {
             .position(|s| s.kind == Kind::Baseline && s.status == Status::Available)
     }
 
-    /// `source` 带着、并且放得进目标的缓存。
+    /// `source` 带着、可以带入并且放得进目标的缓存。
     pub fn carries(&self, source: usize, cache: usize) -> bool {
-        self.fits[cache].allows() && self.sources[source].caches[cache].state.is_carried()
+        self.fits[cache].allows() && self.sources[source].caches[cache].is_usable()
     }
 }
 

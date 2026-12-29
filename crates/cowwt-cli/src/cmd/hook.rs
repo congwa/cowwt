@@ -215,7 +215,7 @@ fn fetch_request(repo: &Repo, number: u64) -> Result<String> {
 
 /// 限时、绝不等待输入的 fetch。
 fn fetch(repo: &Repo, refs: &[&str]) -> bool {
-    let mut cmd: Command = repo.git_cmd();
+    let mut cmd: Command = repo.online();
     cmd.args(["fetch", "--quiet", "origin"])
         .args(refs)
         .env("GIT_TERMINAL_PROMPT", "0")

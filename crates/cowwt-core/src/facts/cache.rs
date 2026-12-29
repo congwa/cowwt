@@ -1,8 +1,9 @@
 //! 一项缓存处于什么状态。其他地方不再自行判断。
 
-use super::carried::{Carried, Filled};
+use super::carried::{Carried, Filled, Untouched};
+use super::installed::{is_modules, marked_at, JITTER};
 use super::locks::{LockFile, LockFiles};
-use super::times::{self, Times};
+use super::times;
 use crate::config::Config;
 use crate::git::index::HashKind;
 use crate::lock::is_held;
@@ -18,9 +19,6 @@ pub(crate) const VOLATILE: [&str; 5] = [".cache", "cache", ".vite", ".vite-temp"
 pub(super) const SEARCH_DEPTH: usize = 2;
 /// 最近这么久之内有过变化的，算正在变化。
 const SETTLED: Time = 10_000_000_000;
-/// 锁文件比缓存晚这么多，说明换了锁文件却没有重新安装：安装工具写锁文件与装完依赖
-/// 几乎同时。
-const LOCK_LAG: Time = 10_000_000_000;
 
 /// 路径是否命中缓存白名单且未被排除。
 pub fn wanted(rel: &str, cfg: &Config) -> bool {
@@ -137,35 +135,70 @@ pub(super) fn examine(
     if !state.is_carried() {
         return absent(state);
     }
-    match times::on_disk(&at, filled.placed(cache), skip) {
-        Ok(times) => describe(root, cache, times, filled, locks, hash),
+    let placed = filled.placed(cache);
+    match times::on_disk(&at, placed, since(root, cache, placed), skip) {
+        Ok(changed) => describe(root, cache, changed, filled, locks, hash),
         Err(_) => absent(State::Absent),
     }
 }
 
-/// 已经知道最近变化与安装的时间，得出其余各项。
+/// `node_modules` 带入或装完的时刻，较晚的那个。
+pub(crate) fn since(root: &Path, cache: &str, placed: Option<Time>) -> Option<Time> {
+    let marked = is_modules(cache).then(|| marked_at(root, cache)).flatten();
+    marked.max(placed)
+}
+
+/// 已经知道目录最近变化的时间，得出其余各项。
 pub(crate) fn describe(
     root: &Path,
     cache: &str,
-    times: Times,
+    changed: Time,
     filled: &Filled,
     locks: &LockFiles,
     hash: HashKind,
 ) -> Detail {
-    let untouched = filled.untouched(cache, times.changed);
-    let own = untouched.is_none();
-    let changed = untouched.map_or(times.changed, |before| before.changed());
-    // 只要没有重新安装过，装它的依据就没有变，即使别的工具改动过其中的内容。
-    let locks = match filled.untouched(cache, times.installed) {
-        Some(before) => before.locks(),
-        None => {
-            let current = locks.current(root, cache, hash);
-            let limit = times.installed.saturating_add(LOCK_LAG);
-            let known = current.filter(|(_, at)| *at <= limit);
-            known.map_or_else(Vec::new, |(files, _)| files)
+    let current = || locks.current(root, cache, hash);
+    let untouched = filled.untouched(cache, changed);
+    let found = if is_modules(cache) {
+        // 从没有带入过，或者带入之后又重新装过。
+        let is_own = filled
+            .placed(cache)
+            .is_none_or(|placed| marked_at(root, cache).is_some_and(|at| at > placed));
+        let install = is_own.then(|| locks.install(root, cache)).flatten();
+        match (install, untouched) {
+            (Some(install), _) if changed <= install.at.saturating_add(JITTER) => {
+                // 读取期间锁文件可能刚好换过，所以读完再确认一次。
+                let is_same = || locks.install(root, cache).is_some_and(|i| i.by_lock);
+                let files = current().filter(|_| install.by_lock && is_same());
+                Some((
+                    changed.max(install.at),
+                    true,
+                    files.map_or_else(Vec::new, |(files, _)| files),
+                ))
+            }
+            (None, Some(Untouched::Recorded(before))) if !is_own => {
+                Some((before.changed, false, before.locks.clone()))
+            }
+            // 没有装完，装完或带入之后又被改动过，或者是 0.2.0 带入的，当时没有检查。
+            _ => None,
         }
+    } else if let Some(before) = untouched {
+        Some((before.changed(), false, before.locks()))
+    } else {
+        // 没有标记可看：锁文件比缓存晚，就说不准是不是照着它装的。
+        let files = current().filter(|(_, at)| *at <= changed);
+        let files = files.map_or_else(Vec::new, |(files, _)| files);
+        Some((changed, true, files))
     };
-    let is_changing = (own && is_recent(times.changed)) || is_building(&root.join(cache));
+    let Some((changed, own, locks)) = found else {
+        return Detail {
+            state: State::Partial,
+            changed,
+            own: true,
+            locks: Vec::new(),
+        };
+    };
+    let is_changing = (own && is_recent(changed)) || is_building(&root.join(cache));
     Detail {
         state: if is_changing {
             State::Changing
@@ -268,41 +301,18 @@ mod tests {
         assert_eq!((seen.state, seen.own), (State::Intact, true));
     }
 
+    /// 没有标记可看的缓存只能比较时间：锁文件比它晚一点也不行。
     #[test]
     fn a_lock_file_replaced_after_installing_says_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
-        std::fs::write(root.join("package-lock.json"), "1").unwrap();
-        aged(&root.join("node_modules/x"), 60);
-        aged(&root.join("node_modules"), 60);
-        aged(&root.join("package-lock.json"), 55);
-        assert_eq!(look(root, "node_modules").locks.len(), 1);
-        aged(&root.join("package-lock.json"), 45);
-        assert!(look(root, "node_modules").locks.is_empty());
-    }
-
-    /// 换了锁文件却没有重新安装，之后又有工具改动过 `node_modules`。
-    #[test]
-    fn other_tools_do_not_vouch_for_old_dependencies() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let modules = root.join("node_modules");
-        for marker in [None, Some(".package-lock.json")] {
-            std::fs::create_dir_all(modules.join("x")).unwrap();
-            std::fs::create_dir_all(modules.join(".vite-temp")).unwrap();
-            std::fs::write(root.join("package-lock.json"), "2").unwrap();
-            aged(&modules.join("x"), 60);
-            aged(&root.join("package-lock.json"), 30);
-            if let Some(name) = marker {
-                std::fs::write(modules.join(name), "{}").unwrap();
-                aged(&modules.join(name), 60);
-                // 连包的目录也有工具写过。
-                aged(&modules.join("x"), 0);
-            }
-            assert!(look(root, "node_modules").locks.is_empty(), "{marker:?}");
-            aged(&root.join("package-lock.json"), 60);
-            assert_eq!(look(root, "node_modules").locks.len(), 1, "{marker:?}");
-        }
+        std::fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        std::fs::write(root.join("uv.lock"), "1").unwrap();
+        aged(&root.join(".venv/lib"), 60);
+        aged(&root.join(".venv"), 60);
+        aged(&root.join("uv.lock"), 61);
+        assert_eq!(look(root, ".venv").locks.len(), 1);
+        aged(&root.join("uv.lock"), 59);
+        assert!(look(root, ".venv").locks.is_empty());
     }
 }

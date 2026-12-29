@@ -76,7 +76,7 @@ pub enum Reason {
 pub struct Shortfall {
     /// 没有带着。
     pub missing: Vec<usize>,
-    /// 热基线与锁文件一致，它不一致。
+    /// 带着，但与目标的锁文件冲突，不能带入。
     pub mismatched: Vec<usize>,
     /// 一致的项没有增多，这几项却更旧。
     pub older: Vec<usize>,
@@ -128,10 +128,16 @@ impl<'a> View<'a> {
         match self.brought {
             Some(brought) => {
                 let is_brought = brought.get(cache).is_some_and(|b| *b);
-                is_brought && self.facts.fits[cache].allows()
+                is_brought && self.facts.carries(self.at, cache)
             }
             None => self.facts.carries(self.at, cache),
         }
+    }
+
+    /// 带着，却与目标的锁文件冲突。
+    fn conflicts(&self, cache: usize) -> bool {
+        let found = self.get(cache);
+        found.state.is_carried() && found.matching == Matching::Conflicts
     }
 
     fn matches(&self, cache: usize) -> bool {
@@ -155,9 +161,10 @@ impl<'a> View<'a> {
     fn shortfall(&self, old: &View) -> Shortfall {
         let mut out = Shortfall::default();
         let valid = || old.all().filter(|&i| old.carries(i));
-        out.missing.extend(valid().filter(|&i| !self.carries(i)));
-        let lost = |&i: &usize| self.carries(i) && old.matches(i) && !self.matches(i);
-        out.mismatched.extend(valid().filter(lost));
+        let (mismatched, missing): (Vec<usize>, Vec<usize>) = valid()
+            .filter(|&i| !self.carries(i))
+            .partition(|&i| self.conflicts(i));
+        (out.mismatched, out.missing) = (mismatched, missing);
         if !self.matches_more(old) {
             let older = |&i: &usize| self.carries(i) && self.get(i).changed < old.get(i).changed;
             out.older.extend(valid().filter(older));
@@ -165,11 +172,11 @@ impl<'a> View<'a> {
         out
     }
 
-    /// 仍然有效的旧缓存里，与锁文件一致的更多。
+    /// 旧缓存里，与锁文件一致的更多：旧的有几项已经与锁文件冲突，它带着一致的。
     fn matches_more(&self, old: &View) -> bool {
         let count = |v: &View| {
-            let valid = old.all().filter(|&i| old.carries(i));
-            valid.filter(|&i| v.matches(i)).count()
+            let kept = old.all().filter(|&i| old.carries(i) || old.conflicts(i));
+            kept.filter(|&i| v.matches(i)).count()
         };
         count(self) > count(old)
     }

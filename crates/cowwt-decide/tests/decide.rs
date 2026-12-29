@@ -19,10 +19,23 @@ fn cache(state: State, changed: Time, is_same: bool, own: bool) -> Cache {
         matching: if is_same {
             Matching::Same
         } else {
-            Matching::Differs
+            Matching::Free
         },
         own,
     }
+}
+
+/// 带着，却与目标的锁文件冲突。
+fn conflicting(state: State, changed: Time, own: bool) -> Cache {
+    Cache {
+        matching: Matching::Conflicts,
+        ..cache(state, changed, false, own)
+    }
+}
+
+/// 没有装完的依赖。
+fn partial() -> Cache {
+    cache(State::Partial, NEW, false, true)
 }
 
 fn source(kind: Kind, caches: Vec<Cache>) -> Source {
@@ -39,16 +52,27 @@ fn source(kind: Kind, caches: Vec<Cache>) -> Source {
     }
 }
 
-/// `of` 的每一种状态组合、时间与是否一致。
-fn every(states: &[State], owns: &[bool]) -> Vec<Cache> {
+/// `states` 的每一种状态组合、时间与是否一致。目标里有没有它的锁文件（`is_bound`）对全部
+/// 来源都一样：有时要么一致要么冲突，没有时都无从比较。
+fn every(states: &[State], owns: &[bool], is_bound: bool) -> Vec<Cache> {
     let mut out = vec![Cache::ABSENT];
     for &state in states {
         for time in TIMES {
-            for is_same in [false, true] {
-                out.extend(owns.iter().map(|&own| cache(state, time, is_same, own)));
+            for &own in owns {
+                out.push(cache(state, time, is_bound, own));
+                if is_bound {
+                    out.push(conflicting(state, time, own));
+                }
             }
         }
     }
+    out
+}
+
+/// 工作区里的一项缓存可能的样子。
+fn in_tree(owns: &[bool], is_bound: bool) -> Vec<Cache> {
+    let mut out = every(&[State::Changing, State::Intact], owns, is_bound);
+    out.extend([cache(State::Empty, OLD, false, true), partial()]);
     out
 }
 
@@ -90,8 +114,8 @@ fn check_order(facts: &Facts) {
         panic!("{facts:?}: {decision:?}");
     };
     let other = 1 - chosen;
-    let intact = |at| mask(facts, at, |c| c.state == State::Intact);
-    let changing = |at| mask(facts, at, |c| c.state == State::Changing);
+    let intact = |at| mask(facts, at, |c| c.is_usable() && c.state == State::Intact);
+    let changing = |at| mask(facts, at, |c| c.is_usable() && c.state == State::Changing);
     let same = |at| {
         mask(facts, at, |c| {
             c.state.is_carried() && c.matching == Matching::Same
@@ -131,18 +155,20 @@ fn check_order(facts: &Facts) {
 
 #[test]
 fn the_chosen_source_is_never_plainly_worse() {
-    let tree = [
-        &every(&[State::Changing, State::Intact], &[true])[..],
-        &[cache(State::Empty, OLD, false, true)],
-    ]
-    .concat();
-    let baseline = every(&[State::Intact], &[true]);
+    let good = cache(State::Intact, MID, true, true);
     let mut total = 0;
-    for (kind, second) in [(Kind::Worktree, &tree), (Kind::Baseline, &baseline)] {
+    for kind in [Kind::Worktree, Kind::Baseline] {
         // 放不进目标的一项，两边是什么都一样，只取一种。
-        let mut pairs = vec![(Fit::NotIgnored, tree[1], second[1])];
-        for a in &tree {
-            pairs.extend(second.iter().map(|b| (Fit::Whole, *a, *b)));
+        let mut pairs = vec![(Fit::NotIgnored, good, good)];
+        for is_bound in [false, true] {
+            let tree = in_tree(&[true], is_bound);
+            let second = match kind {
+                Kind::Worktree => tree.clone(),
+                Kind::Baseline => every(&[State::Intact], &[true], is_bound),
+            };
+            for a in &tree {
+                pairs.extend(second.iter().map(|b| (Fit::Whole, *a, *b)));
+            }
         }
         total += spread(pairs.len(), |i| {
             let mut facts = Facts {
@@ -206,8 +232,11 @@ fn check_not_worse(facts: &Facts, needs_gain: bool) {
     let is_same = |c: &Cache| c.matching == Matching::Same;
     let valid: Vec<usize> = (0..old.len()).filter(|&i| facts.carries(1, i)).collect();
     let context = || format!("{facts:?}");
+    let is_usable = |c: &Cache| c.is_usable();
+    // 旧缓存与锁文件冲突时已经没有用处，换成一致的也是改进。
     let count = |caches: &[Cache]| {
-        let same = valid.iter().filter(|&&i| is_same(&caches[i]));
+        let kept = (0..old.len()).filter(|&i| facts.fits[i].allows() && old[i].state.is_carried());
+        let same = kept.filter(|&i| is_usable(&caches[i]) && is_same(&caches[i]));
         same.count()
     };
     let (mine, theirs) = (count(tree), count(old));
@@ -243,8 +272,8 @@ fn check_not_worse(facts: &Facts, needs_gain: bool) {
 fn check_refresh_gains(facts: &Facts) {
     let (tree, old) = (&facts.sources[0], &facts.sources[1]);
     let all = 0..facts.fits.len();
-    let has =
-        |source: &Source, i: usize| !matches!(source.caches[i].state, State::Absent | State::Empty);
+    let has = |source: &Source, i: usize| source.caches[i].state.is_carried();
+    let usable = |source: &Source, i: usize| source.caches[i].is_usable();
     let fits = |i: usize| facts.fits[i].allows();
     let needs_rebuild = !old.same_commit || all.clone().any(|i| has(old, i) && !fits(i));
     if needs_rebuild {
@@ -253,12 +282,12 @@ fn check_refresh_gains(facts: &Facts) {
     let same = |source: &Source| {
         let valid = all.clone().filter(|&i| has(old, i) && fits(i));
         valid
-            .filter(|&i| has(source, i) && source.caches[i].matching == Matching::Same)
+            .filter(|&i| usable(source, i) && source.caches[i].matching == Matching::Same)
             .count()
     };
     let gains = |i: usize| {
         let newer = tree.caches[i].changed > old.caches[i].changed;
-        fits(i) && has(tree, i) && (!has(old, i) || newer)
+        fits(i) && usable(tree, i) && (!usable(old, i) || newer)
     };
     assert!(
         same(tree) > same(old) || all.clone().any(gains),
@@ -289,18 +318,19 @@ fn check_one_way(facts: &Facts, intent: Intent) {
 
 #[test]
 fn the_baseline_never_gets_worse() {
-    let mut tree = every(&[State::Changing, State::Intact], &[false, true]);
-    tree.push(cache(State::Empty, OLD, false, true));
-    let old = every(&[State::Intact], &[false]);
     let mut pairs = Vec::new();
-    for a in &tree {
-        for b in &old {
-            pairs.push((Fit::Whole, *a, *b));
-            // 旧缓存放不进默认分支时不再有效；此时两边是什么都一样，各取一种。
-            if a.state == State::Intact && a.changed == NEW && a.own {
-                pairs.push((Fit::NotIgnored, *a, *b));
+    for is_bound in [false, true] {
+        let old = every(&[State::Intact], &[false], is_bound);
+        for a in &in_tree(&[false, true], is_bound) {
+            for b in &old {
+                pairs.push((Fit::Whole, *a, *b));
             }
         }
+    }
+    // 旧缓存放不进默认分支时不再有效；此时两边是什么都一样，各取一种。
+    let good = cache(State::Intact, NEW, true, true);
+    for b in [Cache::ABSENT, cache(State::Intact, OLD, true, false)] {
+        pairs.push((Fit::NotIgnored, good, b));
     }
     let total = spread(pairs.len(), |i| {
         let mut facts = Facts {
@@ -451,7 +481,7 @@ fn glimpse(facts: &Facts, fits_known: bool) -> Facts {
         }
         source.detailed = false;
         for cache in &mut source.caches {
-            if cache.state.is_carried() {
+            if cache.state.is_carried() || cache.state == State::Partial {
                 *cache = Cache {
                     state: State::Present,
                     changed: EARLIEST,
@@ -528,10 +558,9 @@ fn run(truth: &Facts, mut facts: Facts, intent: Intent, outcomes: &[Outcome]) ->
                     Outcome::Gone => facts.sources[at].status = Status::Removing,
                     Outcome::Brought(bits) => {
                         for (i, brought) in brought.iter_mut().enumerate() {
-                            *brought = real[i].state.is_carried()
-                                && truth.fits[i].allows()
-                                && bits >> i & 1 == 1;
-                            if real[i].state.is_carried() && !*brought {
+                            *brought =
+                                real[i].is_usable() && truth.fits[i].allows() && bits >> i & 1 == 1;
+                            if real[i].is_usable() && !*brought {
                                 facts.sources[at].caches[i].state = State::Changing;
                             }
                         }
@@ -619,15 +648,16 @@ fn check_run(truth: &Facts, intent: Intent, fits_known: bool, late: bool, outcom
 
 #[test]
 fn looking_closer_and_starting_over_never_make_it_worse() {
-    let states = [State::Absent, State::Empty, State::Changing, State::Intact];
-    let trees: Vec<Vec<Cache>> = (0..16)
-        .map(|n| {
-            let one = |state: State| match state {
-                State::Absent => Cache::ABSENT,
-                _ => cache(state, MID, true, true),
-            };
-            vec![one(states[n % 4]), one(states[n / 4])]
-        })
+    let states = [
+        Cache::ABSENT,
+        cache(State::Empty, MID, false, true),
+        partial(),
+        conflicting(State::Intact, MID, true),
+        cache(State::Changing, MID, true, true),
+        cache(State::Intact, MID, true, true),
+    ];
+    let trees: Vec<Vec<Cache>> = (0..36)
+        .map(|n| vec![states[n % 6], states[n / 6]])
         .collect();
     let fits = [Fit::Whole, Fit::NotIgnored];
     let results = || {
@@ -692,25 +722,26 @@ impl Random {
 #[test]
 fn many_worktrees_are_all_considered() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    let tree = {
-        let mut all = every(&[State::Changing, State::Intact], &[true]);
-        all.push(cache(State::Empty, OLD, false, true));
-        all
-    };
-    let old = every(&[State::Intact], &[false]);
+    let both = [false, true];
+    let tree = both.map(|is_bound| in_tree(&[true], is_bound));
+    let old = both.map(|is_bound| every(&[State::Intact], &[false], is_bound));
     for _ in 0..20_000 {
-        let mut sources: Vec<Source> = (0..32)
-            .map(|_| {
-                let caches = (0..3).map(|_| tree[random.below(tree.len())]).collect();
-                Source {
-                    differs: random.below(3),
-                    ..source(Kind::Worktree, caches)
-                }
+        let bound = [0; 3].map(|_| random.below(2));
+        let mut pick = |from: &[Vec<Cache>; 2]| -> Vec<Cache> {
+            let of = |i: usize| &from[bound[i]];
+            (0..3).map(|i| of(i)[random.below(of(i).len())]).collect()
+        };
+        let mut trees: Vec<Vec<Cache>> = (0..32).map(|_| pick(&tree)).collect();
+        let kept = pick(&old);
+        let mut sources: Vec<Source> = trees
+            .drain(..)
+            .map(|caches| Source {
+                differs: random.below(3),
+                ..source(Kind::Worktree, caches)
             })
             .collect();
         if random.below(2) == 0 {
-            let caches = (0..3).map(|_| old[random.below(old.len())]).collect();
-            sources.push(source(Kind::Baseline, caches));
+            sources.push(source(Kind::Baseline, kept));
         }
         let fits = (0..3)
             .map(|_| [Fit::Whole, Fit::Partly, Fit::Whole, Fit::Blocked][random.below(4)])
@@ -772,8 +803,9 @@ fn caches_discovered_later_were_not_brought() {
 #[test]
 fn matching_dependencies_come_before_quiet_ones() {
     let (nm, next) = (0, 1);
-    let old = vec![
-        cache(State::Intact, OLD, false, false),
+    // 一个分支还在用旧的锁文件时，热基线的依赖对它是一致的；对别的分支是冲突的。
+    let stale = vec![
+        conflicting(State::Intact, OLD, false),
         cache(State::Intact, OLD, false, false),
     ];
     for (deps, built) in [
@@ -788,7 +820,7 @@ fn matching_dependencies_come_before_quiet_ones() {
                     Kind::Worktree,
                     vec![cache(deps, NEW, true, true), cache(built, NEW, false, true)],
                 ),
-                source(Kind::Baseline, old.clone()),
+                source(Kind::Baseline, stale.clone()),
             ],
         };
         let decision = decide(&facts, Intent::Create, &[]);
@@ -803,8 +835,10 @@ fn matching_dependencies_come_before_quiet_ones() {
         facts.sources[0].caches[next].state = State::Changing;
         let step = |facts: &Facts, held: &[Held]| decide(facts, Intent::Create, held).step;
         assert_eq!(step(&facts, &held([true, false])), Step::Use(0));
-        // 依赖自己没能带入，才换用热基线。
+        // 依赖自己没能带入时，热基线里冲突的也不能顶替，一致的才行。
         facts.sources[0].caches[nm].state = State::Changing;
+        assert_eq!(step(&facts, &held([false, true])), Step::Use(0));
+        facts.sources[1].caches[nm].matching = Matching::Same;
         assert_eq!(step(&facts, &held([false, true])), Step::Capture(1));
     }
 }
@@ -812,12 +846,15 @@ fn matching_dependencies_come_before_quiet_ones() {
 /// 刷新在任意采集结果下都有结论，得到的一代总是满足条件。
 #[test]
 fn refreshing_ends_with_something_no_worse() {
-    let tree = every(&[State::Changing, State::Intact], &[true]);
-    let old = every(&[State::Intact], &[false]);
+    let both = [false, true];
+    let tree = both.map(|is_bound| in_tree(&[true], is_bound));
+    let old = both.map(|is_bound| every(&[State::Intact], &[false], is_bound));
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     for _ in 0..200_000 {
-        let mut pick = |from: &[Cache]| -> Vec<Cache> {
-            (0..2).map(|_| from[random.below(from.len())]).collect()
+        let bound = [0; 2].map(|_| random.below(2));
+        let mut pick = |from: &[Vec<Cache>; 2]| -> Vec<Cache> {
+            let of = |i: usize| &from[bound[i]];
+            (0..2).map(|i| of(i)[random.below(of(i).len())]).collect()
         };
         let mut sources = vec![
             source(Kind::Worktree, pick(&tree)),
@@ -923,4 +960,33 @@ fn mounting_is_the_last_resort() {
     };
     assert_eq!(step(Storage::Clone), Step::Capture(0));
     assert_eq!(step(Storage::Apart), Step::Capture(1));
+}
+
+/// 没装完的，以及与目标的锁文件冲突的，在任何意图下都不会带入，也不会用来更新热基线。
+#[test]
+fn what_cannot_be_trusted_is_never_brought() {
+    for bad in [partial(), conflicting(State::Intact, NEW, true)] {
+        let good = cache(State::Intact, OLD, true, false);
+        let facts = |old: Vec<Cache>| Facts {
+            fits: vec![Fit::Whole],
+            sources: vec![
+                source(Kind::Worktree, vec![bad]),
+                source(Kind::Baseline, old),
+            ],
+        };
+        let some = facts(vec![good]);
+        for intent in [Intent::Create, Intent::Fill] {
+            assert_eq!(decide(&some, intent, &[]).step, Step::Capture(1));
+        }
+        for intent in [Intent::HandOver(0), Intent::Warm(0)] {
+            let step = decide(&some, intent, &[]).step;
+            assert_eq!(step, Step::Stop(Refusal::Unfit), "{intent:?}");
+        }
+        // 只有它自己时，宁可什么都不带。
+        let mut alone = facts(Vec::new());
+        alone.sources.truncate(1);
+        let step = |intent| decide(&alone, intent, &[]).step;
+        assert_eq!(step(Intent::Fill), Step::Stop(Refusal::NoCaches));
+        assert_eq!(step(Intent::HandOver(0)), Step::Stop(Refusal::Unfit));
+    }
 }

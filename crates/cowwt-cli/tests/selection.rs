@@ -4,7 +4,6 @@ mod common;
 use common::*;
 use std::path::{Path, PathBuf};
 
-const LOCK: &str = "package-lock.json";
 const DEPS: &str = "node_modules";
 
 fn sandbox() -> Option<Sandbox> {
@@ -70,7 +69,7 @@ fn both(version: &str) -> (Option<String>, Option<String>) {
     (Some(version.into()), Some(version.into()))
 }
 
-/// 空目录算缺少；少了几个包的照常换过去，不混入上一代的内容。
+/// 空目录算缺少；卸载了几个包的照常换过去，不混入上一代的内容；被手动删掉几个包的不换。
 #[test]
 fn a_hand_over_of_incomplete_caches() {
     let Some(sb) = sandbox() else { return };
@@ -87,8 +86,15 @@ fn a_hand_over_of_incomplete_caches() {
     assert!(!switches(&sb, &repo, &empty));
     assert_eq!(sb.kept(&repo), [DEPS]);
 
+    let broken = sb.add(&repo, "broken");
+    std::fs::remove_dir_all(broken.join("node_modules/extra")).unwrap();
+    write(&broken.join("target/debug/app"), "built");
+    assert!(!switches(&sb, &repo, &broken));
+
     let fewer = sb.add(&repo, "fewer");
     std::fs::remove_dir_all(fewer.join("node_modules/extra")).unwrap();
+    settle();
+    finish_install(&fewer.join(DEPS));
     assert!(switches(&sb, &repo, &fewer));
     std::fs::remove_dir_all(repo.join(DEPS)).unwrap();
     let new = sb.add(&repo, "new");
@@ -617,49 +623,36 @@ fn what_0_2_0_left_behind() {
     assert_eq!(from(&next, DEPS).as_deref(), Some("main"));
 }
 
-/// npm 装完时改写的标记。
-const MARKER: &str = "node_modules/.package-lock.json";
-
 /// 换了锁文件却没有重新安装，之后只是运行过别的工具，它们在 `node_modules` 里写了东西：
 /// 不算重新装过，新工作区与热基线都不会拿到旧依赖。
 #[test]
 fn running_other_tools_is_not_installing() {
-    // 工具写在哪里，以及有没有包管理器的标记。没有标记时，看不出包的目录是谁写的。
     let cases = [
-        ("node_modules/.vite-temp/x.mjs", false),
-        ("node_modules/.vite-temp/x.mjs", true),
-        ("node_modules/.prisma/client/x.js", false),
-        ("node_modules/dep/generated/x.js", true),
+        "node_modules/.vite-temp/x.mjs",
+        "node_modules/.prisma/client/x.js",
+        "node_modules/dep/generated/x.js",
     ];
     std::thread::scope(|scope| {
-        for (written, has_marker) in cases {
+        for written in cases {
             scope.spawn(move || {
                 let Some(sb) = sandbox() else { return };
-                let what = format!("{written} {has_marker}");
                 let repo = node_repo(&sb);
-                if has_marker {
-                    write(&repo.join(MARKER), "{}");
-                    aged(&repo.join(DEPS), 600);
-                }
                 let (first, second) = (sb.add(&repo, "first"), sb.add(&repo, "second"));
                 upgrade(&first, "2");
-                if has_marker {
-                    write(&first.join(MARKER), "{}");
-                }
                 merge(&sb, &repo, &first);
-                assert!(switches(&sb, &repo, &first), "{what}");
+                assert!(switches(&sb, &repo, &first), "{written}");
 
                 // 主工作区只有新的锁文件。
                 assert_eq!(read(&repo.join(LOCK)), "2\n");
-                write(&repo.join(written), "x");
-                assert_eq!(deps(&sb, &repo), both("2"), "{what}");
+                touch(&repo.join(written), "x");
+                assert_eq!(deps(&sb, &repo), both("2"), "{written}");
 
                 // 另一个工作区合入了默认分支，也没有重新安装。
                 ok(&sb.native(&second, &["merge", "-q", "--no-edit", "main"]));
                 settle();
-                write(&second.join(written), "x");
-                assert!(!switches(&sb, &repo, &second), "{what}");
-                assert_eq!(deps(&sb, &repo), both("2"), "{what}");
+                touch(&second.join(written), "x");
+                assert!(!switches(&sb, &repo, &second), "{written}");
+                assert_eq!(deps(&sb, &repo), both("2"), "{written}");
             });
         }
     });

@@ -396,9 +396,48 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 写入一个文件。写的是 `node_modules` 里的包时，相当于包管理器装了它：随后写下装完的标记。
 pub fn write(path: &Path, content: &str) {
+    touch(path, content);
+    let mut parts = path.ancestors().skip(1);
+    let is_hidden = |at: &Path| {
+        let name = at.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with('.') && name != ".pnpm"
+    };
+    let mut inside = Vec::new();
+    let modules = parts.find(|at| {
+        let found = at.file_name() == Some(OsStr::new("node_modules"));
+        inside.push(at.to_path_buf());
+        found
+    });
+    let Some(modules) = modules else { return };
+    if !is_hidden(path) && !inside.iter().any(|at| is_hidden(at)) {
+        let outer = modules.ancestors();
+        let outer = outer.filter(|at| at.file_name() == Some(OsStr::new("node_modules")));
+        finish_install(outer.last().unwrap());
+    }
+}
+
+/// 写入一个文件，此外什么都不做：安装到一半，或者是别的工具写的。
+pub fn touch(path: &Path, content: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
+}
+
+/// 包管理器用来说明装完了的文件，与 pnpm 的相同。
+pub const LOCK: &str = "pnpm-lock.yaml";
+pub const MARKER: &str = ".modules.yaml";
+
+/// 装好 `modules` 这个目录之后，在执行安装的那个目录里写下标记与锁文件的副本。
+pub fn finish_install(modules: &Path) {
+    let own = modules.parent().unwrap();
+    let locked = own.ancestors().find(|dir| dir.join(LOCK).exists());
+    let modules = locked.unwrap_or(own).join("node_modules");
+    if let Some(dir) = locked {
+        let lock = std::fs::read_to_string(dir.join(LOCK)).unwrap();
+        touch(&modules.join(".pnpm/lock.yaml"), &lock);
+    }
+    touch(&modules.join(MARKER), "layoutVersion: 5\n");
 }
 
 pub fn read(path: &Path) -> String {

@@ -9,7 +9,9 @@
 - `git cow remove --warm` 遇到上面的情况会报错并保留工作区，不再接着带上旧缓存并照常移除。依赖它的脚本请改用不带 `--warm` 的移除，或先执行 `baseline refresh --from <路径>`。
 - `baseline refresh` 不再把较新的缓存换成某个工作区里较旧的；没有更合适的工作区时，用当前的热基线自己跟上默认分支，缓存不变；已是最新时不重建。
 - `baseline refresh --from` 以指定的工作区为准，热基线的缓存可能变少或变旧，会明确列出。
-- 选择缓存来源时：空目录不算缓存；依赖与目标的锁文件一致的优先，即使它刚刚变化过、源码差异更多，或带着的缓存较少；其次比较完好的缓存项数，正在变化的排在完好的之后；其他条件相同时用缓存较新的，不再总是优先用热基线；工作区超过 8 个时，后面的也参与比较。
+- 选择缓存来源时：空目录不算缓存；与目标的锁文件一致的优先，即使它刚刚变化过、源码差异更多，或带着的缓存较少；其次比较完好的缓存项数，正在变化的排在完好的之后；其他条件相同时用缓存较新的，不再总是优先用热基线；工作区超过 8 个时，后面的也参与比较。
+- `node_modules`、`target`、`.venv` 有对应的锁文件时，对不上或说不准的一律不带入新工作区，也不进入热基线，由你重新安装；不再带入不一致的旧依赖。因此切换到依赖不同的提交、或锁文件刚更新时，新工作区可能需要完整安装。
+- 没有装完、装完之后又被增减过包的 `node_modules` 不再带入。bun 与 yarn 2 以上无从确认有没有装完，它们的 `node_modules` 不再带入。
 - 移除工作区不再为正在读取它的命令等待最多 3 秒。
 - `baseline status` 列出各个来源缺少哪些缓存、哪些更旧或与锁文件不一致，以及处理办法。
 
@@ -28,6 +30,10 @@
 - 比较各个来源时，也算上深层子目录里的缓存。
 - 换了锁文件却没有重新安装依赖的工作区，运行过 vite 之类会写入 `node_modules` 的工具之后被移除，热基线里已升级的依赖不再退回旧版本。
 - 使用稀疏索引并配置了过滤器（例如 LFS）的仓库，新工作区照常带入依赖。
+- 安装或升级依赖途中被终止，或者手动删掉了几个包的工作区，不再把残缺的依赖带进新工作区或热基线。
+- 装完依赖之后立刻切换到锁文件不同的分支，新工作区不再得到另一个分支的依赖。
+- 部分克隆的仓库里移除工作区时，不再联网下载；远端不响应时也不再一直等待。
+- 登记锁或仓库名册一直被别的进程占着时，命令不再重复等待或无限等待。
 
 **Behavior changes**
 
@@ -36,7 +42,9 @@
 - In that situation `git cow remove --warm` reports an error and keeps the worktree, instead of carrying the old caches over and removing it. Scripts that rely on it should remove without `--warm`, or run `baseline refresh --from <path>` first.
 - `baseline refresh` no longer replaces newer caches with older ones from some worktree. If no worktree is a better choice, the current baseline itself catches up with the default branch and keeps its caches; if it is up to date, nothing is rebuilt.
 - `baseline refresh --from` goes by the worktree you name. The baseline may lose caches or get older ones, and these are listed.
-- When picking a source for caches: empty directories no longer count; dependencies that match the target's lock files come first, even if they changed a moment ago, the source files differ more or the source has fewer caches; next comes the number of intact caches, with caches that are changing ranking after intact ones; if everything else is equal, the source with newer caches wins rather than always the warm baseline; with more than 8 worktrees, the later ones are compared too.
+- When picking a source for caches: empty directories no longer count; caches that match the target's lock files come first, even if they changed a moment ago, the source files differ more or the source has fewer caches; next comes the number of intact caches, with caches that are changing ranking after intact ones; if everything else is equal, the source with newer caches wins rather than always the warm baseline; with more than 8 worktrees, the later ones are compared too.
+- When `node_modules`, `target` or `.venv` has a lock file, a cache that does not match it, or cannot be shown to, is no longer brought into a new worktree or the warm baseline; you install again instead of getting outdated dependencies. After switching to a commit with other dependencies, or right after the lock file was updated, a new worktree may therefore need a full install.
+- A `node_modules` that was not fully installed, or had packages added or removed afterwards, is no longer brought along. With bun and Yarn 2 or later there is no way to confirm that an install finished, so their `node_modules` is no longer brought along.
 - Removing a worktree no longer waits up to 3 seconds for commands that are reading it.
 - `baseline status` lists which caches each source lacks, which are older or do not match the lock files, and what to do about it.
 
@@ -55,6 +63,10 @@
 - Caches in deeply nested directories now count when sources are compared.
 - Removing a worktree whose lock file changed without reinstalling, and where a tool that writes into `node_modules` such as vite was run afterwards, no longer takes upgraded dependencies in the warm baseline back to the old version.
 - In repositories with a sparse index and a filter such as LFS, new worktrees get their dependencies as usual.
+- When installing or upgrading dependencies was interrupted, or a few packages were deleted by hand, the incomplete dependencies no longer end up in new worktrees or the warm baseline.
+- When you switch to a branch with another lock file right after installing, new worktrees no longer get the dependencies of the other branch.
+- Removing a worktree of a partial clone no longer downloads anything, and no longer waits forever when the remote does not answer.
+- When another process never releases the registration lock or the list of repositories, commands no longer wait for it repeatedly or forever.
 
 ## 0.2.0
 

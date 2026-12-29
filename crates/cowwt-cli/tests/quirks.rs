@@ -369,6 +369,7 @@ fn special_files_in_a_cache() {
             let short = sb.root.join("s");
             if std::os::unix::net::UnixListener::bind(&short).is_ok() {
                 std::fs::rename(&short, root.join("node_modules/socket")).unwrap();
+                finish_install(&root.join("node_modules"));
             }
             pipe.symlink_metadata().is_ok()
         },

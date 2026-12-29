@@ -5,9 +5,10 @@
 
 use crate::checkpoint;
 use crate::config::Config;
-use crate::facts::cache::{describe, is_building, Detail, VOLATILE};
+use crate::facts::cache::{describe, is_building, since, Detail, VOLATILE};
 use crate::facts::carried::Filled;
-use crate::facts::locks::LockFiles;
+use crate::facts::installed::{self, is_modules};
+use crate::facts::locks::{LockFiles, Target};
 use crate::facts::times;
 use crate::fs::{self, FileId, TreeScan};
 use crate::git::index::HashKind;
@@ -17,7 +18,7 @@ use crate::sched::{self, Channel};
 use crate::txn;
 use crate::ui::Cause;
 use anyhow::Result;
-use cowwt_decide::{protocol, Time};
+use cowwt_decide::{protocol, State, Time};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -57,6 +58,8 @@ pub(crate) struct From<'a> {
     pub registered: Option<Time>,
     pub filled: &'a Filled,
     pub locks: &'a LockFiles,
+    /// 目标提交里的锁文件。
+    pub target: &'a Target,
     pub hash: HashKind,
     /// 热基线记下的情况；来源是工作区时为 `None`。
     pub record: Option<&'a (dyn Fn(&str) -> Detail + Sync)>,
@@ -94,6 +97,44 @@ impl From<'_> {
         found.sound().map_err(|gap| Cause::Gap(gap.to_string()))
     }
 
+    /// 依赖从装完或带入到现在没有增减过包。热基线与别的缓存不必核对。
+    fn is_whole(&self, rel: &str, scan: &TreeScan, own: Time) -> bool {
+        if self.record.is_some() || !is_modules(rel) {
+            return true;
+        }
+        let install = self.locks.install(self.root, rel);
+        let times = [install.as_ref().map(|i| i.at), self.filled.placed(rel)];
+        let Some(since) = times.into_iter().flatten().max() else {
+            return false;
+        };
+        let skip = |inner: &Path| skipped(self.root, rel, inner, self.cfg, self.roots);
+        installed::is_whole(self.root, rel, scan, own, since, install.as_deref(), skip)
+    }
+
+    /// 同一次安装建立的几个 `node_modules` 要么全都带入，要么都不带：少了其中一个，里面的
+    /// 包会静默地换成上级目录里的另一个版本。`refused` 是没有采集就已经放弃的。
+    fn keep_together(&self, kept: &mut Vec<Taken>, lost: &mut Vec<Lost>, refused: &[String]) {
+        let homes = |names: &mut dyn Iterator<Item = &String>| -> HashSet<String> {
+            let modules = names.filter(|rel| is_modules(rel));
+            let homes = modules.filter_map(|rel| installed::home(self.root, rel));
+            homes.map(str::to_owned).collect()
+        };
+        let torn = homes(&mut lost.iter().map(|(rel, _)| rel).chain(refused));
+        for item in std::mem::take(kept) {
+            let home = is_modules(&item.rel)
+                .then(|| installed::home(self.root, &item.rel))
+                .flatten();
+            if home.is_some_and(|home| torn.contains(home)) {
+                if item.way != Way::Mount {
+                    let _ = txn::discard_staged(&item.at, Path::new(""));
+                }
+                lost.push((item.rel, Cause::Incomplete));
+            } else {
+                kept.push(item);
+            }
+        }
+    }
+
     /// 扫描并克隆一项。`nth` 用来命名暂存位置。
     fn one(&self, rel: &str, nth: usize) -> Result<Taken, Cause> {
         let src = self.root.join(rel);
@@ -105,11 +146,18 @@ impl From<'_> {
         let detail = match self.record {
             Some(record) => record(rel),
             None => {
-                let times =
-                    times::in_scan(Path::new(rel), &scan, own.mtime, self.filled.placed(rel));
-                describe(self.root, rel, times, self.filled, self.locks, self.hash)
+                let placed = self.filled.placed(rel);
+                let since = since(self.root, rel, placed);
+                let changed = times::in_scan(&src, &scan, own.mtime, placed, since);
+                describe(self.root, rel, changed, self.filled, self.locks, self.hash)
             }
         };
+        if detail.state == State::Partial || !self.is_whole(rel, &scan, own.mtime) {
+            return Err(Cause::Incomplete);
+        }
+        if self.target.has(rel) && !self.target.agrees(rel, &detail.locks) {
+            return Err(Cause::OtherLock);
+        }
         let staged = self.stage.join(format!("cache-{nth}"));
         let done = match self.way {
             Way::Clone => fs::clone_tree(&src, &staged, &scan),
@@ -185,7 +233,8 @@ impl From<'_> {
         Ok((kept, lost))
     }
 
-    pub fn take(&self, names: &[String]) -> Result<(Vec<Taken>, Vec<Lost>)> {
+    /// `refused` 是已经知道不能带入、不必采集的。
+    pub fn take(&self, names: &[String], refused: &[String]) -> Result<(Vec<Taken>, Vec<Lost>)> {
         let (mut kept, mut lost) = (Vec::new(), Vec::new());
         for (nth, rel) in names.iter().enumerate() {
             interrupt::check()?;
@@ -231,6 +280,7 @@ impl From<'_> {
             }
             kept = old;
         }
+        self.keep_together(&mut kept, &mut lost, refused);
         Ok((kept, lost))
     }
 }

@@ -2,19 +2,33 @@
 
 use crate::fs::write_atomic;
 use crate::git::{Git, Repo};
-use crate::lock::FileLock;
+use crate::lock::{Attempt, FileLock, Patience, Share};
 use crate::ops::overlay::release;
 use crate::txn;
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use cowwt_git_shim::lang::pick;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// 登记只需几毫秒。
+const WAIT: Duration = Duration::from_secs(1);
 
 /// 登记拥有 cowwt 状态的仓库，供卸载时逐一清理。
 pub fn register_repo(repo: &Repo) -> Result<()> {
     let file = registry_file();
-    let _guard = FileLock::wait(&file.with_extension("lock"))?;
+    let is_known = |all: &[PathBuf]| all.contains(&repo.common_dir);
+    if is_known(&registered_repos()) {
+        return Ok(());
+    }
+    // 名册由全部仓库共用。别处占着不放时不等它，下一次命令会再登记。
+    let lock = file.with_extension("lock");
+    let _guard = match FileLock::lock(&lock, Share::Exclusive, Patience::UpTo(WAIT)) {
+        Attempt::Taken(lock) => lock,
+        Attempt::Busy => bail!(pick("仓库名册正被占用", "the list of repositories is busy")),
+        Attempt::Unopenable(e) => return Err(e.into()),
+    };
     let mut all = registered_repos();
-    if !all.contains(&repo.common_dir) {
+    if !is_known(&all) {
         all.push(repo.common_dir.clone());
         write_atomic(&file, &serde_json::to_vec_pretty(&all)?)?;
     }

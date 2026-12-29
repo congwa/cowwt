@@ -48,6 +48,7 @@ pub enum Cause {
     /// 不如当前的热基线，差在这几项缓存上。
     Worse {
         missing: Vec<String>,
+        partial: Vec<String>,
         mismatched: Vec<String>,
         older: Vec<String>,
     },
@@ -59,6 +60,10 @@ pub enum Cause {
     Unsteady,
     /// 构建工具正持有它的锁。
     Building,
+    /// 依赖没有装完，或装完之后又被改动过，或无从确认。
+    Incomplete,
+    /// 不是照着目标的锁文件装的，或无从确认。
+    OtherLock,
     /// 有内容不早于目标的源码。
     AfterCheckout,
     /// 有内容读不到。
@@ -143,6 +148,14 @@ impl fmt::Display for Cause {
             Self::PartlyIgnored => pick("只有一部分内容被忽略", "only part of it is ignored"),
             Self::Unsteady => pick("正在被其他程序修改", "another program is modifying it"),
             Self::Building => pick("正在构建中", "it is being built"),
+            Self::Incomplete => pick(
+                "没有装完，或装完之后又有改动，或无法确认",
+                "it is not fully installed, was modified afterwards, or this cannot be confirmed",
+            ),
+            Self::OtherLock => pick(
+                "不是按目标的锁文件安装的，或无法确认",
+                "it was not installed from the lock file of the target, or this cannot be confirmed",
+            ),
             Self::AfterCheckout => pick(
                 "其中有内容不早于工作区的源码",
                 "part of it is not older than the source files of the worktree",
@@ -150,12 +163,16 @@ impl fmt::Display for Cause {
             Self::Gap(e) | Self::Failed(e) => return f.write_str(e),
             Self::Worse {
                 missing,
+                partial,
                 mismatched,
                 older,
             } => {
                 let mut parts = Vec::new();
                 if !missing.is_empty() {
                     parts.push(tr!("缺少 {}", "missing {}", list(missing)));
+                }
+                if !partial.is_empty() {
+                    parts.push(tr!("{} 不完整", "{} is incomplete", list(partial)));
                 }
                 if !mismatched.is_empty() {
                     parts.push(tr!(

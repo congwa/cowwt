@@ -191,11 +191,21 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
             is_dir: true,
         }));
         let found = candidates(&donor.root, &unknown, cfg).into_iter();
-        let names: Vec<String> = found
+        let all = found
             .filter(|u| u.is_dir)
             .map(|u| crate::facts::cache::slashed(&u.rel))
-            .filter(|rel| table.may_fit(rel))
-            .collect();
+            .filter(|rel| table.may_fit(rel));
+        let (mut names, mut refused) = (Vec::new(), Vec::new());
+        for rel in all {
+            match table.refusal(source, &rel) {
+                Some(cause) => {
+                    ui::explain(&rel, &cause);
+                    refused.push(rel);
+                }
+                None => names.push(rel),
+            }
+        }
+        let goal = table.target_locks(&names)?;
         checkpoint::reach("add.caching");
         let record = |rel: &str| table.recorded(source, rel);
         let mounts: Vec<PathBuf> = if storage == Storage::Copy {
@@ -218,12 +228,13 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
             registered: order.registered,
             filled: &site.filled,
             locks: &table.lock_files,
+            target: &goal,
             hash: repo.hash,
             record: site.pin.is_some().then_some(&record),
             mounts: &mounts,
             is_elsewhere: &|rel| table.is_elsewhere(source, rel),
         };
-        (out.caches, out.lost) = from.take(&names)?;
+        (out.caches, out.lost) = from.take(&names, &refused)?;
     }
 
     if let Some(place) = place {

@@ -1,19 +1,22 @@
 //! 仓库与 worktree 的发现。
 
-use super::cmd::{capture, capture_text, succeeds, Git};
+use super::cmd::{capture, capture_text, offline, succeeds, Git};
 use super::index::HashKind;
 use crate::fs::canonical;
 use crate::lock::{Attempt, FileLock, Patience, Share};
 use anyhow::{Context, Result};
 use cowwt_git_shim::lang::pick;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 /// 登记一个工作区只需几十毫秒；等得更久说明对方不正常，此时按原生 git 的行为继续。
 pub const REGISTRY_WAIT: Duration = Duration::from_secs(10);
+
+/// 等过一次、没有等到的登记锁。一条命令要用到它好几次，不能每次都从头等起。
+static STUCK: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
 pub struct Worktree {
@@ -123,10 +126,20 @@ impl Repo {
             Share::Shared
         };
         let path = self.state_dir().join("worktrees.lock");
-        match FileLock::lock(&path, share, Patience::UpTo(REGISTRY_WAIT)) {
+        let stuck = || STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let patience = if stuck().as_ref().is_some_and(|all| all.contains(&path)) {
+            Patience::None
+        } else {
+            Patience::UpTo(REGISTRY_WAIT)
+        };
+        match FileLock::lock(&path, share, patience) {
             Attempt::Taken(lock) => Some(lock),
             // 等得太久说明对方不正常；打不开则无从协调。都按原生 git 的方式继续。
-            Attempt::Busy | Attempt::Unopenable(_) => None,
+            Attempt::Busy => {
+                stuck().get_or_insert_default().insert(path);
+                None
+            }
+            Attempt::Unopenable(_) => None,
         }
     }
 
@@ -150,8 +163,15 @@ impl Repo {
             .collect()
     }
 
-    /// 以公共 git 目录为上下文执行命令，不依赖任何具体 worktree。
+    /// 以公共 git 目录为上下文执行命令，不依赖任何具体 worktree，也不联网。
     pub fn git_cmd(&self) -> std::process::Command {
+        let mut cmd = self.online();
+        offline(&mut cmd);
+        cmd
+    }
+
+    /// 同 [`Self::git_cmd`]，用于用户要求的联网操作。
+    pub fn online(&self) -> std::process::Command {
         let mut cmd = self.git.at(&self.common_dir);
         cmd.env("GIT_DIR", &self.common_dir);
         cmd

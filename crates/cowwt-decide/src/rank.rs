@@ -7,8 +7,8 @@ use core::cmp::{Ordering, Reverse};
 /// 分出先后的那一条规则，次序就是比较的次序。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rule {
-    /// 与目标的锁文件一致的项数，多的优先，变化中的也算。放在最前：少几项缓存只是重新
-    /// 生成，装错版本的依赖却看不出来。
+    /// 与目标的锁文件一致的项数，多的优先，变化中的也算。对不上的根本不会带入，所以它
+    /// 就是能省下几次安装。
     Matching,
     /// 完好并且放得进的项数，多的优先。
     Intact,
@@ -48,17 +48,15 @@ impl Rank {
             times: Vec::new(),
             order: (source.kind == Kind::Baseline, Reverse(at)),
         };
-        for (cache, fit) in source.caches.iter().zip(&facts.fits) {
-            if !fit.allows() || !cache.state.is_carried() {
-                continue;
-            }
+        let usable = (0..facts.fits.len()).filter(|&i| facts.carries(at, i));
+        for cache in usable.map(|i| &source.caches[i]) {
             let (count, time) = match cache.state {
                 State::Changing => (&mut out.changing, cache.changed),
                 State::Present => (&mut out.intact, Time::MAX),
                 _ => (&mut out.intact, cache.changed),
             };
             *count += 1;
-            let matches = usize::from(cache.matching != Matching::Differs);
+            let matches = usize::from(cache.matching != Matching::Free);
             out.matching += matches;
             if cache.state != State::Changing {
                 out.settled += matches;
