@@ -56,7 +56,7 @@ impl Donor {
     }
 
     /// 工作区私有的 git 目录。
-    pub(super) fn git_dir(&self) -> &Path {
+    pub(crate) fn git_dir(&self) -> &Path {
         &self.git_dir
     }
 

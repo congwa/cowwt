@@ -1,10 +1,10 @@
 //! 一项缓存处于什么状态。其他地方不再自行判断。
 
-use super::carried::{Carried, Filled};
-use super::locks::{self, LockFile};
+use super::carried::{Carried, Filled, Untouched};
+use super::installed::{is_modules, marked_at, JITTER};
+use super::locks::{LockFile, LockFiles};
 use super::times;
 use crate::config::Config;
-use crate::fs::{bulk, Kind};
 use crate::git::index::HashKind;
 use crate::lock::is_held;
 use crate::pattern::{Match, Pattern};
@@ -14,14 +14,11 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 这些名字的目录里是工具随时改写的临时内容，少了它们只是重新生成。
-pub(crate) const VOLATILE: [&str; 3] = [".cache", "cache", ".vite"];
+pub(crate) const VOLATILE: [&str; 5] = [".cache", "cache", ".vite", ".vite-temp", ".tmp"];
 /// 查找缓存时向下查看的目录层数，覆盖常见的 monorepo 布局。
 pub(super) const SEARCH_DEPTH: usize = 2;
 /// 最近这么久之内有过变化的，算正在变化。
 const SETTLED: Time = 10_000_000_000;
-/// 锁文件比缓存晚这么多，说明换了锁文件却没有重新安装：安装工具写锁文件与装完依赖
-/// 几乎同时。
-const LOCK_LAG: Time = 10_000_000_000;
 
 /// 路径是否命中缓存白名单且未被排除。
 pub fn wanted(rel: &str, cfg: &Config) -> bool {
@@ -56,13 +53,22 @@ pub(super) fn search(
         let mut below = Vec::new();
         for dir in &level {
             let at = root.join(dir);
-            let entries = bulk::read_dir(&at).unwrap_or_default();
+            // 每个工作区都要看，所以只读目录项，不读其中每个文件的属性。
+            let entries = std::fs::read_dir(&at).into_iter().flatten().flatten();
+            let entries = entries.map(|e| (e.file_name(), e.file_type().is_ok_and(|t| t.is_dir())));
+            let (mut dirs, mut is_nested) = (Vec::new(), false);
+            for (name, is_dir) in entries {
+                is_nested |= down > 0 && name == ".git";
+                if is_dir {
+                    dirs.push(name);
+                }
+            }
             // 子模块或嵌套的仓库，里面的内容不归这里管。
-            if down > 0 && entries.iter().any(|e| e.name == ".git") {
+            if is_nested {
                 continue;
             }
-            for entry in entries.iter().filter(|e| e.id.kind == Kind::Dir) {
-                let name = entry.name.to_string_lossy();
+            for entry in dirs {
+                let name = entry.to_string_lossy();
                 let rel = if dir.is_empty() {
                     name.clone().into_owned()
                 } else {
@@ -70,7 +76,7 @@ pub(super) fn search(
                 };
                 if wanted(&rel, cfg) {
                     found.insert(rel);
-                } else if !name.starts_with('.') && !avoid.contains(&at.join(&entry.name)) {
+                } else if !name.starts_with('.') && !avoid.contains(&at.join(&entry)) {
                     below.push(rel);
                 }
             }
@@ -114,6 +120,7 @@ pub(super) fn examine(
     root: &Path,
     cache: &str,
     filled: &Filled,
+    locks: &LockFiles,
     hash: HashKind,
     skip: &dyn Fn(&Path) -> bool,
 ) -> Detail {
@@ -128,31 +135,70 @@ pub(super) fn examine(
     if !state.is_carried() {
         return absent(state);
     }
-    match times::on_disk(&at, skip) {
-        Ok(newest) => describe(root, cache, newest, filled, hash),
+    let placed = filled.placed(cache);
+    match times::on_disk(&at, placed, since(root, cache, placed), skip) {
+        Ok(changed) => describe(root, cache, changed, filled, locks, hash),
         Err(_) => absent(State::Absent),
     }
 }
 
-/// 已经知道目录最近一次变化在 `newest`，得出其余各项。
+/// `node_modules` 带入或装完的时刻，较晚的那个。
+pub(crate) fn since(root: &Path, cache: &str, placed: Option<Time>) -> Option<Time> {
+    let marked = is_modules(cache).then(|| marked_at(root, cache)).flatten();
+    marked.max(placed)
+}
+
+/// 已经知道目录最近变化的时间，得出其余各项。
 pub(crate) fn describe(
     root: &Path,
     cache: &str,
-    newest: Time,
+    changed: Time,
     filled: &Filled,
+    locks: &LockFiles,
     hash: HashKind,
 ) -> Detail {
-    let untouched = filled.untouched(cache, newest);
-    let own = untouched.is_none();
-    let (changed, locks) = match untouched {
-        Some(before) => (before.changed(), before.locks()),
-        None => {
-            let current = locks::current(root, cache, hash);
-            let known = current.filter(|(_, at)| *at <= newest.saturating_add(LOCK_LAG));
-            (newest, known.map_or_else(Vec::new, |(files, _)| files))
+    let current = || locks.current(root, cache, hash);
+    let untouched = filled.untouched(cache, changed);
+    let found = if is_modules(cache) {
+        // 从没有带入过，或者带入之后又重新装过。
+        let is_own = filled
+            .placed(cache)
+            .is_none_or(|placed| marked_at(root, cache).is_some_and(|at| at > placed));
+        let install = is_own.then(|| locks.install(root, cache)).flatten();
+        match (install, untouched) {
+            (Some(install), _) if changed <= install.at.saturating_add(JITTER) => {
+                // 读取期间锁文件可能刚好换过，所以读完再确认一次。
+                let is_same = || locks.install(root, cache).is_some_and(|i| i.by_lock);
+                let files = current().filter(|_| install.by_lock && is_same());
+                Some((
+                    changed.max(install.at),
+                    true,
+                    files.map_or_else(Vec::new, |(files, _)| files),
+                ))
+            }
+            (None, Some(Untouched::Recorded(before))) if !is_own => {
+                Some((before.changed, false, before.locks.clone()))
+            }
+            // 没有装完，装完或带入之后又被改动过，或者是 0.2.0 带入的，当时没有检查。
+            _ => None,
         }
+    } else if let Some(before) = untouched {
+        Some((before.changed(), false, before.locks()))
+    } else {
+        // 没有标记可看：锁文件比缓存晚，就说不准是不是照着它装的。
+        let files = current().filter(|(_, at)| *at <= changed);
+        let files = files.map_or_else(Vec::new, |(files, _)| files);
+        Some((changed, true, files))
     };
-    let is_changing = (own && is_recent(newest)) || is_building(&root.join(cache));
+    let Some((changed, own, locks)) = found else {
+        return Detail {
+            state: State::Partial,
+            changed,
+            own: true,
+            locks: Vec::new(),
+        };
+    };
+    let is_changing = (own && is_recent(changed)) || is_building(&root.join(cache));
     Detail {
         state: if is_changing {
             State::Changing
@@ -206,7 +252,9 @@ mod tests {
     }
 
     fn look(root: &Path, cache: &str) -> Detail {
-        examine(root, cache, &Filled::Never, HashKind::Sha1, &|_| false)
+        let locks = LockFiles::default();
+        let filled = &Filled::Never;
+        examine(root, cache, filled, &locks, HashKind::Sha1, &|_| false)
     }
 
     #[test]
@@ -253,17 +301,18 @@ mod tests {
         assert_eq!((seen.state, seen.own), (State::Intact, true));
     }
 
+    /// 没有标记可看的缓存只能比较时间：锁文件比它晚一点也不行。
     #[test]
     fn a_lock_file_replaced_after_installing_says_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
-        std::fs::write(root.join("package-lock.json"), "1").unwrap();
-        aged(&root.join("node_modules/x"), 60);
-        aged(&root.join("node_modules"), 60);
-        aged(&root.join("package-lock.json"), 55);
-        assert_eq!(look(root, "node_modules").locks.len(), 1);
-        aged(&root.join("package-lock.json"), 45);
-        assert!(look(root, "node_modules").locks.is_empty());
+        std::fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        std::fs::write(root.join("uv.lock"), "1").unwrap();
+        aged(&root.join(".venv/lib"), 60);
+        aged(&root.join(".venv"), 60);
+        aged(&root.join("uv.lock"), 61);
+        assert_eq!(look(root, ".venv").locks.len(), 1);
+        aged(&root.join("uv.lock"), 59);
+        assert!(look(root, ".venv").locks.is_empty());
     }
 }

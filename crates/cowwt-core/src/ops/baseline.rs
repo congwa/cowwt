@@ -11,7 +11,7 @@ use crate::facts::carried::Carried;
 use crate::facts::fit::Judge;
 use crate::facts::{Donor, Goal, Table};
 use crate::fs::{canonical, Anchor};
-use crate::git::cmd::capture;
+use crate::git::cmd::{capture, capture_within, offline, plain_index};
 use crate::git::index::Index;
 use crate::git::{Repo, Worktree};
 use crate::lock::{Attempt, FileLock, Patience, Share};
@@ -23,8 +23,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use cowwt_decide::{Decision, Intent, Reason, Refusal, Step};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+/// 移除工作区时顺带更新热基线，写出源码最多等这么久：副本与目标只差几个文件，平常不到
+/// 一秒。到时还没有写完就保留原来的热基线。
+const CHECKOUT_WAIT: Duration = Duration::from_secs(10);
 
 /// 更新的结果。
 #[derive(Debug)]
@@ -148,9 +153,8 @@ fn commit_for(repo: &Repo, trees: &[Worktree], from: Option<&Path>) -> Result<St
             .head
             .clone()
     };
-    repo.default_branches()
-        .last()
-        .map(|(_, commit)| commit.clone())
+    repo.default_commit()
+        .map(str::to_owned)
         .or_else(named)
         .or_else(|| repo.commit("HEAD"))
         .with_context(|| pick("仓库还没有任何提交", "the repository has no commits yet"))
@@ -209,6 +213,7 @@ fn update(
         repo,
         cfg,
         home: trees.iter().find(|w| !w.bare).map(|w| w.root.clone()),
+        is_asked: intent != Intent::HandOver(named),
     };
     let (made, used) = gather(&mut table, intent, &mut builder)?;
     let Some(used) = used else {
@@ -220,7 +225,7 @@ fn update(
     let worse = matches!(intent, Intent::From(_)).then(|| table.losses(source, &held));
     let worse = worse
         .filter(|found| !found.is_none())
-        .map(|found| table.shortfall(&found));
+        .map(|found| table.shortfall(source, &found));
     let Part { fresh, txn, caches } = part;
     txn.finish();
     let record = Record {
@@ -266,7 +271,7 @@ fn refused(repo: &Repo, table: &Table, made: &Decision, named: usize) -> Result<
         Refusal::NoSource if is_apart(None) => apart(),
         Refusal::Unfit => match made.losers.iter().find(|(at, _)| *at == named) {
             Some((_, reason)) => {
-                let (label, cause) = (table.label(named), table.cause(reason));
+                let (label, cause) = (table.label(named), table.cause(named, reason));
                 match cause {
                     Cause::Worse { .. } => anyhow!(tr!(
                         "{label} 的缓存不如现有的热基线: {cause}",
@@ -305,6 +310,8 @@ struct Builder<'a> {
     cfg: &'a Config,
     /// 来源是热基线时，属性文件的相对路径以主工作区为准。
     home: Option<PathBuf>,
+    /// 用户明确要求更新，愿意等，也可以联网。
+    is_asked: bool,
 }
 
 /// 正在建立的一代。中途放弃时放开 `.pin`，由随后的清理删除。
@@ -365,10 +372,18 @@ impl Maker for Builder<'_> {
         let (tree, index) = (part.fresh.at.tree(), part.fresh.at.index());
         write_index(copy, &index)?;
         let mut checkout = git.detached(common, &tree, &index);
+        plain_index(&mut checkout);
         if let Some(source) = &copy.tree {
             checkout.arg("-c").arg(&source.attributes);
         }
-        capture(checkout.args(["read-tree", "--reset", "-u", table.commit()]))?;
+        checkout.args(["read-tree", "--reset", "-u", table.commit()]);
+        if self.is_asked {
+            capture(&mut checkout)?;
+        } else {
+            // 部分克隆的仓库里可能缺少要写出的内容，LFS 之类的过滤器也可能去下载。
+            let log = part.txn.stage().join("said");
+            capture_within(offline(&mut checkout), CHECKOUT_WAIT, &log)?;
+        }
 
         let parsed = Index::parse(std::fs::read(&index)?, self.repo.hash)?;
         let judge = Judge {
@@ -381,14 +396,31 @@ impl Maker for Builder<'_> {
         let made = settle(table, Some(copy), Vec::new(), &judge)?;
         let mut dropped = made.dropped;
         let target = Anchor::open(&tree)?;
+        let mut homes = HashMap::new();
+        let mut torn = HashSet::new();
         for item in made.ready {
             crate::interrupt::check()?;
             let How::Install(staged) = &item.how else {
                 continue;
             };
             match (txn::install_at(&target, staged, &item.rel)?, item.carried) {
-                (Installed::Yes, Some(carried)) => part.caches.push(carried),
-                (_, carried) => dropped.extend(carried.map(|c| c.path)),
+                (Installed::Yes, Some(carried)) => {
+                    homes.extend(item.home.map(|home| (carried.path.clone(), home)));
+                    part.caches.push(carried);
+                }
+                (_, carried) => {
+                    torn.extend(item.home);
+                    dropped.extend(carried.map(|c| c.path));
+                }
+            }
+        }
+        // 一次安装的几个 `node_modules` 同进同出。
+        for carried in std::mem::take(&mut part.caches) {
+            if homes.get(&carried.path).is_some_and(|h| torn.contains(h)) {
+                txn::discard_staged(&tree, Path::new(&carried.path))?;
+                dropped.push(carried.path);
+            } else {
+                part.caches.push(carried);
             }
         }
         Ok(dropped)
@@ -446,7 +478,12 @@ pub fn status(repo: &Repo, cfg: &Config) -> Result<Option<Status>> {
         .losers
         .iter()
         .filter(|(at, _)| !table.sites[*at].donor.is_baseline())
-        .map(|(at, reason)| (table.sites[*at].donor.root.clone(), table.cause(reason)))
+        .map(|(at, reason)| {
+            (
+                table.sites[*at].donor.root.clone(),
+                table.cause(*at, reason),
+            )
+        })
         .collect();
     Ok(Some(Status {
         record,

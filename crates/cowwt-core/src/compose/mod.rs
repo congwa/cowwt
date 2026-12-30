@@ -33,6 +33,16 @@ pub(crate) struct Ready {
     pub names: Vec<String>,
     /// 单个文件为 `None`。
     pub carried: Option<Carried>,
+    /// 见 [`Taken::home`]。
+    pub home: Option<String>,
+}
+
+impl Ready {
+    /// 一次安装的几个 `node_modules` 里最外层的那个。
+    fn is_outermost(&self) -> bool {
+        let is_at = |home: &String| self.rel.parent() == Some(Path::new(home));
+        self.home.as_ref().is_some_and(is_at)
+    }
 }
 
 pub(crate) enum How {
@@ -93,6 +103,7 @@ pub(crate) fn settle(
                 count: 1,
                 how: How::Install(local.at),
                 carried: None,
+                home: None,
             });
         } else {
             ui::explain(&slashed(&local.rel), &Cause::Misfit(fit));
@@ -101,8 +112,11 @@ pub(crate) fn settle(
     let Some(copy) = copy else {
         return Ok(out);
     };
+    // 一次安装的几个 `node_modules` 同进同出，理由见 `From::keep_together`。
+    let mut torn: HashSet<String> = HashSet::new();
     for item in std::mem::take(&mut copy.caches) {
         interrupt::check()?;
+        let home = item.home.clone();
         let rel = item.rel.clone();
         let staged = (item.way != Way::Mount).then(|| item.at.clone());
         let fit = table.fit(&rel);
@@ -114,7 +128,29 @@ pub(crate) fn settle(
                 }
                 ui::explain(&rel, &cause);
                 out.dropped.push(rel);
+                torn.extend(home.filter(|_| !fit.is_elsewhere()));
             }
+        }
+    }
+    for item in std::mem::take(&mut out.ready) {
+        if item.home.as_ref().is_none_or(|home| !torn.contains(home)) {
+            out.ready.push(item);
+            continue;
+        }
+        if let How::Install(staged) = &item.how {
+            txn::discard_staged(staged, Path::new(""))?;
+        }
+        let rel = slashed(&item.rel);
+        ui::explain(&rel, &Cause::Incomplete);
+        out.dropped.push(rel);
+    }
+    // 最外层的最后装入：中途装不下去时，少的是找不到，而不是换成另一个版本。
+    for i in 0..out.ready.len() {
+        let item = &out.ready[i];
+        let is_mate = |other: &Ready| item.is_outermost() && other.home == item.home;
+        let last = out.ready.iter().rposition(is_mate).unwrap_or(i);
+        if last > i {
+            out.ready[i..=last].rotate_left(1);
         }
     }
     Ok(out)
@@ -171,6 +207,7 @@ fn prepare(
         how,
         names,
         carried,
+        home: item.home,
     })
 }
 

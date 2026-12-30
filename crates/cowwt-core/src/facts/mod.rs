@@ -10,6 +10,7 @@ pub mod carried;
 mod commits;
 mod donor;
 pub(crate) mod fit;
+pub(crate) mod installed;
 pub mod locks;
 pub(crate) mod rules;
 pub(crate) mod times;
@@ -74,6 +75,8 @@ pub(crate) struct Table<'a> {
     /// 与 `facts.sources` 一一对应。
     pub sites: Vec<Site>,
     locks: locks::Target,
+    /// 各工作区里当前的锁文件。
+    pub lock_files: locks::LockFiles,
     /// 已经实测过的卷。
     clones: HashMap<u64, bool>,
 }
@@ -136,6 +139,7 @@ impl<'a> Table<'a> {
             caches: Vec::new(),
             sites: Vec::new(),
             locks: locks::Target::default(),
+            lock_files: locks::LockFiles::default(),
             clones: HashMap::new(),
         };
         for (donor, identity, is_marked) in seen {
@@ -278,6 +282,14 @@ impl<'a> Table<'a> {
                 self.glance(at, i);
             }
         }
+        if self.caches.len() > from {
+            self.locks = self.target_locks(&self.caches[from..])?;
+            for at in 0..self.sites.len() {
+                for i in from..self.caches.len() {
+                    self.facts.sources[at].caches[i] = self.judge(at, i);
+                }
+            }
+        }
         // 细看过的来源不留下只看了一眼的缓存。
         let seen: Vec<usize> = (0..self.sites.len())
             .filter(|&at| self.facts.sources[at].detailed)
@@ -298,19 +310,39 @@ impl<'a> Table<'a> {
     /// 与各来源的提交、目标提交里的锁文件比较。
     fn compare(&mut self) -> Result<()> {
         let heads: Vec<&str> = self.sites.iter().map(|s| &*s.donor.head).collect();
-        // 只有一个来源时没有可比的；更新热基线时两边都要比。
-        let questions = if self.sites.len() > 1 {
-            locks::Target::questions(self.caches.iter().map(String::as_str))
-        } else {
-            Vec::new()
-        };
+        let caches = self.caches.iter().map(String::as_str);
+        let questions = self.locks.questions(caches);
         let found = commits::look_up(self.repo, &heads, self.goal.commit, &questions)?;
-        self.locks = locks::Target::new(found.files);
+        self.locks.add(questions, found.files);
         for (site, source) in self.sites.iter().zip(&mut self.facts.sources) {
             let differs = found.differs.get(&site.donor.head);
             source.differs = differs.copied().unwrap_or(usize::MAX);
         }
         self.judge_all()
+    }
+
+    /// 目标提交里的锁文件，包括 `caches` 需要的。平常都已经查过，不启动进程。
+    pub fn target_locks(&self, caches: &[String]) -> Result<locks::Target> {
+        let mut out = self.locks.clone();
+        let questions = out.questions(caches.iter().map(String::as_str));
+        if !questions.is_empty() {
+            let found = commits::look_up(self.repo, &[], self.goal.commit, &questions)?;
+            out.add(questions, found.files);
+        }
+        Ok(out)
+    }
+
+    /// 已经知道不能带入的原因。采集时才发现的缓存还不知道，返回 `None`。
+    pub fn refusal(&self, source: usize, cache: &str) -> Option<Cause> {
+        let i = self.caches.iter().position(|c| c == cache)?;
+        let found = &self.facts.sources[source].caches[i];
+        match found.state {
+            State::Partial => Some(Cause::Incomplete),
+            _ if found.state.is_carried() && found.matching == Matching::Conflicts => {
+                Some(Cause::OtherLock)
+            }
+            _ => None,
+        }
     }
 
     fn judge_all(&mut self) -> Result<()> {
@@ -333,20 +365,23 @@ impl<'a> Table<'a> {
         let detail = &site.details[i];
         let agrees = |files: &[locks::LockFile]| self.locks.agrees(name, files);
         let matching = match detail.state {
-            State::Absent | State::Empty => Matching::Differs,
+            State::Absent | State::Empty | State::Partial => Matching::Free,
+            // 目标里没有它的锁文件，或者还没有查到：不必读工作区里的，它们可能很大。
+            _ if !self.locks.has(name) => Matching::Free,
             State::Changing | State::Intact if agrees(&detail.locks) => Matching::Same,
-            State::Changing | State::Intact => Matching::Differs,
+            State::Changing | State::Intact => Matching::Conflicts,
             // 还没有细看：记录里的与当前的锁文件都和目标不同时，已经能确定不一致。
             State::Present => {
                 let recorded = site.filled.untouched(name, EARLIEST).map(|u| u.locks());
                 let current = || {
-                    let found = locks::current(&site.donor.root, name, self.repo.hash);
+                    let root = &site.donor.root;
+                    let found = self.lock_files.current(root, name, self.repo.hash);
                     found.is_some_and(|(files, _)| agrees(&files))
                 };
                 if recorded.is_some_and(|files| agrees(&files)) || current() {
                     Matching::Unsure
                 } else {
-                    Matching::Differs
+                    Matching::Conflicts
                 }
             }
         };
@@ -378,7 +413,8 @@ impl<'a> Table<'a> {
             let (site, name) = (&self.sites[at], &self.caches[i]);
             let root = &site.donor.root;
             let skip = |inner: &Path| skipped(root, name, inner, self.cfg, &self.roots);
-            let detail = cache::examine(root, name, &site.filled, self.repo.hash, &skip);
+            let (filled, locks) = (&site.filled, &self.lock_files);
+            let detail = cache::examine(root, name, filled, locks, self.repo.hash, &skip);
             Ok((at, i, detail))
         })?;
         for (at, i, detail) in found {
@@ -481,9 +517,18 @@ impl<'a> Table<'a> {
             if let Some(got) = copy.caches.iter().find(|c| c.rel == *name) {
                 *detail = got.detail.clone();
                 detail.state = State::Intact;
-            } else if copy.lost.iter().any(|(rel, _)| rel == name) {
-                detail.state = State::Changing;
-            } else if copy.broken.is_none() && detail.state.is_carried() {
+            } else if let Some((_, cause)) = copy.lost.iter().find(|(rel, _)| rel == name) {
+                detail.state = match cause {
+                    Cause::Incomplete | Cause::OtherInput => State::Partial,
+                    _ => State::Changing,
+                };
+                if matches!(cause, Cause::OtherLock) {
+                    detail.locks.clear();
+                }
+            } else if copy.broken.is_none()
+                && self.facts.sources[source].caches[i].is_usable()
+                && detail.state.is_carried()
+            {
                 // 列出来源时没有见到：已被跟踪，或刚刚被删掉。
                 *detail = unseen(State::Absent);
             }
@@ -548,17 +593,23 @@ impl<'a> Table<'a> {
         caches.iter().map(|&i| self.caches[i].clone()).collect()
     }
 
-    pub fn shortfall(&self, found: &Shortfall) -> Cause {
+    /// `source` 差在哪里。
+    pub fn shortfall(&self, source: usize, found: &Shortfall) -> Cause {
+        let is_partial = |i: &usize| self.facts.sources[source].caches[*i].state == State::Partial;
+        let (partial, missing): (Vec<usize>, Vec<usize>) =
+            found.missing.iter().partition(|i| is_partial(i));
         Cause::Worse {
-            missing: self.names(&found.missing),
+            missing: self.names(&missing),
+            partial: self.names(&partial),
             mismatched: self.names(&found.mismatched),
             older: self.names(&found.older),
         }
     }
 
-    pub fn cause(&self, reason: &Reason) -> Cause {
+    /// `source` 落选的原因。
+    pub fn cause(&self, source: usize, reason: &Reason) -> Cause {
         match reason {
-            Reason::Worse(found) => self.shortfall(found),
+            Reason::Worse(found) => self.shortfall(source, found),
             other => Cause::Passed(other.clone()),
         }
     }
@@ -568,7 +619,7 @@ impl<'a> Table<'a> {
         let made = cowwt_decide::decide(&self.facts, intent, held);
         if matches!(made.step, Step::Use(_) | Step::Stop(_)) {
             for (source, reason) in &made.losers {
-                crate::ui::explain(&self.label(*source), &self.cause(reason));
+                crate::ui::explain(&self.label(*source), &self.cause(*source, reason));
             }
         }
         made
@@ -577,9 +628,9 @@ impl<'a> Table<'a> {
     /// 切换前后相比，不再带着、变旧、变得与锁文件不一致的缓存。
     pub fn losses(&self, source: usize, held: &Held) -> Shortfall {
         let mut facts = self.facts.clone();
-        for (i, brought) in held.brought.iter().enumerate() {
-            if !brought {
-                facts.sources[source].caches[i] = Cache::ABSENT;
+        for (i, cache) in facts.sources[source].caches.iter_mut().enumerate() {
+            if !held.brought.get(i).is_some_and(|b| *b) {
+                *cache = Cache::ABSENT;
             }
         }
         cowwt_decide::shortfall(&facts, source)

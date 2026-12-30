@@ -4,7 +4,8 @@
 #![allow(clippy::disallowed_methods)]
 
 use super::rules::{Rules, ATTRIBUTES};
-use crate::git::cmd::pipe;
+use crate::fs::Kind;
+use crate::git::cmd::{offline, pipe};
 use crate::git::index::Index;
 use crate::git::tracked::local_path;
 use crate::git::Git;
@@ -62,6 +63,7 @@ impl<'a> Workspace<'a> {
         // 指向不存在的索引：属性已经写成文件，不需要再读别处。
         let index = self.dir.with_extension("no-index");
         let mut cmd = self.git.detached(&self.git_dir, &self.dir, &index);
+        offline(&mut cmd);
         cmd.arg("-c").arg(&self.option);
         cmd
     }
@@ -87,6 +89,16 @@ impl<'a> Workspace<'a> {
         )?;
         let mut blobs = Blobs(&out);
         for i in wanted {
+            // 部分克隆里，稀疏检出范围之外的可能没有下载；它们只管同样没有检出的文件。
+            let missing = format!("{} missing\n", hex(self.index.oid(i)));
+            if !entries[i].is_plain(Kind::File { executable: false })
+                && !entries[i].is_plain(Kind::File { executable: true })
+            {
+                if let Some(rest) = blobs.0.strip_prefix(missing.as_bytes()) {
+                    blobs.0 = rest;
+                    continue;
+                }
+            }
             let content = blobs
                 .next()
                 .context("unexpected output from git cat-file")?;

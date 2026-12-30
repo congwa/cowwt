@@ -80,6 +80,18 @@ impl Filled {
         known.iter().map(|p| p.from.path.as_str())
     }
 
+    /// `cache` 带入这个工作区的时刻；不是带入的为 `None`。
+    pub fn placed(&self, cache: &str) -> Option<Time> {
+        match self {
+            Self::Never => None,
+            Self::Legacy(at) => Some(*at),
+            Self::Known(file) => {
+                let one = file.caches.iter().find(|p| p.from.path == cache);
+                one.map(|p| p.placed).or(file.legacy)
+            }
+        }
+    }
+
     /// `cache` 最近一次变化在 `newest`，它是不是带入时的样子。
     pub(super) fn untouched(&self, cache: &str, newest: Time) -> Option<Untouched<'_>> {
         match self {

@@ -3,10 +3,13 @@
 //! 缓存之间可能有依赖，例如 `.next` 由 `node_modules` 构建，所以要等全部克隆完再一起核对，
 //! 不能逐项核对。
 
+use super::inputs::Inputs;
 use crate::checkpoint;
 use crate::config::Config;
-use crate::facts::cache::{describe, is_building, Detail, VOLATILE};
+use crate::facts::cache::{describe, is_building, since, Detail, VOLATILE};
 use crate::facts::carried::Filled;
+use crate::facts::installed::{self, is_modules};
+use crate::facts::locks::{LockFiles, Target};
 use crate::facts::times;
 use crate::fs::{self, FileId, TreeScan};
 use crate::git::index::HashKind;
@@ -16,7 +19,7 @@ use crate::sched::{self, Channel};
 use crate::txn;
 use crate::ui::Cause;
 use anyhow::Result;
-use cowwt_decide::{protocol, Time};
+use cowwt_decide::{protocol, State, Time};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +42,8 @@ pub(crate) struct Taken {
     pub way: Way,
     pub scan: TreeScan,
     pub detail: Detail,
+    /// 建立它的那一次安装在哪个目录里执行；只有 `node_modules` 才有。
+    pub home: Option<String>,
 }
 
 /// 没能带入的一项与原因。
@@ -55,9 +60,15 @@ pub(crate) struct From<'a> {
     /// 源码早已写出时，它登记建立的时间。
     pub registered: Option<Time>,
     pub filled: &'a Filled,
+    pub locks: &'a LockFiles,
+    /// 目标提交里的锁文件。
+    pub target: &'a Target,
+    pub inputs: &'a Inputs<'a>,
     pub hash: HashKind,
     /// 热基线记下的情况；来源是工作区时为 `None`。
     pub record: Option<&'a (dyn Fn(&str) -> Detail + Sync)>,
+    /// 完整拷贝时，这些位置虽然在另一个卷上也照常读取：由本工具叠加挂载的缓存。
+    pub mounts: &'a [PathBuf],
     /// 还有别的来源带着它，不必在这里重来。
     pub is_elsewhere: &'a (dyn Fn(&str) -> bool + Sync),
 }
@@ -80,13 +91,51 @@ impl From<'_> {
     fn scan(&self, rel: &str) -> Result<TreeScan, Cause> {
         let at = self.root.join(rel);
         let elsewhere = || Some(FileId::read(&at).ok()?.dev != FileId::read(self.root).ok()?.dev);
-        if elsewhere() != Some(false) {
+        let is_ours = || self.way == Way::Copy && self.mounts.contains(&fs::canonical(&at));
+        if elsewhere() != Some(false) && !is_ours() {
             return Err(Cause::Gap(fs::Why::OtherVolume.to_string()));
         }
         let skip = |inner: &Path| skipped(self.root, rel, inner, self.cfg, self.roots);
         let found = fs::scan(&at, &skip).map_err(|e| Cause::Failed(format!("{e:#}")))?;
         // 少了一部分的依赖比没有更糟。
         found.sound().map_err(|gap| Cause::Gap(gap.to_string()))
+    }
+
+    /// 依赖从装完或带入到现在没有增减过包。热基线与别的缓存不必核对。
+    fn is_whole(&self, rel: &str, scan: &TreeScan, own: Time) -> bool {
+        if self.record.is_some() || !is_modules(rel) {
+            return true;
+        }
+        let install = self.locks.install(self.root, rel);
+        let times = [install.as_ref().map(|i| i.at), self.filled.placed(rel)];
+        let Some(since) = times.into_iter().flatten().max() else {
+            return false;
+        };
+        let skip = |inner: &Path| skipped(self.root, rel, inner, self.cfg, self.roots);
+        installed::is_whole(self.root, rel, scan, own, since, install.as_deref(), skip)
+    }
+
+    /// 同一次安装建立的几个 `node_modules` 要么全都带入，要么都不带：少了其中一个，里面的
+    /// 包会静默地换成上级目录里的另一个版本。`refused` 是没有采集就已经放弃的。
+    fn keep_together(&self, kept: &mut Vec<Taken>, lost: &mut Vec<Lost>, refused: &[String]) {
+        let all = lost.iter().map(|(rel, _)| rel).chain(refused);
+        let torn: HashSet<&str> = all.filter_map(|rel| self.home(rel)).collect();
+        let torn: HashSet<String> = torn.into_iter().map(str::to_owned).collect();
+        for item in std::mem::take(kept) {
+            if item.home.as_ref().is_some_and(|home| torn.contains(home)) {
+                if item.way != Way::Mount {
+                    let _ = txn::discard_staged(&item.at, Path::new(""));
+                }
+                lost.push((item.rel, Cause::Incomplete));
+            } else {
+                kept.push(item);
+            }
+        }
+    }
+
+    fn home<'r>(&self, rel: &'r str) -> Option<&'r str> {
+        let is_one = is_modules(rel);
+        is_one.then(|| installed::home(self.root, rel)).flatten()
     }
 
     /// 扫描并克隆一项。`nth` 用来命名暂存位置。
@@ -100,10 +149,22 @@ impl From<'_> {
         let detail = match self.record {
             Some(record) => record(rel),
             None => {
-                let newest = times::in_scan(&scan, own.mtime);
-                describe(self.root, rel, newest, self.filled, self.hash)
+                let placed = self.filled.placed(rel);
+                let since = since(self.root, rel, placed);
+                let changed = times::in_scan(&src, &scan, own.mtime, placed, since);
+                describe(self.root, rel, changed, self.filled, self.locks, self.hash)
             }
         };
+        if detail.state == State::Partial || !self.is_whole(rel, &scan, own.mtime) {
+            return Err(Cause::Incomplete);
+        }
+        if self.target.has(rel) && !self.target.agrees(rel, &detail.locks) {
+            return Err(Cause::OtherLock);
+        }
+        let since = since(self.root, rel, self.filled.placed(rel));
+        if !self.inputs.agree(rel, &scan, since) {
+            return Err(Cause::OtherInput);
+        }
         let staged = self.stage.join(format!("cache-{nth}"));
         let done = match self.way {
             Way::Clone => fs::clone_tree(&src, &staged, &scan),
@@ -121,6 +182,7 @@ impl From<'_> {
             way: self.way,
             scan,
             detail,
+            home: self.home(rel).map(str::to_owned),
         })
     }
 
@@ -130,16 +192,30 @@ impl From<'_> {
         let after = self.scan(&item.rel)?;
         if !same_tree(&item.scan, &after) {
             let roots = volatile_only(&item.scan, &after).ok_or(Cause::Unsteady)?;
-            for root in &roots {
-                txn::discard_staged(&item.at, root).map_err(|e| Cause::Failed(format!("{e:#}")))?;
-            }
-            item.scan.without(&roots);
+            remove(item, &roots)?;
         }
         // 构建可能在扫描之后才开始，此时的产物同样不完整。
         if is_building(&self.root.join(&item.rel)) {
             return Err(Cause::Building);
         }
         Ok(())
+    }
+
+    /// 源码早已写出，不早于登记的内容不能要。它们都在 [`VOLATILE`] 目录里时，与
+    /// [`Self::check`] 一样只从副本里去掉这些目录。
+    fn keep_older(&self, item: &mut Taken, registered: Time) -> Result<(), Cause> {
+        let files = item.scan.files.iter().zip(&item.scan.ids);
+        let new = files.filter(|(_, id)| !protocol::predates_checkout(id.mtime, registered));
+        let roots: Option<HashSet<PathBuf>> = new.map(|(rel, _)| volatile_root(rel)).collect();
+        let roots = roots.ok_or(Cause::AfterCheckout)?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        // 留在热基线里挂载的，不能改动。
+        if item.way == Way::Mount {
+            return Err(Cause::AfterCheckout);
+        }
+        remove(item, &roots)
     }
 
     /// 全部一起核对，返回没有通过的。
@@ -165,10 +241,17 @@ impl From<'_> {
         Ok((kept, lost))
     }
 
-    pub fn take(&self, names: &[String]) -> Result<(Vec<Taken>, Vec<Lost>)> {
+    /// `refused` 是已经知道不能带入、不必采集的。
+    pub fn take(&self, names: &[String], refused: &[String]) -> Result<(Vec<Taken>, Vec<Lost>)> {
         let (mut kept, mut lost) = (Vec::new(), Vec::new());
+        let torn: HashSet<&str> = refused.iter().filter_map(|rel| self.home(rel)).collect();
         for (nth, rel) in names.iter().enumerate() {
             interrupt::check()?;
+            // 见 `keep_together`；已经知道不带的，不必先克隆。
+            if self.home(rel).is_some_and(|home| torn.contains(home)) {
+                lost.push((rel.clone(), Cause::Incomplete));
+                continue;
+            }
             match self.one(rel, nth) {
                 Ok(item) => kept.push(item),
                 Err(cause) => lost.push((rel.clone(), cause)),
@@ -197,20 +280,32 @@ impl From<'_> {
             lost.extend(changed);
         }
         if let Some(registered) = self.registered {
-            let newest = |item: &Taken| item.scan.ids.iter().map(|id| id.mtime).max();
-            let (old, new): (Vec<Taken>, Vec<Taken>) = kept.into_iter().partition(|item| {
-                newest(item).is_none_or(|at| protocol::predates_checkout(at, registered))
-            });
-            kept = old;
-            for item in new {
-                if item.way != Way::Mount {
-                    let _ = txn::discard_staged(&item.at, Path::new(""));
+            let mut old = Vec::new();
+            for mut item in kept {
+                match self.keep_older(&mut item, registered) {
+                    Ok(()) => old.push(item),
+                    Err(cause) => {
+                        if item.way != Way::Mount {
+                            let _ = txn::discard_staged(&item.at, Path::new(""));
+                        }
+                        lost.push((item.rel, cause));
+                    }
                 }
-                lost.push((item.rel, Cause::AfterCheckout));
             }
+            kept = old;
         }
+        self.keep_together(&mut kept, &mut lost, refused);
         Ok((kept, lost))
     }
+}
+
+/// 从副本里去掉 `roots` 这些目录。
+fn remove(item: &mut Taken, roots: &HashSet<PathBuf>) -> Result<(), Cause> {
+    for root in roots {
+        txn::discard_staged(&item.at, root).map_err(|e| Cause::Failed(format!("{e:#}")))?;
+    }
+    item.scan.without(roots);
+    Ok(())
 }
 
 /// 两次扫描的差别全部落在 [`VOLATILE`] 目录里时，返回这些目录。

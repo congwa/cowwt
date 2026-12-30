@@ -1,5 +1,6 @@
 //! 调用真实 git 的统一入口。
 
+use crate::interrupt;
 use anyhow::{bail, Context, Result};
 use cowwt_git_shim::lang::pick;
 use cowwt_git_shim::tr;
@@ -7,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// 会改变 git 仓库定位的环境变量，进入明确的 worktree 后必须清掉。
 const LOCATION_ENV: &[&str] = &[
@@ -139,6 +141,65 @@ impl Git {
         }
         Ok(dir)
     }
+}
+
+/// 让 `cmd` 写出完整的普通索引，[`Index::parse`](super::index::Index::parse) 才读得懂。
+/// 其余格式与具体的目录或位置绑定，之后由 git 按用户的配置重新建立。
+pub fn plain_index(cmd: &mut Command) -> &mut Command {
+    for item in [
+        "core.splitIndex=false",
+        "index.sparse=false",
+        "core.untrackedCache=false",
+        "core.fsmonitor=false",
+    ] {
+        cmd.args(["-c", item]);
+    }
+    cmd
+}
+
+/// 部分克隆的仓库缺少对象时不去下载，按缺少处理。本工具自己的查询只为了少做一点事，
+/// 不值得让用户等网络，远端也可能根本不响应。
+pub fn offline(cmd: &mut Command) -> &mut Command {
+    // 前一项要较新的 git 才认识；后一项让旧的 git 也连不出去。
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+}
+
+/// 限时执行，`log` 用来存放错误输出。超时或收到中断时，连同它启动的过滤器一起结束。
+pub fn capture_within(cmd: &mut Command, limit: Duration, log: &Path) -> Result<()> {
+    // 过滤器可能比 git 活得久并一直占着管道，所以错误输出写进文件。
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(log)?);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + limit;
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let is_stopped = interrupt::requested();
+        if is_stopped || Instant::now() >= deadline {
+            interrupt::kill_group(&mut child);
+            let _ = child.wait();
+            interrupt::check()?;
+            bail!(pick("git 没有及时完成", "git did not finish in time"));
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    };
+    let said = std::fs::read(log).unwrap_or_default();
+    if !status.success() {
+        bail!(tr!(
+            "git 执行失败（{}）: {}",
+            "git failed ({}): {}",
+            status,
+            String::from_utf8_lossy(&said).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// 执行并返回 stdout；非零退出视为错误。

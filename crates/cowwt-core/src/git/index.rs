@@ -71,11 +71,17 @@ pub struct Entry {
     size: u32,
     /// 普通的已合并条目：没有冲突，也没有 assume-unchanged、skip-worktree 等标记。
     plain: bool,
+    is_skipped: bool,
 }
 
 impl Entry {
     pub fn is_regular(&self) -> bool {
         self.mode & MODE_TYPE_MASK == MODE_REGULAR
+    }
+
+    /// 稀疏检出没有把它写到磁盘上。
+    pub fn is_skipped(&self) -> bool {
+        self.is_skipped
     }
 
     pub fn is_submodule(&self) -> bool {
@@ -192,10 +198,12 @@ impl Index {
             let flags_at = start + STAT_LEN + hash.len();
             let flags = be16(&data, flags_at)?;
             let mut plain = flags & (FLAG_ASSUME_VALID | STAGE_MASK) == 0;
+            let mut is_skipped = false;
             let mut name_at = flags_at + 2;
             if flags & FLAG_EXTENDED != 0 {
                 let ext = be16(&data, name_at)?;
                 plain &= ext & (EXT_SKIP_WORKTREE | EXT_INTENT_TO_ADD) == 0;
+                is_skipped = ext & EXT_SKIP_WORKTREE != 0;
                 name_at += 2;
             }
             let mut path = Vec::new();
@@ -242,6 +250,7 @@ impl Index {
                 mode: be32(&data, start + 24)?,
                 size: be32(&data, start + 36)?,
                 plain,
+                is_skipped,
             });
         }
 

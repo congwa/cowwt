@@ -19,10 +19,23 @@ fn cache(state: State, changed: Time, is_same: bool, own: bool) -> Cache {
         matching: if is_same {
             Matching::Same
         } else {
-            Matching::Differs
+            Matching::Free
         },
         own,
     }
+}
+
+/// 带着，却与目标的锁文件冲突。
+fn conflicting(state: State, changed: Time, own: bool) -> Cache {
+    Cache {
+        matching: Matching::Conflicts,
+        ..cache(state, changed, false, own)
+    }
+}
+
+/// 没有装完的依赖。
+fn partial() -> Cache {
+    cache(State::Partial, NEW, false, true)
 }
 
 fn source(kind: Kind, caches: Vec<Cache>) -> Source {
@@ -39,16 +52,27 @@ fn source(kind: Kind, caches: Vec<Cache>) -> Source {
     }
 }
 
-/// `of` 的每一种状态组合、时间与是否一致。
-fn every(states: &[State], owns: &[bool]) -> Vec<Cache> {
+/// `states` 的每一种状态组合、时间与是否一致。目标里有没有它的锁文件（`is_bound`）对全部
+/// 来源都一样：有时要么一致要么冲突，没有时都无从比较。
+fn every(states: &[State], owns: &[bool], is_bound: bool) -> Vec<Cache> {
     let mut out = vec![Cache::ABSENT];
     for &state in states {
         for time in TIMES {
-            for is_same in [false, true] {
-                out.extend(owns.iter().map(|&own| cache(state, time, is_same, own)));
+            for &own in owns {
+                out.push(cache(state, time, is_bound, own));
+                if is_bound {
+                    out.push(conflicting(state, time, own));
+                }
             }
         }
     }
+    out
+}
+
+/// 工作区里的一项缓存可能的样子。
+fn in_tree(owns: &[bool], is_bound: bool) -> Vec<Cache> {
+    let mut out = every(&[State::Changing, State::Intact], owns, is_bound);
+    out.extend([cache(State::Empty, OLD, false, true), partial()]);
     out
 }
 
@@ -90,8 +114,8 @@ fn check_order(facts: &Facts) {
         panic!("{facts:?}: {decision:?}");
     };
     let other = 1 - chosen;
-    let intact = |at| mask(facts, at, |c| c.state == State::Intact);
-    let changing = |at| mask(facts, at, |c| c.state == State::Changing);
+    let intact = |at| mask(facts, at, |c| c.is_usable() && c.state == State::Intact);
+    let changing = |at| mask(facts, at, |c| c.is_usable() && c.state == State::Changing);
     let same = |at| {
         mask(facts, at, |c| {
             c.state.is_carried() && c.matching == Matching::Same
@@ -99,19 +123,19 @@ fn check_order(facts: &Facts) {
     };
     let context = || format!("{facts:?} 选了 {chosen}");
     assert!(
-        !is_strict_subset(&intact(chosen), &intact(other)),
+        !is_strict_subset(&same(chosen), &same(other)),
         "{}",
         context()
     );
-    let alike = intact(chosen) == intact(other) && changing(chosen) == changing(other);
-    if alike {
+    if same(chosen) == same(other) {
         assert!(
-            !is_strict_subset(&same(chosen), &same(other)),
+            !is_strict_subset(&intact(chosen), &intact(other)),
             "{}",
             context()
         );
+        let alike = intact(chosen) == intact(other) && changing(chosen) == changing(other);
         let differs = |at: usize| facts.sources[at].differs;
-        if same(chosen) == same(other) && differs(chosen) == differs(other) {
+        if alike && differs(chosen) == differs(other) {
             let carried: Vec<usize> = (0..facts.fits.len())
                 .filter(|&i| facts.carries(chosen, i))
                 .collect();
@@ -131,18 +155,20 @@ fn check_order(facts: &Facts) {
 
 #[test]
 fn the_chosen_source_is_never_plainly_worse() {
-    let tree = [
-        &every(&[State::Changing, State::Intact], &[true])[..],
-        &[cache(State::Empty, OLD, false, true)],
-    ]
-    .concat();
-    let baseline = every(&[State::Intact], &[true]);
+    let good = cache(State::Intact, MID, true, true);
     let mut total = 0;
-    for (kind, second) in [(Kind::Worktree, &tree), (Kind::Baseline, &baseline)] {
+    for kind in [Kind::Worktree, Kind::Baseline] {
         // 放不进目标的一项，两边是什么都一样，只取一种。
-        let mut pairs = vec![(Fit::NotIgnored, tree[1], second[1])];
-        for a in &tree {
-            pairs.extend(second.iter().map(|b| (Fit::Whole, *a, *b)));
+        let mut pairs = vec![(Fit::NotIgnored, good, good)];
+        for is_bound in [false, true] {
+            let tree = in_tree(&[true], is_bound);
+            let second = match kind {
+                Kind::Worktree => tree.clone(),
+                Kind::Baseline => every(&[State::Intact], &[true], is_bound),
+            };
+            for a in &tree {
+                pairs.extend(second.iter().map(|b| (Fit::Whole, *a, *b)));
+            }
         }
         total += spread(pairs.len(), |i| {
             let mut facts = Facts {
@@ -206,8 +232,11 @@ fn check_not_worse(facts: &Facts, needs_gain: bool) {
     let is_same = |c: &Cache| c.matching == Matching::Same;
     let valid: Vec<usize> = (0..old.len()).filter(|&i| facts.carries(1, i)).collect();
     let context = || format!("{facts:?}");
+    let is_usable = |c: &Cache| c.is_usable();
+    // 旧缓存与锁文件冲突时已经没有用处，换成一致的也是改进。
     let count = |caches: &[Cache]| {
-        let same = valid.iter().filter(|&&i| is_same(&caches[i]));
+        let kept = (0..old.len()).filter(|&i| facts.fits[i].allows() && old[i].state.is_carried());
+        let same = kept.filter(|&i| is_usable(&caches[i]) && is_same(&caches[i]));
         same.count()
     };
     let (mine, theirs) = (count(tree), count(old));
@@ -243,8 +272,8 @@ fn check_not_worse(facts: &Facts, needs_gain: bool) {
 fn check_refresh_gains(facts: &Facts) {
     let (tree, old) = (&facts.sources[0], &facts.sources[1]);
     let all = 0..facts.fits.len();
-    let has =
-        |source: &Source, i: usize| !matches!(source.caches[i].state, State::Absent | State::Empty);
+    let has = |source: &Source, i: usize| source.caches[i].state.is_carried();
+    let usable = |source: &Source, i: usize| source.caches[i].is_usable();
     let fits = |i: usize| facts.fits[i].allows();
     let needs_rebuild = !old.same_commit || all.clone().any(|i| has(old, i) && !fits(i));
     if needs_rebuild {
@@ -253,12 +282,12 @@ fn check_refresh_gains(facts: &Facts) {
     let same = |source: &Source| {
         let valid = all.clone().filter(|&i| has(old, i) && fits(i));
         valid
-            .filter(|&i| has(source, i) && source.caches[i].matching == Matching::Same)
+            .filter(|&i| usable(source, i) && source.caches[i].matching == Matching::Same)
             .count()
     };
     let gains = |i: usize| {
         let newer = tree.caches[i].changed > old.caches[i].changed;
-        fits(i) && has(tree, i) && (!has(old, i) || newer)
+        fits(i) && usable(tree, i) && (!usable(old, i) || newer)
     };
     assert!(
         same(tree) > same(old) || all.clone().any(gains),
@@ -289,18 +318,19 @@ fn check_one_way(facts: &Facts, intent: Intent) {
 
 #[test]
 fn the_baseline_never_gets_worse() {
-    let mut tree = every(&[State::Changing, State::Intact], &[false, true]);
-    tree.push(cache(State::Empty, OLD, false, true));
-    let old = every(&[State::Intact], &[false]);
     let mut pairs = Vec::new();
-    for a in &tree {
-        for b in &old {
-            pairs.push((Fit::Whole, *a, *b));
-            // 旧缓存放不进默认分支时不再有效；此时两边是什么都一样，各取一种。
-            if a.state == State::Intact && a.changed == NEW && a.own {
-                pairs.push((Fit::NotIgnored, *a, *b));
+    for is_bound in [false, true] {
+        let old = every(&[State::Intact], &[false], is_bound);
+        for a in &in_tree(&[false, true], is_bound) {
+            for b in &old {
+                pairs.push((Fit::Whole, *a, *b));
             }
         }
+    }
+    // 旧缓存放不进默认分支时不再有效；此时两边是什么都一样，各取一种。
+    let good = cache(State::Intact, NEW, true, true);
+    for b in [Cache::ABSENT, cache(State::Intact, OLD, true, false)] {
+        pairs.push((Fit::NotIgnored, good, b));
     }
     let total = spread(pairs.len(), |i| {
         let mut facts = Facts {
@@ -451,7 +481,7 @@ fn glimpse(facts: &Facts, fits_known: bool) -> Facts {
         }
         source.detailed = false;
         for cache in &mut source.caches {
-            if cache.state.is_carried() {
+            if cache.state.is_carried() || cache.state == State::Partial {
                 *cache = Cache {
                     state: State::Present,
                     changed: EARLIEST,
@@ -471,7 +501,32 @@ struct Ran {
     last: Decision,
 }
 
-/// 照着决定一步步做完。`truth` 是真实情况，`facts` 是一开始看到的。
+/// 只留下前 `count` 项缓存，其余的还没有发现。
+fn known(mut facts: Facts, count: usize) -> Facts {
+    facts.fits.truncate(count);
+    for source in &mut facts.sources {
+        source.caches.truncate(count);
+    }
+    facts
+}
+
+/// 又发现一项缓存。没有细看的来源只看得出它有没有内容。
+fn discover_one(truth: &Facts, facts: &mut Facts) {
+    let i = facts.fits.len();
+    if i == truth.fits.len() {
+        return;
+    }
+    facts.fits.push(truth.fits[i]);
+    let glimpsed = glimpse(truth, true);
+    let sources = facts.sources.iter_mut().enumerate();
+    for (at, source) in sources {
+        let from = if source.detailed { truth } else { &glimpsed };
+        source.caches.push(from.sources[at].caches[i]);
+    }
+}
+
+/// 照着决定一步步做完。`truth` 是真实情况，`facts` 是一开始看到的；其中少了的缓存，
+/// 每次采集之后发现一项。
 fn run(truth: &Facts, mut facts: Facts, intent: Intent, outcomes: &[Outcome]) -> Ran {
     let mut held: Vec<Held> = Vec::new();
     let mut captured = Vec::new();
@@ -487,6 +542,7 @@ fn run(truth: &Facts, mut facts: Facts, intent: Intent, outcomes: &[Outcome]) ->
                         status: facts.sources[at].status,
                         ..truth.sources[at].clone()
                     };
+                    facts.sources[at].caches.truncate(failed.len());
                     if captured.contains(&at) {
                         facts.sources[at].caches = failed;
                     }
@@ -497,15 +553,14 @@ fn run(truth: &Facts, mut facts: Facts, intent: Intent, outcomes: &[Outcome]) ->
                 captured.push(at);
                 assert!(captured.len() <= 2, "采集超过两次");
                 let real = &truth.sources[at].caches;
-                let mut brought = vec![false; real.len()];
+                let mut brought = vec![false; facts.fits.len()];
                 match outcomes[at] {
                     Outcome::Gone => facts.sources[at].status = Status::Removing,
                     Outcome::Brought(bits) => {
                         for (i, brought) in brought.iter_mut().enumerate() {
-                            *brought = real[i].state.is_carried()
-                                && truth.fits[i].allows()
-                                && bits >> i & 1 == 1;
-                            if real[i].state.is_carried() && !*brought {
+                            *brought =
+                                real[i].is_usable() && truth.fits[i].allows() && bits >> i & 1 == 1;
+                            if real[i].is_usable() && !*brought {
                                 facts.sources[at].caches[i].state = State::Changing;
                             }
                         }
@@ -516,7 +571,9 @@ fn run(truth: &Facts, mut facts: Facts, intent: Intent, outcomes: &[Outcome]) ->
                     brought,
                 });
                 // 合成之后就知道各项能不能放入了。
-                facts.fits.clone_from(&truth.fits);
+                let count = facts.fits.len();
+                facts.fits.copy_from_slice(&truth.fits[..count]);
+                discover_one(truth, &mut facts);
             }
             _ => {
                 return Ran {
@@ -530,14 +587,17 @@ fn run(truth: &Facts, mut facts: Facts, intent: Intent, outcomes: &[Outcome]) ->
     panic!("没有结束: {facts:?}");
 }
 
-fn check_run(truth: &Facts, intent: Intent, fits_known: bool, outcomes: &[Outcome]) {
+/// `late` 为真时，最后一项缓存在第一次采集之后才发现。
+fn check_run(truth: &Facts, intent: Intent, fits_known: bool, late: bool, outcomes: &[Outcome]) {
     let mut whole = truth.clone();
     if !fits_known {
         whole.fits.fill(Fit::Unknown);
     }
-    let full = run(truth, whole, intent, outcomes);
-    let quick = run(truth, glimpse(truth, fits_known), intent, outcomes);
-    let context = || format!("{intent:?} {fits_known} {outcomes:?} {truth:?}");
+    let count = truth.fits.len() - usize::from(late);
+    let start = |facts| run(truth, known(facts, count), intent, outcomes);
+    let full = start(whole);
+    let quick = start(glimpse(truth, fits_known));
+    let context = || format!("{intent:?} {fits_known} {late} {outcomes:?} {truth:?}");
     assert_eq!(full.captured, quick.captured, "分层细看: {}", context());
     assert_eq!(full.last.step, quick.last.step, "分层细看: {}", context());
 
@@ -545,9 +605,14 @@ fn check_run(truth: &Facts, intent: Intent, fits_known: bool, outcomes: &[Outcom
         Step::Use(nth) => nth,
         Step::Stop(_) => {
             // 一项都带不了时，热基线也没有可带的。
+            let count = if full.captured.is_empty() {
+                count
+            } else {
+                truth.fits.len()
+            };
             for (at, source) in truth.sources.iter().enumerate() {
                 if source.kind == Kind::Baseline {
-                    let any = (0..truth.fits.len()).any(|i| truth.carries(at, i));
+                    let any = (0..count).any(|i| truth.carries(at, i));
                     assert!(!any, "{}", context());
                 }
             }
@@ -555,22 +620,24 @@ fn check_run(truth: &Facts, intent: Intent, fits_known: bool, outcomes: &[Outcom
         }
         _ => unreachable!(),
     };
-    let count = |h: &Held| h.brought.iter().filter(|b| **b).count();
+    // 与锁文件一致的项数，以及总共的项数。
+    let gained = |source: usize, brought: &[bool]| {
+        let all = brought.iter().zip(&truth.sources[source].caches);
+        let got = all.filter(|(b, _)| **b).map(|(_, cache)| cache);
+        let same = got.clone().filter(|c| c.matching == Matching::Same);
+        (same.count(), got.count())
+    };
     let last = &full.held[nth];
-    assert!(
-        full.held.iter().all(|h| count(h) <= count(last)),
-        "重来变差: {}",
-        context()
-    );
-    if let Some(at) = truth.sources.iter().position(|s| s.kind == Kind::Baseline) {
+    let most = gained(last.source, &last.brought);
+    let others = full.held.iter().map(|h| gained(h.source, &h.brought));
+    assert!(others.max() <= Some(most), "重来变差: {}", context());
+    let baseline = truth.sources.iter().position(|s| s.kind == Kind::Baseline);
+    // 采集过热基线的，上面已经比较过；它的记录里没有的，不会后来才发现。
+    if let Some(at) = baseline.filter(|at| !full.captured.contains(at)) {
         let has: Vec<bool> = (0..truth.fits.len())
             .map(|i| truth.carries(at, i))
             .collect();
-        assert!(
-            !is_strict_subset(&last.brought, &has),
-            "不如热基线: {}",
-            context()
-        );
+        assert!(most >= gained(at, &has), "不如热基线: {}", context());
     }
     let losers = full.last.losers.iter().map(|(at, _)| *at);
     let all: Vec<usize> = (0..truth.sources.len())
@@ -581,15 +648,16 @@ fn check_run(truth: &Facts, intent: Intent, fits_known: bool, outcomes: &[Outcom
 
 #[test]
 fn looking_closer_and_starting_over_never_make_it_worse() {
-    let states = [State::Absent, State::Empty, State::Changing, State::Intact];
-    let trees: Vec<Vec<Cache>> = (0..16)
-        .map(|n| {
-            let one = |state: State| match state {
-                State::Absent => Cache::ABSENT,
-                _ => cache(state, MID, true, true),
-            };
-            vec![one(states[n % 4]), one(states[n / 4])]
-        })
+    let states = [
+        Cache::ABSENT,
+        cache(State::Empty, MID, false, true),
+        partial(),
+        conflicting(State::Intact, MID, true),
+        cache(State::Changing, MID, true, true),
+        cache(State::Intact, MID, true, true),
+    ];
+    let trees: Vec<Vec<Cache>> = (0..36)
+        .map(|n| vec![states[n % 6], states[n / 6]])
         .collect();
     let fits = [Fit::Whole, Fit::NotIgnored];
     let results = || {
@@ -625,8 +693,10 @@ fn looking_closer_and_starting_over_never_make_it_worse() {
                             (Intent::Create, true),
                             (Intent::Fill, true),
                         ] {
-                            check_run(&truth, intent, known, &outcomes);
-                            total += 1;
+                            for late in [false, true] {
+                                check_run(&truth, intent, known, late, &outcomes);
+                                total += 1;
+                            }
                         }
                     }
                 }
@@ -634,7 +704,7 @@ fn looking_closer_and_starting_over_never_make_it_worse() {
         }
     }
     println!("{total} 种");
-    assert!(total > 200_000);
+    assert!(total > 400_000);
 }
 
 /// 固定种子的伪随机数，结果可重现。
@@ -652,25 +722,26 @@ impl Random {
 #[test]
 fn many_worktrees_are_all_considered() {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    let tree = {
-        let mut all = every(&[State::Changing, State::Intact], &[true]);
-        all.push(cache(State::Empty, OLD, false, true));
-        all
-    };
-    let old = every(&[State::Intact], &[false]);
+    let both = [false, true];
+    let tree = both.map(|is_bound| in_tree(&[true], is_bound));
+    let old = both.map(|is_bound| every(&[State::Intact], &[false], is_bound));
     for _ in 0..20_000 {
-        let mut sources: Vec<Source> = (0..32)
-            .map(|_| {
-                let caches = (0..3).map(|_| tree[random.below(tree.len())]).collect();
-                Source {
-                    differs: random.below(3),
-                    ..source(Kind::Worktree, caches)
-                }
+        let bound = [0; 3].map(|_| random.below(2));
+        let mut pick = |from: &[Vec<Cache>; 2]| -> Vec<Cache> {
+            let of = |i: usize| &from[bound[i]];
+            (0..3).map(|i| of(i)[random.below(of(i).len())]).collect()
+        };
+        let mut trees: Vec<Vec<Cache>> = (0..32).map(|_| pick(&tree)).collect();
+        let kept = pick(&old);
+        let mut sources: Vec<Source> = trees
+            .drain(..)
+            .map(|caches| Source {
+                differs: random.below(3),
+                ..source(Kind::Worktree, caches)
             })
             .collect();
         if random.below(2) == 0 {
-            let caches = (0..3).map(|_| old[random.below(old.len())]).collect();
-            sources.push(source(Kind::Baseline, caches));
+            sources.push(source(Kind::Baseline, kept));
         }
         let fits = (0..3)
             .map(|_| [Fit::Whole, Fit::Partly, Fit::Whole, Fit::Blocked][random.below(4)])
@@ -685,19 +756,105 @@ fn many_worktrees_are_all_considered() {
             .collect();
         let truth = Facts { fits, sources };
         let known = random.below(2) == 0;
-        check_run(&truth, Intent::Create, known, &outcomes);
+        let late = random.below(2) == 0;
+        check_run(&truth, Intent::Create, known, late, &outcomes);
+    }
+}
+
+/// 采集之后才发现的缓存，不在先前那几份副本的清单里：算没有带入，不会越界。
+#[test]
+fn caches_discovered_later_were_not_brought() {
+    let good = cache(State::Intact, MID, true, true);
+    let fits = vec![Fit::Whole; 3];
+    let held = [
+        Held {
+            source: 0,
+            brought: vec![true, false],
+        },
+        Held {
+            source: 1,
+            brought: vec![true, true],
+        },
+    ];
+    let facts = Facts {
+        fits,
+        sources: vec![
+            source(Kind::Worktree, vec![good, good, Cache::ABSENT]),
+            source(Kind::Worktree, vec![good; 3]),
+            source(Kind::Baseline, vec![good; 3]),
+        ],
+    };
+    let step = |intent, held: &[Held]| decide(&facts, intent, held).step;
+    for intent in [Intent::Create, Intent::Fill] {
+        assert_eq!(step(intent, &held[..1]), Step::Capture(2));
+        assert_eq!(step(intent, &held), Step::Use(1));
+    }
+    // 热基线带着的那一项，这份副本没有。
+    assert_eq!(
+        step(Intent::Warm(1), &held[1..]),
+        Step::Stop(Refusal::Lost(vec![2]))
+    );
+    step(Intent::Refresh, &held[..1]);
+    step(Intent::Refresh, &held);
+}
+
+/// 刚装完依赖，或者开发服务器正在写 `.next`：依赖与锁文件一致的来源不输给带着旧依赖的
+/// 热基线；采集时丢了 `.next` 也一样。
+#[test]
+fn matching_dependencies_come_before_quiet_ones() {
+    let (nm, next) = (0, 1);
+    // 一个分支还在用旧的锁文件时，热基线的依赖对它是一致的；对别的分支是冲突的。
+    let stale = vec![
+        conflicting(State::Intact, OLD, false),
+        cache(State::Intact, OLD, false, false),
+    ];
+    for (deps, built) in [
+        (State::Changing, State::Intact),
+        (State::Intact, State::Changing),
+        (State::Changing, State::Changing),
+    ] {
+        let mut facts = Facts {
+            fits: vec![Fit::Whole; 2],
+            sources: vec![
+                source(
+                    Kind::Worktree,
+                    vec![cache(deps, NEW, true, true), cache(built, NEW, false, true)],
+                ),
+                source(Kind::Baseline, stale.clone()),
+            ],
+        };
+        let decision = decide(&facts, Intent::Create, &[]);
+        assert_eq!(decision.step, Step::Capture(0));
+        assert_eq!(decision.losers, [(1, Reason::Behind(Rule::Matching))]);
+        let held = |brought: [bool; 2]| {
+            [Held {
+                source: 0,
+                brought: brought.to_vec(),
+            }]
+        };
+        facts.sources[0].caches[next].state = State::Changing;
+        let step = |facts: &Facts, held: &[Held]| decide(facts, Intent::Create, held).step;
+        assert_eq!(step(&facts, &held([true, false])), Step::Use(0));
+        // 依赖自己没能带入时，热基线里冲突的也不能顶替，一致的才行。
+        facts.sources[0].caches[nm].state = State::Changing;
+        assert_eq!(step(&facts, &held([false, true])), Step::Use(0));
+        facts.sources[1].caches[nm].matching = Matching::Same;
+        assert_eq!(step(&facts, &held([false, true])), Step::Capture(1));
     }
 }
 
 /// 刷新在任意采集结果下都有结论，得到的一代总是满足条件。
 #[test]
 fn refreshing_ends_with_something_no_worse() {
-    let tree = every(&[State::Changing, State::Intact], &[true]);
-    let old = every(&[State::Intact], &[false]);
+    let both = [false, true];
+    let tree = both.map(|is_bound| in_tree(&[true], is_bound));
+    let old = both.map(|is_bound| every(&[State::Intact], &[false], is_bound));
     let mut random = Random(0x2545_f491_4f6c_dd1d);
     for _ in 0..200_000 {
-        let mut pick = |from: &[Cache]| -> Vec<Cache> {
-            (0..2).map(|_| from[random.below(from.len())]).collect()
+        let bound = [0; 2].map(|_| random.below(2));
+        let mut pick = |from: &[Vec<Cache>; 2]| -> Vec<Cache> {
+            let of = |i: usize| &from[bound[i]];
+            (0..2).map(|i| of(i)[random.below(of(i).len())]).collect()
         };
         let mut sources = vec![
             source(Kind::Worktree, pick(&tree)),
@@ -803,4 +960,33 @@ fn mounting_is_the_last_resort() {
     };
     assert_eq!(step(Storage::Clone), Step::Capture(0));
     assert_eq!(step(Storage::Apart), Step::Capture(1));
+}
+
+/// 没装完的，以及与目标的锁文件冲突的，在任何意图下都不会带入，也不会用来更新热基线。
+#[test]
+fn what_cannot_be_trusted_is_never_brought() {
+    for bad in [partial(), conflicting(State::Intact, NEW, true)] {
+        let good = cache(State::Intact, OLD, true, false);
+        let facts = |old: Vec<Cache>| Facts {
+            fits: vec![Fit::Whole],
+            sources: vec![
+                source(Kind::Worktree, vec![bad]),
+                source(Kind::Baseline, old),
+            ],
+        };
+        let some = facts(vec![good]);
+        for intent in [Intent::Create, Intent::Fill] {
+            assert_eq!(decide(&some, intent, &[]).step, Step::Capture(1));
+        }
+        for intent in [Intent::HandOver(0), Intent::Warm(0)] {
+            let step = decide(&some, intent, &[]).step;
+            assert_eq!(step, Step::Stop(Refusal::Unfit), "{intent:?}");
+        }
+        // 只有它自己时，宁可什么都不带。
+        let mut alone = facts(Vec::new());
+        alone.sources.truncate(1);
+        let step = |intent| decide(&alone, intent, &[]).step;
+        assert_eq!(step(Intent::Fill), Step::Stop(Refusal::NoCaches));
+        assert_eq!(step(Intent::HandOver(0)), Step::Stop(Refusal::Unfit));
+    }
 }

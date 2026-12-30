@@ -27,9 +27,10 @@ pub fn silently_changed(repo: &Repo, tree: &Worktree) -> Result<Vec<PathBuf>> {
     let git_dir = tree.git_dir().unwrap_or_else(|| repo.common_dir.clone());
     let state = repo.state_dir();
     let scan = source::list(&repo.git, &donor, repo.hash, None, &state)?;
-    // 少看一个目录就可能漏掉这样的文件，不能当作检查通过。
+    // 少看一个目录就可能漏掉这样的文件，不能当作检查通过。不受跟踪的挂载点（例如叠加挂载的
+    // 缓存）里没有要检查的文件。
     let scan = scan
-        .complete()
+        .complete(|scan, gap| scan.tracks(&gap.rel))
         .map_err(|gap| anyhow!("{}", donor.root.join(gap.rel).display()).context(gap.why))?;
     let rules = Rules::read(
         repo.git.at(&tree.root),

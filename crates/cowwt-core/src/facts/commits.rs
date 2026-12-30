@@ -1,19 +1,22 @@
 //! 各个来源的提交与目标提交之间的差别，以及目标提交里的锁文件。
 
-use crate::git::cmd::{fits_batch, pipe};
+use crate::git::cmd::{capture, fits_batch, pipe};
 use crate::git::Repo;
+use crate::interrupt;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::Path;
 
 #[derive(Debug, Default)]
 pub(super) struct Found {
-    /// 与目标提交之间不同的文件数；对象缺失（例如已被回收）的不在其中。
+    /// 与目标提交之间不同的文件数；比较不了的（例如对象已被回收）不在其中。
     pub differs: HashMap<String, usize>,
     /// `questions` 里在目标提交中存在的文件与内容编号。
     pub files: HashMap<String, String>,
 }
 
-/// 无论有多少个提交与问题，最多启动两个 git 进程；都不需要问时一个也不启动。
+/// 无论有多少个提交与问题，平常最多启动两个 git 进程；都不需要问时一个也不启动。
 pub(super) fn look_up(
     repo: &Repo,
     commits: &[&str],
@@ -60,22 +63,66 @@ pub(super) fn look_up(
             pairs.push((commit, format!("{tree} {goal}\n")));
         }
     }
+    let mut absent = Vec::new();
     for path in questions {
-        if let Some(id) = next("blob")? {
-            out.files.insert(path.clone(), id);
+        match next("blob")? {
+            Some(id) => drop(out.files.insert(path.clone(), id)),
+            None => absent.push(path.as_str()),
         }
     }
-    if !pairs.is_empty() {
-        count_changes(repo, &pairs, &mut out.differs)?;
+    // 部分克隆里，内容还没有下载的文件看起来与不存在一样。
+    if !absent.is_empty() && is_partial_clone(repo) {
+        out.files.extend(listed(repo, target, &absent)?);
+    }
+    if pairs.is_empty() {
+        return Ok(out);
+    }
+    match count_changes(repo, &pairs) {
+        Ok(found) => out.differs.extend(found),
+        // git 遇到读不了的对象就整批放弃：改为逐个比较，只影响出错的那一个。
+        Err(_) => {
+            for pair in pairs.chunks(1) {
+                interrupt::check()?;
+                out.differs
+                    .extend(count_changes(repo, pair).unwrap_or_default());
+            }
+        }
     }
     Ok(out)
 }
 
-fn count_changes(
-    repo: &Repo,
-    pairs: &[(&str, String)],
-    out: &mut HashMap<String, usize>,
-) -> Result<()> {
+fn is_partial_clone(repo: &Repo) -> bool {
+    let packs = std::fs::read_dir(repo.common_dir.join("objects/pack"));
+    let mut packs = packs.into_iter().flatten().flatten();
+    packs.any(|e| Path::new(&e.file_name()).extension() == Some(OsStr::new("promisor")))
+}
+
+/// `paths` 里在提交 `target` 中存在的文件与内容编号。只读目录对象，不需要文件的内容。
+fn listed(repo: &Repo, target: &str, paths: &[&str]) -> Result<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    // 命令行的长度有限。
+    for some in paths.chunks(200) {
+        interrupt::check()?;
+        let mut ask = repo.git_cmd();
+        ask.env("GIT_LITERAL_PATHSPECS", "1");
+        let ask = ask.args(["ls-tree", "-z", "--full-tree", target, "--"]);
+        let found = capture(ask.args(some))?;
+        for line in String::from_utf8_lossy(&found).split('\0') {
+            // 权限、类型、编号，制表符之后是路径。
+            let Some((about, path)) = line.split_once('\t') else {
+                continue;
+            };
+            let mut about = about.split(' ').skip(1);
+            if let (Some("blob"), Some(id)) = (about.next(), about.next()) {
+                out.insert(path.to_owned(), id.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn count_changes(repo: &Repo, pairs: &[(&str, String)]) -> Result<HashMap<String, usize>> {
+    let mut out = HashMap::new();
     let input: String = pairs.iter().map(|(_, line)| line.as_str()).collect();
     let mut ask = repo.git_cmd();
     ask.args([
@@ -102,5 +149,5 @@ fn count_changes(
         }
         out.insert((*commit).to_owned(), count);
     }
-    Ok(())
+    Ok(out)
 }

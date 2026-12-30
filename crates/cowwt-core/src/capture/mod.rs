@@ -6,6 +6,7 @@
 #![allow(clippy::disallowed_types)]
 
 pub(crate) mod caches;
+mod inputs;
 pub(crate) mod local;
 pub(crate) mod pin;
 pub mod source;
@@ -16,6 +17,7 @@ use crate::evidence::Rules;
 use crate::facts::baseline::{self, Reading};
 use crate::facts::fit::may_contain;
 use crate::facts::{checkout_config_in, wanted, Site, Table};
+use crate::fs::{canonical, overlay, Why};
 use crate::relocate::Move;
 use crate::{checkpoint, interrupt, txn, ui};
 use anyhow::Result;
@@ -23,6 +25,7 @@ use caches::From;
 use cowwt_decide::protocol::{self, Broken};
 use cowwt_decide::{Storage, Time};
 use cowwt_git_shim::tr;
+use inputs::Inputs;
 use source::{Checks, Listing, Unknown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,6 +135,17 @@ pub(crate) fn collect(table: &Table, source: usize, order: &Order) -> Result<Cop
         discard(&mut out.caches);
         out.tree = None;
     }
+    out.moving.leaves_behind = out.unknown.iter().any(|item| {
+        let name = item.rel.file_name().unwrap_or_default();
+        // 以点开头的是编辑器与系统的文件。
+        let is_hidden = name.as_encoded_bytes().starts_with(b".");
+        !is_hidden && !wanted(&crate::facts::cache::slashed(&item.rel), table.cfg)
+    });
+    for item in &out.caches {
+        let rel = Path::new(&item.rel);
+        let rules = &table.cfg.relocate;
+        out.moving.learn_from(rel, &item.at, &item.scan, rules);
+    }
     checkpoint::reach("capture.confirming");
     if let Err(broken) = confirm(table, site) {
         discard(&mut out.caches);
@@ -170,23 +184,54 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
     let storage = table.facts.sources[source].storage;
     // 缓存留在热基线里挂载时，源码由 git 写出。
     let place = order.place.as_ref().filter(|_| storage != Storage::Mount);
-    // 只有要克隆源码时才需要与目标提交比较。
     let clones = storage == Storage::Clone;
-    let target = place.filter(|_| clones).map(|_| table.commit());
+    // 要克隆源码或带入缓存时，才需要与目标提交比较。
+    let is_used = table.wants_caches() || (clones && place.is_some());
+    let target = is_used.then(|| table.commit());
     let listed = source::list(&repo.git, donor, repo.hash, target, &state)?;
-    let (mut listing, _written_by_git) = listed.partial();
+    // 被跟踪的内容里没能列出的，由 git 写出。
+    let (mut listing, gaps) = listed.partial();
     out.unknown = listing.unknown().to_vec();
     checkpoint::reach("capture.listed");
 
     if table.wants_caches() {
-        let found = candidates(&donor.root, &out.unknown, cfg).into_iter();
-        let names: Vec<String> = found
+        // 不受跟踪的挂载点里也可能有缓存，能不能带由 `From` 判断。
+        let mounts = gaps
+            .into_iter()
+            .filter(|gap| matches!(gap.why, Why::OtherVolume) && !listing.tracks(&gap.rel));
+        let mut unknown = out.unknown.clone();
+        unknown.extend(mounts.map(|gap| Unknown {
+            rel: gap.rel,
+            is_dir: true,
+        }));
+        let found = candidates(&donor.root, &unknown, cfg).into_iter();
+        let all = found
             .filter(|u| u.is_dir)
-            .map(|u| crate::facts::cache::slashed(&u.rel))
-            .filter(|rel| table.may_fit(rel))
-            .collect();
+            .map(|u| crate::facts::cache::slashed(&u.rel));
+        let (all, misfits): (Vec<String>, Vec<String>) = all.partition(|rel| table.may_fit(rel));
+        let (mut names, mut refused) = (Vec::new(), misfits);
+        refused.retain(|rel| !table.fit(rel).is_elsewhere());
+        for rel in all {
+            match table.refusal(source, &rel) {
+                Some(cause) => {
+                    ui::explain(&rel, &cause);
+                    refused.push(rel);
+                }
+                None => names.push(rel),
+            }
+        }
+        let goal = table.target_locks(&names)?;
         checkpoint::reach("add.caching");
         let record = |rel: &str| table.recorded(source, rel);
+        let mounts: Vec<PathBuf> = if storage == Storage::Copy {
+            let mine = overlay::load(&state).into_iter();
+            let live = mine.filter(overlay::Mount::is_mounted);
+            live.map(|m| canonical(&m.target)).collect()
+        } else {
+            Vec::new()
+        };
+        let git_dir = site.pin.is_none().then(|| donor.git_dir());
+        let inputs = Inputs::new(repo, &donor.root, git_dir, table.commit(), &listing);
         let from = From {
             root: &donor.root,
             cfg,
@@ -199,11 +244,15 @@ fn fill(table: &Table, source: usize, order: &Order, out: &mut Copy) -> Result<(
             },
             registered: order.registered,
             filled: &site.filled,
+            locks: &table.lock_files,
+            target: &goal,
+            inputs: &inputs,
             hash: repo.hash,
             record: site.pin.is_some().then_some(&record),
+            mounts: &mounts,
             is_elsewhere: &|rel| table.is_elsewhere(source, rel),
         };
-        (out.caches, out.lost) = from.take(&names)?;
+        (out.caches, out.lost) = from.take(&names, &refused)?;
     }
 
     if let Some(place) = place {

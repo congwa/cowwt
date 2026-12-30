@@ -18,7 +18,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const DEPS: &str = "node_modules";
-const LOCK: &str = "package-lock.json";
 const DEEP: &str = "packages/a/node_modules";
 const CACHES: [&str; 4] = [".next", DEPS, DEEP, "target"];
 /// 会提交的路径，不含缓存：规则变化之后缓存可能不再被忽略，但用户不会去提交它。
@@ -166,6 +165,20 @@ fn cache_of(tree: &Tree, name: &str) -> Option<Tree> {
     (!found.is_empty()).then_some(found)
 }
 
+/// 装着的依赖正是这里的锁文件要求的那一版。
+fn check_deps(dir: &Path, what: &str) {
+    for deps in [DEPS, DEEP] {
+        if dir.join(deps).symlink_metadata().is_ok() {
+            let found = read(&dir.join(deps).join("dep/version"));
+            assert_eq!(
+                found,
+                read(&dir.join(LOCK)),
+                "{what}: {deps} 与锁文件不一致"
+            );
+        }
+    }
+}
+
 fn copy_all(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -239,6 +252,8 @@ impl World {
         let version = read(&dir.join(LOCK));
         for deps in [DEPS, DEEP] {
             write(&dir.join(deps).join("dep/version"), &version);
+        }
+        for deps in [DEPS, DEEP] {
             aged(&dir.join(deps), age);
         }
         aged(&dir.join(LOCK), age);
@@ -653,6 +668,7 @@ impl World {
         let tree = snapshot(&dir);
         self.check_sources(&tree, head.trim(), name);
         check_products(&dir, name);
+        check_deps(&dir, name);
         if let Some(before) = before {
             self.check_source(&tree, before, name);
         }
@@ -698,7 +714,9 @@ impl World {
         };
         let commit = record["commit"].as_str().unwrap().to_owned();
         self.check_sources(&after.kept, &commit, "热基线");
-        check_products(&self.sb.kept_tree(&self.repo).unwrap(), "热基线");
+        let tree = self.sb.kept_tree(&self.repo).unwrap();
+        check_products(&tree, "热基线");
+        check_deps(&tree, "热基线");
         // 途中变化过的来源与之前对不上。
         let user_changed = changed.iter().any(|name| before.dirs.contains_key(*name));
         if !user_changed {
@@ -730,13 +748,16 @@ impl World {
             });
             all.filter(|(name, _)| is_valid(name)).collect()
         };
-        let (old, new) = (read(old), read(new));
+        let (mut old, new) = (read(old), read(new));
         let matching = |all: &BTreeMap<String, (bool, i64)>,
                         only: &BTreeMap<String, (bool, i64)>| {
             let shared = all.iter().filter(|(name, _)| only.contains_key(*name));
             shared.filter(|(_, (same, _))| *same).count()
         };
+        // 对不上的旧依赖换成了对得上的，也是增多。
         let gained = matching(&new, &old) > matching(&old, &old);
+        // 默认分支已经换了锁文件，按旧的装的不再有用。
+        old.retain(|name, (same, _)| *same || !name.ends_with(DEPS));
         for (name, (was_same, was)) in &old {
             let Some((same, now)) = new.get(name) else {
                 panic!("热基线少了 {name}");

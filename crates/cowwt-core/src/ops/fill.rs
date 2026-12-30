@@ -48,6 +48,11 @@ struct Filler<'a> {
 }
 
 impl Filler<'_> {
+    /// 只归第 `nth` 份副本使用的暂存目录，单个文件也放在里面：两份副本里的会同名。
+    fn stage(&self, nth: usize) -> PathBuf {
+        self.of.stage.join(format!("copy-{nth}"))
+    }
+
     fn judge<T>(&self, then: impl FnOnce(&Judge) -> Result<T>) -> Result<T> {
         let (of, root) = (self.of, &self.of.tree.root);
         let index = of.git_dir.join("index");
@@ -64,6 +69,7 @@ impl Filler<'_> {
         &self,
         table: &mut Table,
         copy: Option<&mut Copy>,
+        stage: &Path,
     ) -> Result<(Vec<Ready>, Vec<String>)> {
         let of = self.of;
         let locals = locals(
@@ -72,7 +78,7 @@ impl Filler<'_> {
             of.trees,
             self.local_root.as_deref(),
             copy.as_deref(),
-            of.stage,
+            stage,
             &of.tree.root,
         );
         let made = self.judge(|judge| settle(table, copy, locals, judge))?;
@@ -114,7 +120,7 @@ impl Maker for Filler<'_> {
     type Part = Vec<Ready>;
 
     fn capture(&mut self, table: &Table, source: usize, nth: usize) -> Result<(Copy, Vec<Ready>)> {
-        let stage = self.of.stage.join(format!("copy-{nth}"));
+        let stage = self.stage(nth);
         std::fs::create_dir(&stage)?;
         let order = Order {
             stage: &stage,
@@ -136,9 +142,9 @@ impl Maker for Filler<'_> {
         table: &mut Table,
         copy: &mut Copy,
         ready: &mut Vec<Ready>,
-        _nth: usize,
+        nth: usize,
     ) -> Result<Vec<String>> {
-        let (made, dropped) = self.settle(table, Some(copy))?;
+        let (made, dropped) = self.settle(table, Some(copy), &self.stage(nth))?;
         *ready = made;
         Ok(dropped)
     }
@@ -177,7 +183,7 @@ pub(super) fn bring<'a>(of: &'a Existing<'a>) -> Result<Brought<'a>> {
     let (_, made) = gather(&mut table, Intent::Fill, &mut filler)?;
     let ready = match made {
         Some(made) => made.part,
-        None => filler.settle(&mut table, None)?.0,
+        None => filler.settle(&mut table, None, of.stage)?.0,
     };
     release_unless_mounted(&mut table, &ready);
     Ok(Brought {

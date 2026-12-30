@@ -16,8 +16,9 @@ fn warm_mode_brings_ignored_caches_only() {
     let repo = sb.repo("repo");
     write(&repo.join("node_modules/p/i.js"), "x");
     write(&repo.join("src/m1/node_modules/q/i.js"), "y");
-    write(&repo.join("node_modules/run.pid"), "1");
     write(&repo.join("node_modules/dep/.git/HEAD"), "ref");
+    // 最后写的才算装完的时刻，之后再新建包就是改动过了。
+    write(&repo.join("node_modules/run.pid"), "1");
     write(&repo.join(".env"), "SECRET=1\n");
     write(&repo.join(".env.production"), "未被忽略也不在白名单\n");
     let wt = add(&sb, &repo, "wt");
@@ -118,6 +119,7 @@ fn absolute_links_and_scripts_point_to_the_new_worktree() {
         &repo.join("node_modules/.bin/tool"),
         &format!("#!/bin/sh\nexport NODE_PATH=\"{r}/node_modules/.pnpm:{r}-other\"\n"),
     );
+    finish_install(&repo.join("node_modules"));
     let wt = add(&sb, &repo, "wt");
     let w = wt.to_str().unwrap();
     let target = |p: &str| std::fs::read_link(wt.join(p)).unwrap();

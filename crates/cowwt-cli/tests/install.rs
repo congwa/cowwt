@@ -32,6 +32,41 @@ fn event(name: &str, cwd: &Path, key: &str, value: &str) -> String {
     )
 }
 
+/// 启动文件与设置由 dotfiles 仓库管理、只是链接：备份的是原来的内容，不是链接。
+#[cfg(unix)]
+#[test]
+fn backups_hold_what_links_point_to() {
+    let sb = Sandbox::new();
+    let files = [
+        (".zshrc", "..", "zshrc", "export A=1\n"),
+        (
+            ".claude/settings.json",
+            "../..",
+            "settings.json",
+            "{\"theme\":\"dark\"}\n",
+        ),
+    ];
+    for (at, up, name, content) in files {
+        write(&sb.root.join("dotfiles").join(name), content);
+        let at = sb.home.join(at);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        link(&Path::new(up).join("dotfiles").join(name), &at);
+        assert_eq!(read(&at), content);
+    }
+    ok(&sb.cowwt(&sb.root, &["setup", "--claude-hook"]));
+    let backups = sb.home.join(".cowwt/backups");
+    for (at, _, name, content) in files {
+        let at = sb.home.join(at);
+        assert!(at.is_symlink());
+        assert_ne!(read(&at), content);
+        let all = std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap());
+        let mut mine = all.filter(|e| e.file_name().to_string_lossy().starts_with(name));
+        let kept = mine.next().unwrap_or_else(|| panic!("没有备份 {name}"));
+        assert!(kept.file_type().unwrap().is_file(), "{name}");
+        assert_eq!(read(&kept.path()), content);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn setup_and_uninstall_round_trip() {

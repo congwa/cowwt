@@ -1,5 +1,6 @@
 //! 来源里被跟踪的源码：列出、克隆有内容证据的文件并核对身份，其余交给 git 写出。
 
+use super::inputs::is_input;
 use crate::checkpoint;
 use crate::evidence::{self, Item, Rules, Verdict, Workspace};
 use crate::facts::Donor;
@@ -7,6 +8,7 @@ use crate::fs::{
     self, bulk, clone_dir, clone_file, is_elsewhere, is_locked, unique_sibling, FileId, Gap, Kind,
     Scanned, Stat, Why,
 };
+use crate::git::cmd::plain_index;
 use crate::git::index::{HashKind, Index};
 use crate::git::tracked::{identities, local_path, Dir};
 use crate::git::Git;
@@ -67,6 +69,8 @@ pub struct Listing {
     unknown: Vec<Unknown>,
     /// 目标提交中 [`RULE_FILES`] 与源索引不同的目录，其下文件的检出结果可能不同。
     tainted: Vec<PathBuf>,
+    /// 目标提交中与源索引不同的 [`is_input`] 文件；没有比较过时为 `None`。
+    differing: Option<Vec<PathBuf>>,
 }
 
 /// 可用于去重的被跟踪文件。
@@ -82,8 +86,25 @@ impl Listing {
         &self.unknown
     }
 
+    pub(super) fn differing(&self) -> Option<&[PathBuf]> {
+        self.differing.as_deref()
+    }
+
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// `rel` 被跟踪，或者下面有被跟踪的内容。
+    pub fn tracks(&self, rel: &Path) -> bool {
+        let mut dir = &self.tree;
+        let mut parts = rel.iter().peekable();
+        while let Some(name) = parts.next() {
+            match dir.dirs.get(name) {
+                Some(below) => dir = below,
+                None => return parts.peek().is_none() && dir.files.contains_key(name),
+            }
+        }
+        true
     }
 
     /// 源索引中的条目总数。
@@ -132,7 +153,7 @@ impl Listing {
     }
 }
 
-/// 列出来源。`target` 是即将检出的提交；只列出文件、不打算克隆源码时不需要。
+/// 列出来源。`target` 是即将检出的提交；只列出文件、不打算带入任何内容时不需要。
 ///
 /// 缺口里的文件不在清单里：新建时由 git 写出，其他用途由调用方决定。
 pub fn list(
@@ -152,7 +173,16 @@ pub fn list(
         .transpose()?;
     let (mut listing, gaps) = survey(donor, index, mtime)?;
     if let Some(comparing) = comparing {
-        listing.tainted = comparing.tainted()?;
+        let changed = comparing.changed()?;
+        let is_rule = |p: &&PathBuf| {
+            let mut names = RULE_FILES.iter();
+            names.any(|n| p.file_name() == Some(OsStr::new(n)))
+        };
+        let rules = changed.iter().filter(is_rule);
+        listing.tainted = rules
+            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
+            .collect();
+        listing.differing = Some(changed.into_iter().filter(|p| is_input(p)).collect());
     }
     Ok(Scanned::new(listing, gaps))
 }
@@ -210,7 +240,7 @@ impl Comparing {
     }
 
     #[allow(clippy::disallowed_methods)]
-    fn tainted(self) -> Result<Vec<PathBuf>> {
+    fn changed(self) -> Result<Vec<PathBuf>> {
         let out = self.child.wait_with_output();
         let _ = std::fs::remove_file(&self.copy);
         let out = out?;
@@ -218,13 +248,8 @@ impl Comparing {
         Ok(out
             .stdout
             .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
             .map(local_path)
-            .filter(|p| {
-                RULE_FILES
-                    .iter()
-                    .any(|n| p.file_name() == Some(OsStr::new(n)))
-            })
-            .map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf())
             .collect())
     }
 }
@@ -237,14 +262,7 @@ fn converted(git: &Git, donor: &Donor, hash: HashKind, scratch: &Path) -> Result
         // 保留修改时间：git 靠它判断哪些条目可能在写入索引的同一时刻又被改动。
         fs::copy_file(&donor.index, &tmp)?;
         let mut cmd = donor.git(git, &tmp);
-        for item in [
-            "core.splitIndex=false",
-            "index.sparse=false",
-            "core.fsmonitor=false",
-            "core.untrackedCache=false",
-        ] {
-            cmd.args(["-c", item]);
-        }
+        plain_index(&mut cmd);
         cmd.args(["update-index", "-q", "--no-split-index", "--really-refresh"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -283,6 +301,7 @@ fn survey(donor: &Donor, index: Index, index_mtime: (u32, u32)) -> Result<(Listi
         folders,
         unknown,
         tainted: Vec::new(),
+        differing: None,
     };
     Ok((listing, gaps))
 }

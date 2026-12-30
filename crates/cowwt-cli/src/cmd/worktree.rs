@@ -226,7 +226,7 @@ pub fn baseline(action: BaselineAction) -> Result<i32> {
     let (repo, cfg) = open()?;
     match action {
         BaselineAction::Refresh { from, fetch } => {
-            if fetch && !succeeds(repo.git_cmd().args(["fetch", "--quiet", "origin"])) {
+            if fetch && !succeeds(repo.online().args(["fetch", "--quiet", "origin"])) {
                 bail!(pick(
                     "无法从 origin 获取更新",
                     "cannot fetch updates from origin"

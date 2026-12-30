@@ -8,7 +8,7 @@ use crate::commit::baseline::clean;
 use crate::config::Config;
 use crate::evidence::store;
 use crate::fs::canonical;
-use crate::git::cmd::{exit_code, run as run_cmd, succeeds};
+use crate::git::cmd::{exit_code, run as run_cmd};
 use crate::git::repo::resolve_git_dir;
 use crate::git::{Git, Repo, Worktree};
 use crate::txn::registration::Removing;
@@ -188,12 +188,8 @@ fn is_merged(repo: &Repo, tree: &Worktree) -> bool {
     let Some(head) = &tree.head else {
         return false;
     };
-    repo.default_branches().iter().any(|(_, commit)| {
-        succeeds(
-            repo.git_cmd()
-                .args(["merge-base", "--is-ancestor", head, commit]),
-        )
-    })
+    let mut all = repo.default_branches().iter();
+    all.any(|(_, commit)| repo.is_ancestor(head, commit))
 }
 
 /// `git worktree prune`：git 清理之后，释放所属工作区已不存在的挂载。

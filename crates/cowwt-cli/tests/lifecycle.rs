@@ -556,6 +556,39 @@ fn explicit_commands_and_default_location() {
     ok(&sb.cowwt(&repo, &["doctor"]));
 }
 
+/// 叠加挂载的缓存显示在另一个卷上：体检照常检查其余的文件，也能用 `remove --warm` 移交。
+/// 需要没有 reflink 的卷和 fuse-overlayfs，由 CI 的 ext4 任务覆盖。
+#[cfg(target_os = "linux")]
+#[test]
+fn overlaid_caches_can_be_audited_and_handed_over() {
+    let sb = Sandbox::new();
+    if sb.supports_cow() || !cowwt_core::fs::overlay::available() {
+        return;
+    }
+    let repo = sb.repo("repo");
+    write(&repo.join(".cowwt.local.toml"), "fallback = \"overlay\"\n");
+    cache(&repo, "node_modules", "old");
+    aged(&repo.join("node_modules"), 600);
+    sb.baseline(&repo, &["refresh"]);
+    let wt = sb.add(&repo, "wt");
+    assert_eq!(from(&wt, "node_modules").as_deref(), Some("old"));
+    let list = text(&ok(&sb.cowwt(&repo, &["overlay", "list"])).stdout);
+    assert!(list.contains("已挂载"), "{list}");
+
+    let said = text(&ok(&sb.cowwt(&repo, &["doctor", "--verify-content"])).stdout);
+    assert_eq!(said.matches("没有发现问题").count(), 2, "{said}");
+
+    write(&wt.join("node_modules/from"), "new");
+    write(&wt.join("node_modules/more/i.js"), "new");
+    ok(&sb.cowwt(&repo, &["remove", "--warm", "--force", "../wt"]));
+    assert!(!wt.exists());
+    let tree = sb.kept_tree(&repo).unwrap();
+    assert_eq!(from(&tree, "node_modules").as_deref(), Some("new"));
+    assert_eq!(read(&tree.join("node_modules/dep/i.js")), "old");
+    let next = sb.add(&repo, "next");
+    assert_eq!(from(&next, "node_modules").as_deref(), Some("new"));
+}
+
 /// 需要没有 reflink 的卷和 fuse-overlayfs，由 CI 的 ext4 任务覆盖。
 #[cfg(target_os = "linux")]
 #[test]

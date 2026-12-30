@@ -317,6 +317,8 @@ fn a_cache_that_changes_while_cloning() {
     assert_eq!(sb.status(&served), "");
     assert!(leftovers(&sb.root).is_empty());
     std::fs::remove_dir_all(repo.join("node_modules/.cache")).unwrap();
+    // 根目录变过却看不出是谁改的，重新安装之后才又说得准。
+    finish_install(&repo.join("node_modules"));
     let args = ["worktree", "remove", "--force", "../served"];
     ok(&sb.native(&repo, &args));
 

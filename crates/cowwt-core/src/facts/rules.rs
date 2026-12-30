@@ -6,7 +6,7 @@
 use super::fit::Judge;
 use crate::config::Config;
 use crate::fs::unique_sibling;
-use crate::git::cmd::{capture, pipe};
+use crate::git::cmd::{capture, offline, pipe, plain_index};
 use crate::git::index::Index;
 use crate::git::Repo;
 use crate::txn;
@@ -41,16 +41,10 @@ pub(crate) fn fits_at_commit(
     std::fs::create_dir_all(&tree)?;
     let git = || {
         let mut cmd = repo.git.detached(&repo.common_dir, &tree, &file);
-        // 主工作区的稀疏规则不适用于这里；其余几种格式与具体的目录绑定，读不懂。
-        for item in [
-            "core.sparseCheckout=false",
-            "index.sparse=false",
-            "core.splitIndex=false",
-            "core.untrackedCache=false",
-            "core.fsmonitor=false",
-        ] {
-            cmd.args(["-c", item]);
-        }
+        offline(&mut cmd);
+        // 主工作区的稀疏规则不适用于这里。
+        cmd.args(["-c", "core.sparseCheckout=false"]);
+        plain_index(&mut cmd);
         cmd
     };
     capture(git().args(["read-tree", commit]))?;
@@ -63,7 +57,12 @@ pub(crate) fn fits_at_commit(
         }
     }
     if !files.is_empty() {
-        pipe(git().args(["checkout-index", "-z", "--stdin"]), files, &[0])?;
+        // 不区分大小写的卷上，只差大小写的路径落在同一处；与 git 检出时一样以后写的为准。
+        pipe(
+            git().args(["checkout-index", "-f", "-z", "--stdin"]),
+            files,
+            &[0],
+        )?;
     }
     let judge = Judge {
         ask: &git,
@@ -87,6 +86,32 @@ mod tests {
             .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
         let done = cmd.args(args).output().unwrap();
         assert!(done.status.success(), "{args:?}: {done:?}");
+    }
+
+    /// 路径只差大小写的规则文件，在不区分大小写的卷上是同一个文件。
+    #[test]
+    fn rule_files_that_differ_only_in_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &crate::fs::canonical(tmp.path());
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        git(root, &["add", "-A"]);
+        let id = Command::new("git")
+            .current_dir(root)
+            .args(["rev-parse", ":.gitignore"])
+            .output()
+            .unwrap();
+        let id = String::from_utf8(id.stdout).unwrap();
+        for dir in ["Docs", "docs"] {
+            let item = format!("100644,{},{dir}/.gitignore", id.trim());
+            git(root, &["update-index", "--add", "--cacheinfo", &item]);
+        }
+        git(root, &["commit", "-qm", "x"]);
+        let repo = Repo::at(&Git::discover(&[]).unwrap(), root).unwrap();
+        let commit = repo.commit("HEAD").unwrap();
+        let items = [("node_modules".into(), true), ("target".into(), true)];
+        let found = fits_at_commit(&repo, &Config::default(), &commit, &items).unwrap();
+        assert_eq!(found, [Fit::Whole, Fit::NotIgnored]);
     }
 
     #[test]
